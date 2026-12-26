@@ -922,7 +922,23 @@ wmma_splitk_reduce_kernel(const float* __restrict__ part, float* __restrict__ Y,
     }
 }
 
+bool hip_is_gfx11(int dev);
 bool hip_is_gfx12(int dev);
+
+static int hip_cu_count(int dev) {
+    static std::atomic<int> cache[64];
+    if (dev < 0 || dev >= 64) return 84;
+    int v = cache[dev].load(std::memory_order_relaxed);
+    if (v <= 0) {
+        int cu = 0;
+        if (cudaDeviceGetAttribute(&cu, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && cu > 0)
+            v = (hip_is_gfx11(dev) && cu <= 48) ? (cu * 2) : cu;
+        else
+            v = 84;
+        cache[dev].store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
 
 template <bool IsBF16>
 static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
@@ -971,8 +987,8 @@ static void launch_wmma_gfx11(const uint16_t* X, const uint16_t* W, float* Y,
         const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
         f16_wmma_gfx11_kernel<128, 128, 4, 2, 64, IsBF16><<<grid, 256, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (!is12 && T >= 64 && N >= 128 && (K % 64) == 0) {
-        const dim3 grid((unsigned) ((N + 127) / 128), (unsigned) ((T + 63) / 64));
-        f16_wmma_gfx11_kernel<64, 128, 2, 4, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
+        const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
+        f16_wmma_gfx11_kernel<64, 64, 2, 2, 64, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
     } else if (T <= 128) {
         const dim3 grid((unsigned) ((N + 31) / 32), (unsigned) ((T + 31) / 32));
         f16_wmma_gfx11_kernel<32, 32, 1, 1, 32, IsBF16><<<grid, 128, 0, s>>>(X, W, Y, (int) T, (int) N, (int) K, ldy, beta);
@@ -2224,6 +2240,14 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                     f16_wmma_gfx11_grouped_kernel<128, 128, 4, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
                 else if (mode == 4)
                     f16_wmma_gfx11_grouped_kernel<64, 128, 2, 4, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
+                else if (mode == 5)
+                    f16_wmma_gfx11_grouped_kernel<16, 128, 1, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
+                else if (mode == 6)
+                    f16_wmma_gfx11_grouped_kernel<16, 64, 1, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
+                else if (mode == 8)
+                    f16_wmma_gfx11_grouped_kernel<32, 64, 1, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
+                else if (mode == 9)
+                    f16_wmma_gfx11_grouped_kernel<64, 64, 2, 2, 64><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
                 else if (mode == 1)
                     f16_wmma_gfx11_grouped_kernel<32, 32, 1, 1, 32><<<grid, nth, 0, s>>>(args, (int) N, (int) K);
                 else if (mode == 2)
@@ -2235,16 +2259,38 @@ void Gemm::f16_grouped(const F16GroupItem* items, int n, int64_t N, int64_t K) {
                 dispatch_bucket(b0, n0, 64, 128, 128, 4);
                 dispatch_bucket(b1, n1, 32, 32, 128, 1);
             } else {
-                dispatch_bucket(b0, n0, 128, 128, 256, 0);
-                if (can128 && hip_is_gfx11(dev))
-                    dispatch_bucket(b1, n1, 64, 128, 128, 4);
-                else
+                if (can128 && hip_is_gfx11(dev)) {
+                    const int cu = hip_cu_count(dev);
+                    const int min_b0_128 = (cu >= 84) ? cu : (cu / 2);
+                    const int gx128 = (int) ((N + 127) / 128);
+                    int ty128 = 0;
+                    for (int i = 0; i < n0; ++i) {
+                        ty128 += (int) ((b0[i].T + 127) / 128);
+                    }
+                    if (gx128 * ty128 >= min_b0_128)
+                        dispatch_bucket(b0, n0, 128, 128, 256, 0);
+                    else
+                        dispatch_bucket(b0, n0, 64, 64, 128, 9);
+                    dispatch_bucket(b1, n1, 64, 64, 128, 9);
+                } else {
+                    dispatch_bucket(b0, n0, 128, 128, 256, 0);
                     dispatch_bucket(b1, n1, 32, 32, 128, 1);
+                }
             }
-            if (max2 <= 16)
+            if (can128 && !is12 && hip_is_gfx11(dev)) {
+                const int cu = hip_cu_count(dev);
+                const int gx128 = (int) ((N + 127) / 128);
+                if (max2 <= 16) {
+                    if (gx128 * n2 >= cu) dispatch_bucket(b2, n2, 16, 128, 128, 5);
+                    else dispatch_bucket(b2, n2, 16, 64, 64, 6);
+                } else {
+                    dispatch_bucket(b2, n2, 32, 64, 128, 8);
+                }
+            } else if (max2 <= 16) {
                 dispatch_bucket(b2, n2, 16, 16, 32, 3);
-            else
+            } else {
                 dispatch_bucket(b2, n2, 16, 32, 64, 2);
+            }
             return;
         }
     }
