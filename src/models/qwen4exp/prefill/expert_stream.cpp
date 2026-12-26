@@ -32,6 +32,19 @@ const uint8_t* Prefill::Run::Chunk::Experts::Group::other_card(int32_t e) {
 
 // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
 bool Prefill::Run::Chunk::Experts::Group::start_staging() {
+    if (!stream_all && lay.native && !use_mmq && !mx8_l) {
+        auto is_res = [&](int32_t e) -> bool {
+            return (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) ||
+                   (m.ring_peer && m.ring_peer->slot_ptr(l, e) != nullptr);
+        };
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            const bool ra = is_res(a), rb = is_res(b);
+            if (ra != rb) return ra;
+            const int ga = lay.gu_type(l, a), gb = lay.gu_type(l, b);
+            if (ga != gb) return ga < gb;
+            return lay.d_type(l, a) < lay.d_type(l, b);
+        });
+    }
     stage_of.assign(order.size(), -1);
     // the unpinned ones are copied to pinned buffers by the stager's threads, in this order
     job_of.assign(order.size(), -1);
