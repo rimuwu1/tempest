@@ -1,12 +1,14 @@
 // tests/models/qwen4exp/kernels/hc_fp8_mix_parity.cpp - the FP8 hyper-connection read (hc_fp8_mix_read) at its 2048-wide
 // shape on random E4M3 copies: every token's outputs (R_out, mixed, inject_out) have the same bits at every window
-// width 1..8 as in a window of its own, with the block output given as a row and as the routed experts' parts.  Prints
-// a checksum of all outputs, so two builds compare by it.
+// width 1..32 as in a window of its own, with the block output given as a row and as the routed experts' parts.  The
+// read's own q8_1 rows of mixed (HcFusedArgs::xq) are compared bit for bit against those same rows quantized apart
+// by native_quantize_q8_1.  Prints a checksum of all outputs, so two builds compare by it.
 //
 //     build/hc_fp8_mix_parity
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
 #include <basalt/gpu/runtime.hpp>
+#include <basalt/kernels/native_mmvq.hpp>
 
 #include <cstdint>
 #include <cstdio>
@@ -17,7 +19,9 @@
 namespace K = basalt::kernels;
 
 namespace {
-constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 8, CK = 3;
+constexpr int H = 2048, S = 4, KT = H * S, R = 256, TM = 32, CK = 3;
+/// one token's q8_1 rows: H / 32 blocks of 36 bytes
+constexpr int kXqRow = H / 32 * 36;
 
 template <class V>
 V* upload(const std::vector<V>& v) {
@@ -35,6 +39,7 @@ uint16_t bf16(float x) {
 
 struct Out {
     std::vector<float> r, mixed, inj;
+    std::vector<uint8_t> xq, xq_ref;
 };
 }  // namespace
 
@@ -80,6 +85,13 @@ int main() {
     cudaMalloc(&d_Ro, (size_t) TM * KT * 4);
     cudaMalloc(&d_mixed, (size_t) TM * H * 4);
     cudaMalloc(&d_io, (size_t) TM * S * 4);
+    uint8_t *d_xq = nullptr, *d_xq_ref = nullptr;
+    cudaMalloc(&d_xq, (size_t) TM * kXqRow);
+    cudaMalloc(&d_xq_ref, (size_t) TM * kXqRow);
+    // native_quantize_q8_1 rejects a null stream, and the read calls it itself once a.xq is set and the window is
+    // wider than a tile, so every read here runs on an explicit stream.
+    cudaStream_t st = nullptr;
+    cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
 
     auto run = [&](int T, int mode, bool inject) {
         K::HcFusedArgs a;
@@ -100,21 +112,31 @@ int main() {
         a.w_inject = inject ? d_wi : nullptr;
         a.inject_out = inject ? d_io : nullptr;
         a.mixed = d_mixed;
+        a.xq = d_xq;
         cudaMemset(d_Ro, 0, (size_t) TM * KT * 4);
         cudaMemset(d_mixed, 0, (size_t) TM * H * 4);
         cudaMemset(d_io, 0, (size_t) TM * S * 4);
-        if (!K::hc_fp8_mix_read(a, nullptr)) {
+        cudaMemset(d_xq, 0, (size_t) TM * kXqRow);
+        cudaMemset(d_xq_ref, 0, (size_t) TM * kXqRow);
+        cudaDeviceSynchronize();   // the reads run on a non-blocking stream
+        if (!K::hc_fp8_mix_read(a, st)) {
             std::printf("hc_fp8_mix_parity: no copy\n");
             std::exit(1);
         }
+        cudaDeviceSynchronize();
+        K::native_quantize_q8_1(d_mixed, d_xq_ref, H, T, st);
         cudaDeviceSynchronize();
         Out o;
         o.r.resize((size_t) TM * KT);
         o.mixed.resize((size_t) TM * H);
         o.inj.resize((size_t) TM * S);
+        o.xq.resize((size_t) T * kXqRow);
+        o.xq_ref.resize((size_t) T * kXqRow);
         cudaMemcpy(o.r.data(), d_Ro, o.r.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(o.mixed.data(), d_mixed, o.mixed.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(o.inj.data(), d_io, o.inj.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(o.xq.data(), d_xq, o.xq.size(), cudaMemcpyDeviceToHost);
+        cudaMemcpy(o.xq_ref.data(), d_xq_ref, o.xq_ref.size(), cudaMemcpyDeviceToHost);
         return o;
     };
     uint64_t sum = 1469598103934665603ull;
@@ -129,11 +151,12 @@ int main() {
     for (int mode = 0; mode < 3; ++mode)
         for (int inject = 0; inject < 2; ++inject) {
             const Out wide = run(TM, mode, inject != 0);
-            for (int T = 1; T <= TM; ++T) {
+            for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 16, 32}) {
                 const Out o = run(T, mode, inject != 0);
                 mix(o.r, (size_t) T * KT);
                 mix(o.mixed, (size_t) T * H);
                 if (inject) mix(o.inj, (size_t) T * S);
+                bad += std::memcmp(o.xq.data(), o.xq_ref.data(), o.xq.size()) != 0;
                 for (int t = 0; t < T; ++t) {
                     bad += std::memcmp(&o.r[(size_t) t * KT], &wide.r[(size_t) t * KT], KT * 4) != 0;
                     bad += std::memcmp(&o.mixed[(size_t) t * H], &wide.mixed[(size_t) t * H], H * 4) != 0;
