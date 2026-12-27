@@ -37,6 +37,7 @@ void diag_active_verifier(std::FILE* f) {
 void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
+            if (f != nullptr) v->diag(f);   // the window's flags, read before the release overwrites them
             const Clock::time_point t0 = Clock::now();
             const bool done = v->release_gpu_waits(5000);
             if (f != nullptr)
@@ -58,10 +59,10 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // them with no API call; UINT32_MAX is past every ring.  (The skip words are device memory, but wait_flag_ge_or
     // also returns on its flag.)  A host function raising flag B later only raises.
     for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_})
-        if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+        if (p != nullptr) std::atomic_ref<uint32_t>(*p).store(UINT32_MAX, std::memory_order_release);
     if (h_flag_ != nullptr) {
-        *(volatile uint32_t*) (h_flag_ + 8) = UINT32_MAX;
-        *(volatile uint32_t*) (h_flag_ + 12) = UINT32_MAX;   // the hand-off a later stage's graph waits for
+        std::atomic_ref<uint32_t>(*(h_flag_ + 8)).store(UINT32_MAX, std::memory_order_release);
+        std::atomic_ref<uint32_t>(*(h_flag_ + 12)).store(UINT32_MAX, std::memory_order_release);   // the hand-off a later stage's graph waits for
     }
     basalt::kernels::wait_abort_release();   // the bounded device waits (mid chain, commit finisher) fall through
     if (dm_ != nullptr) {   // the peer window stops at its next ring; CUDA0's waits on it pass
@@ -159,10 +160,11 @@ void Verifier::diag(std::FILE* f) const {
     // outside a verify stage these are the last window's numbers (it finished), not the stalled work's
     const char* where = progress().where.load();
     const bool current = where != nullptr && std::strncmp(where, "verify window", 13) == 0;
+    const uint32_t stamp = rd(h_flag_ + 15);   // the last --profile stamp the GPU raised: layer = v >> 8, step = v & 0xff
     std::fprintf(f, "  verify window%s (layers %lld-%lld, device %d): %d tokens at position %lld, host at layer step %u; the GPU rang %u; flags: "
-                    "served %u, plan (A) %u, copies (B) %u, hand-off %u\n", current ? "" : " (last window, not the current stage)",
+                    "served %u, plan (A) %u, copies (B) %u, hand-off %u, stamp layer %u step %u\n", current ? "" : " (last window, not the current stage)",
                  (long long) lb_, (long long) (le_ - 1), device_, last_t_, (long long) last_pos0_, cur_layer_ + 1, rd(h_seq_), rd(h_flag_),
-                 rd(h_flagA_), rd(h_flagB_), rd(h_flag_ + 12));
+                 rd(h_flagA_), rd(h_flagB_), rd(h_flag_ + 12), stamp >> 8, stamp & 0xffu);
     if (tail_on()) std::fprintf(f, "  %s\n", dm_note().c_str() + 2);
 }
 

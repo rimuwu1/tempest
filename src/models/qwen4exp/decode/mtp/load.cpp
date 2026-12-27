@@ -19,7 +19,11 @@ struct Bump {
 };
 
 bool mapped(size_t bytes, void** h, void** d) {
-    if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
+    unsigned int flags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);
+#if defined(BASALT_BACKEND_HIP) || defined(__HIP_PLATFORM_AMD__)
+    flags |= hipHostMallocCoherent;   // the GPU's writes to these reach the host's cache without a flush (as verify's mapped() does)
+#endif
+    if (cudaHostAlloc(h, bytes, flags) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }

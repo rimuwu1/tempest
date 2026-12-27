@@ -1,4 +1,5 @@
 #include "basalt/kernels/doorbell.cuh"
+#include "basalt/kernels/wait_abort.hpp"
 // src/models/qwen4exp/kernels/dec_moe_kernels.cuh - the decode MoE tail's route, stage, wait and test kernels (one TU: dec_moe.cu), on dec_moe.cuh's device code.
 #pragma once
 
@@ -163,14 +164,36 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
             *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
                                                  (a.rows ? 1u << 29 : 0u);
             dm_xring_doorbells(a, s_nx);
-            *(volatile uint32_t*) a.host_seq_m = a.ring;
+            basalt::kernels::doorbell_store_release(a.host_seq_m, a.ring);
             __threadfence_system();
         }
     }
 }
 
+// The two waits below are bounded (wait_abort.hpp): the rows they wait for land in microseconds, but a host that is
+// swapping can hold them past Windows' WDDM TdrDelay (2 s), and a kernel that outlives it takes the card down with
+// it.  A wait that passes kDmWaitBoundNs sets the sticky abort word and falls through; window_intact fails the window.
+// dm_clock() is %globaltimer in ns on CUDA and the steady counter on HIP, which ticks every 40 ns there (the rate
+// peer_flags.cuh scales by), so the elapsed time is scaled to ns before it meets either bound.
+constexpr unsigned long long kDmTickNs =
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    40ull;
+#else
+    1ull;
+#endif
+constexpr unsigned long long kDmWaitBoundNs = 1500000000ull;
+__device__ __forceinline__ bool dm_wait_done(const volatile uint32_t* word, uint32_t ring, unsigned long long t0,
+                                             unsigned long long* abort, unsigned tier) {
+    if (basalt::kernels::doorbell_load_acquire((const uint32_t*) word) >= ring) return true;
+    const unsigned long long el = (dm_clock() - t0) * kDmTickNs;
+    return el > basalt::kernels::kWaitPollNs &&
+           basalt::kernels::wait_give_up(abort, el, kDmWaitBoundNs,
+                                         basalt::kernels::wait_abort_code_of(basalt::kernels::kWaitDmDoorbell, tier, 0u, blockIdx.x));
+}
+
 __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
-                               uint32_t ring, unsigned long long* stats, int layer, int trigger) {
+                               uint32_t ring, unsigned long long* stats, int layer, int trigger,
+                               unsigned long long* abort) {
     if ((trigger & 1) != 0) pdl_trigger();
     if (stats != nullptr) {
         stats[1] = dm_clock();
@@ -179,8 +202,9 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
         dm_stat_record(stats, plan, layer);
         return;
     }
-    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (basalt::kernels::doorbell_load_acquire((const uint32_t*) peer_done) < ring) spin_pause();
-    if (plan->counts[3] > 0) while (basalt::kernels::doorbell_load_acquire((const uint32_t*) host_flag) < ring) spin_pause();
+    const unsigned long long t0 = dm_clock();
+    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (!dm_wait_done(peer_done, ring, t0, abort, 1u)) spin_pause();
+    if (plan->counts[3] > 0) while (!dm_wait_done(host_flag, ring, t0, abort, 2u)) spin_pause();
     __threadfence_system();
     pdl_wait();   // started during the down kernel: its rows are complete once this returns
 }

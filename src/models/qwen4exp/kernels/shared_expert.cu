@@ -497,6 +497,12 @@ __global__ void __launch_bounds__(128) hip_i8row_shexp_t1_kernel(
 
 bool try_launch_hip_i8row_shexp_t1(const NativeSharedWeights& nw, const void* x_q8_1, float* gate, float* up,
                                    const float* g, float* out, int n_embd, int n_ff, cudaStream_t cs) {
+#if defined(_WIN32)
+    // Windows HIP has no cooperative launch, so the plain <<<grid_x, 128>>> launch below carries no residency
+    // guarantee and the kernel's spin on g_hip_shexp_done < gridDim.x deadlocks the queue once any other work is
+    // in flight.  Refuse it: shared_expert_multi's multi-kernel path takes T == 1 instead.
+    return false;
+#endif
     if (nw.gate_type != kNativeI8Row || nw.up_type != kNativeI8Row || nw.down_type != kNativeI8Row) return false;
     if (n_embd <= 0 || n_embd % 32 != 0 || n_ff <= 0 || n_ff % 32 != 0 || n_ff > 8192) return false;
     if ((((uintptr_t) nw.gate_data | (uintptr_t) nw.up_data | (uintptr_t) nw.down_data) & 15u) != 0) return false;

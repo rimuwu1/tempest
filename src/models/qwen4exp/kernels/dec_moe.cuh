@@ -321,7 +321,7 @@ __device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
         *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
                                              (a.rows ? 1u << 29 : 0u);
         dm_xring_doorbells(a, r_cnt + 3);
-        *(volatile uint32_t*) a.host_seq_m = a.ring;
+        basalt::kernels::doorbell_store_release(a.host_seq_m, a.ring);
         __threadfence_system();
     }
 }
@@ -397,7 +397,7 @@ __device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, 
         *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (r_cnt[1] > 0 ? 1u << 28 : 0u) |
                                              (a.rows ? 1u << 29 : 0u);
         dm_xring_doorbells(a, r_cnt + 3);
-        *(volatile uint32_t*) a.host_seq_m = a.ring;
+        basalt::kernels::doorbell_store_release(a.host_seq_m, a.ring);
         __threadfence_system();
     }
 }
@@ -1873,6 +1873,11 @@ int dm_vram_blocks() {
     static int known[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
+    int coop = 0;
+    if (cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess) { cudaGetLastError(); return 0; }
+    // dm_vram_kernel's blocks spin on each other's done[] counters (dm_experts_gu / dm_experts_down), so the grid is
+    // only correct when it is resident at once.  Without cooperative launch there is no such guarantee: no blocks.
+    if (!coop) return 0;
     if (known[dev] == 0) {
         int sms = 0, per = 0;
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||

@@ -226,9 +226,9 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
     check_launch("wait_flag_ge");
 }
 
-__global__ void signal_flag_kernel(volatile uint32_t* flag, uint32_t value) {
+__global__ void signal_flag_kernel(uint32_t* flag, uint32_t value) {
     __threadfence_system();
-    *flag = value;
+    doorbell_store_release(flag, value);
     __threadfence_system();
 }
 

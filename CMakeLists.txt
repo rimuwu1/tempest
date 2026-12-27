@@ -3554,5 +3554,25 @@ if(BUILD_TESTING)
     target_link_libraries(ple_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
     basalt_gpu_test(NAME ple_parity COMMAND ple_parity --selftest)
 
+    # Phase 4: the spinlock-guard, doorbell-graph and fused-router stress tests (GPU, synthetic, no model).
+    add_executable(non_coop_spinlock_guard_test tests/models/qwen4exp/kernels/non_coop_spinlock_guard_test.cu)
+    basalt_mark_hip_sources(tests/models/qwen4exp/kernels/non_coop_spinlock_guard_test.cu)
+    target_include_directories(non_coop_spinlock_guard_test PRIVATE ${_gpu_include_directories})
+    target_link_libraries(non_coop_spinlock_guard_test PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME non_coop_spinlock_guard_test COMMAND non_coop_spinlock_guard_test)
+    set_tests_properties(non_coop_spinlock_guard_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(hip_doorbell_graph_stress tests/models/qwen4exp/kernels/hip_doorbell_graph_stress.cpp)
+    target_include_directories(hip_doorbell_graph_stress PRIVATE ${_gpu_include_directories})
+    target_link_libraries(hip_doorbell_graph_stress PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME hip_doorbell_graph_stress COMMAND hip_doorbell_graph_stress)
+    set_tests_properties(hip_doorbell_graph_stress PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(native_router_multi_parity tests/models/qwen4exp/kernels/native_router_multi_parity.cpp)
+    target_include_directories(native_router_multi_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(native_router_multi_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME native_router_multi_parity COMMAND native_router_multi_parity 1000)
+    set_tests_properties(native_router_multi_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
   endif()
 endif()

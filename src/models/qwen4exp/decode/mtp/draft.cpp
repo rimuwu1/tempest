@@ -1,6 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "basalt/core/spin_wait.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/platform/compiler.hpp"
 
 namespace basalt::core {
@@ -48,6 +49,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     }
     const Clock::time_point t0 = Clock::now();
     if (cs_busy_) {
+        progress_at("mtp draft: the previous round's stream, pre-sync");
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -95,6 +97,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         decode_gaps().mark(6);
         const cudaGraphExec_t first = cond ? cond_exec_[tier_][T] : round_exec_[tier_][T];
         decode_events().record(DecodeEvents::kDraftPre, cs_);
+        progress_at("mtp draft: the chain's graphs, launch", (int64_t) T);
         if (cudaGraphLaunch(first, cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -119,6 +122,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
                 }
                 basalt::platform::load_fence();   // the token was seen: its probability is read after it
             };
+            progress_at("mtp draft: the first draft, wait_step", (int64_t) T);
             wait_step(0);
             // every draft arrived: the graph's kernels are done, only its skipped steps' conditional nodes remain
             bool arrived = cond && ((volatile int32_t*) h_out_)[0] >= 0;
@@ -160,6 +164,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
             // the skipped steps' nodes finish beside the next window; the profile stamps and the logits copy need the end
             const bool sync = !arrived || gstamp_ != nullptr || diag_ != nullptr;
             if (sync) {
+                progress_at("mtp draft: the chain's end, post-sync", (int64_t) n);
                 if (cudaStreamSynchronize(cs_) != cudaSuccess) {
                     err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
                     return false;

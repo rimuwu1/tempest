@@ -348,7 +348,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     const bool do_ple = fl_.do_ple, ple_early = fl_.ple_early;
     const uint32_t* const ple_rows = fl_.ple_rows.data();
     volatile uint32_t* const seq = h_seq_;
-    volatile uint32_t* const flag = h_flag_;
+    uint32_t* const flag = h_flag_;
     const int64_t steps = le_ - lb_;
     while (fl_.k < steps) {
         const int64_t k = fl_.k;
@@ -432,7 +432,8 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             basalt::platform::store_fence();
             ms_host += ms_since(tp);
         }
-        *flag = want;
+        std::atomic_ref<uint32_t>(*flag).store(want, std::memory_order_release);   // the layer's rows are above
+        basalt::platform::store_fence();
         if (tail_on() && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();

@@ -1087,9 +1087,9 @@ __global__ void hip_router_bf16_pair_plan_multi_gfx11_kernel(const float* __rest
     if (t == 0) {
         const unsigned int total_blocks = rows * gridDim.y;
         const unsigned int done =
-            __hip_atomic_fetch_add(&g_hip_route_pair_done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_fetch_add(&g_hip_route_pair_done, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         if (done + 1u == total_blocks) {
-            __hip_atomic_store(&g_hip_route_pair_done, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&g_hip_route_pair_done, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
             is_last = 1;
         } else {
             is_last = 0;

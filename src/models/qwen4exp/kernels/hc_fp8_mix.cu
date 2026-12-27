@@ -1636,6 +1636,10 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
 
     (void) cudaGetLastError();
     const int n_tiles = (a.T + kHipTileT - 1) / kHipTileT;
+// Windows HIP has no cooperative launch, so the fused T == 1 kernel above cannot be made resident: it is a plain
+// <<<g, 256>>> launch that spins on g_hip_cn_done < kHipStreams and g_hip_dn_done < gridDim.x, and any other work
+// in flight (a side stream, the MoE share) leaves it deadlocking the queue.  Take the multi-kernel path below.
+#if !defined(_WIN32)
     if (a.T == 1 && sc.is_gfx11) {
         static int fused_grid[64] = {};
         int dev = 0;
@@ -1662,6 +1666,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
             return cudaGetLastError() == cudaSuccess;
         }
     }
+#endif
     hip_hc_combine_norm_kernel<<<dim3(kHipStreams, (unsigned) a.T, 1u), dim3(256u), 0, stream>>>(in, sc.xn);
     switch (a.T) {
         case 1: launch_hip_down_up<1>(sc, down, up, a, n_tiles, stream); break;
