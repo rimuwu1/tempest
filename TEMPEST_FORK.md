@@ -57,6 +57,7 @@ Tempest (`rimuwu1/tempest`, branch `tempest/main`) fork policy, protected hot-pa
 | 2D | Basalt | `3adae2d` | Lone slot 0 retains startup elastic floor on idle trim (no unmap/remap churn) | Adapted: `trim_keep_cells` helper file-local in `slots.cpp` (upstream `pool_floor_room.hpp` absent); error-wrapper context hunk not taken; test N/A |
 | 2D | Basalt | `c217f6f` | Empty private expert tier (`homes.ram == 0`) charges 0 planned RAM | Adapted: basalt-only one-liner mapped onto Tempest's caldera-lineage `est_ram_bytes` expression |
 | 2D | Basalt | `f3891690` | `CUDA_BINARY_LOADER_THREAD_COUNT` set to min(physical cores, 8) for eager batched starts | `startup.cpp` include + `diagnostics.md` row resolved (kept Tempest's older doc rows); no-op on the HIP backend |
+| 3 | Basalt | `cc71e2c19` `4559fbb18` `f78caf811` `46a174a9c` `717ff1e55` `64de67005` @ `413be71d` | LoRA & control-vector subsystem (adapter core/loaders/kernels) | **STANDALONE_ONLY** per scope rule: wiring rides `session_runtime.hpp`/`slot_window.cpp`/`flags.toml`/qwen4exp-cvec-removal/museglimmer-`places.hpp` lineages absent in Tempest; core+loaders+kernels+2 tests ported with HIP guards; no engine call site → zero overhead |
 
 ## Batch 2 Audit (2A/2B/2C) — 2026-12-28, upstream `bde86b04`
 Inspected all 11 candidate commits (`git show --stat`, `merge-base --is-ancestor` vs HEAD, `git apply --check`, 3-way `git cherry-pick -n` then abort). **No 2B/2C source files were modified; tree left clean except this doc.** Nothing was ALREADY_IN HEAD (every candidate applies-fresh or conflicts, none is a prior cherry-pick).
@@ -167,6 +168,34 @@ Audit-only dry run (`git cherry-pick -n`, then reverted; nothing left in the tre
 - **Feasibility: BLOCKED.** 59 of 79 files conflict (UU/DU), including **every** `6afbcf699`-protected implementation file: `src/kernels/cuda/elementwise.cu` (doorbell `signal_flag_kernel`), `src/models/qwen4exp/decode/verify/execution.cpp` (atomic release + `store_fence`), `hc_fp8_mix.cu` (T==1 persistent launch), `native_router.cu` (barrier reset + `ef2fec7` gfx12 router), `shared_expert.cu` (T1 shexp launch). Plus 12+ DU files absent in Tempest (`verify_inline.hpp`, `dflash2_tap.*`, `dmtp_load.cpp`, `dense_ops_*{attn_prep,candidates}*.cuh`, `hc_fp8_mix_{encoded,io,up}.cuh`, `hc_fused_prims.cuh`, `qsa_prompt_union_tile.cuh`, `cmake/tests_{prefill_cpu,runs_kernels}.cmake`, ...) — Tempest's qwen4exp decode/verify/dflash2 lineage diverged deeply from the fused-kernel base.
 - **Clean sub-hunks: none independently portable.** The 20 files that 3-way-apply clean are (a) headers/parity tests bound to conflicted implementations (`hc_fp8_mix.hpp`, `shared_expert.hpp`, `hc_fp8_mix_ref_parity.cu`, `shared_expert_parity.cpp`, `native_moe.hpp`, `dense_ops.hpp`, `verify_kernels.hpp`, `dflash2_solo.cpp`, `dmtp.*`, `verify/common.hpp`, `attn_chain_kernel.cuh`, 4 test files), (b) glue calling conflicted-file APIs (`qsa_mid.cu`'s new `dense_sk_half` fast path needs the conflicted `dense_sk.cu`), or (c) themselves inside the protected release/doorbell region (`verify_kernels.cu`'s new `release_sys` uses CUDA-only PTX `fence.acq_rel.sys` / `st.release.sys.global.u32` — the exact region `6afbcf699` hardened with `doorbell_store_release`).
 - **Recommendation:** do not force-apply. If any piece is ever wanted (e.g. the QSA `dense_sk_half` qproj fast path), hand-port it after the underlying fused-kernel lineage decision, with a fresh gfx1201 benchmark gate.
+
+## Phase 3 — Basalt LoRA & Control-Vector Subsystem (HIP port) — 2026-12-28, `basalt/main` `413be71d`
+
+**Decision: STANDALONE_ONLY** (scope rule). The subsystem's standalone core/loaders/kernels port cleanly; its wiring does not.
+
+### Ported (tip-state files at `413be71d`, byte-faithful except the adaptations below)
+- Core & loaders: `include/basalt/adapter/{adapter,apply,bank}.hpp`, `src/adapter/{adapter,apply,bank,read_gguf,read_peft}.cpp`, `src/adapter/steps.hpp`
+- Kernels: `include/basalt/kernels/adapter.hpp`, `src/kernels/cuda/{adapter.cuh,adapter.cu,adapter_experts.cu}`
+- Support: `include/basalt/throw.hpp` + `src/platform/throw.cpp` (adapted: Tempest has no `basalt/log_text.hpp`/`log::format_v`; message formatted with `vsnprintf`), registered in `cmake/platform.cmake`'s `platform`
+- Tests: `tests/adapter/adapter_read_test.cpp` (`adapter_read_test`, cpu), `tests/kernels/adapter_parity.cpp` (`adapter_parity`, gpu). `tests/kernels/adapter_bench.cpp` **not ported** (benchmark, not unit test; needs absent `basalt/platform/clock.hpp`)
+- CMake: `adapter_files` (adapter/read_gguf/read_peft; links `artifact platform warnings` — no `json` target, `json_value.hpp` is header-only) + `adapter_bank` (bank/apply; links `adapter_files kernels core ${_gpu_runtime_target}`) after the `kernels` lib; `adapter.cu`/`adapter_experts.cu` appended to `_basalt_kernel_cu_srcs` (so `basalt_mark_hip_sources` covers them)
+
+### HIP adaptations applied
+- `src/adapter/bank.cpp` + `src/kernels/cuda/adapter.cuh`: `<cuda_runtime.h>` → `"basalt/gpu/runtime.hpp"` (CUDA pass-through / HIP HAL; `cuda_bf16.h`/`cuda_fp16.h` kept — resolve via `include/basalt/gpu/hip_shim/` under HIP)
+- `__grid_constant__` guarded at all 8 sites (`adapter.cu` ×7, `adapter_experts.cu` ×1) with `#if !defined(BASALT_BACKEND_HIP)` per instruction; `runtime.hpp`'s HIP no-op of the macro is the belt-and-braces second layer (same mechanism `dec_moe_host.cuh:345` relies on)
+- **Wave32 verified clean:** all reductions use explicit `tid & 31`/`tid >> 5` lane/warp math, full-mask `__shfl_xor_sync`/`__shfl_sync` 32-lane butterflies (`subwarp_reduce_256`, `shrink_pair_*`, `shrink_256`), block-uniform `__syncthreads()` only; `kWarps = kThreads/32`, `kFullMask` 32-bit. No `__reduce_*`/`__ballot`/`__activemask`/wave64 assumptions
+- **Zero `cublas`/PTX/`asm`/TMA/`cp.async`/cooperative-groups deps** in `adapter.cu`/`adapter_experts.cu` (grep-verified); launches go through Tempest's `pdl.hpp` `launch_pdl` (plain `<<<>>>` under HIP, `pdl_wait()` a no-op)
+- Host-side syntax-checked with `g++ -std=c++20 -fsyntax-only`: `adapter.cpp`, `apply.cpp`, `read_gguf.cpp`, `read_peft.cpp`, `throw.cpp`, `adapter_read_test.cpp` clean; `bank.cpp` clean up to stub gaps only (`cudaSetDevice`/template `cudaMalloc` — both present in the real `runtime.hpp`). No `cmake --build` run (instruction); `adapter_parity`/`adapter_read_test` unrun — build + test gate pending
+
+### Why the wiring was NOT ported (lineage gaps)
+- **Engine/serve:** upstream request wiring rides `src/program/serve/{session_runtime.hpp,slot_window.cpp,session_write.cpp}` + `state.hpp`/`request_*` refactors — all absent in Tempest; CLI flags ride `data/flags.toml` + `src/program/cli/flag_help.inc` — absent (Tempest's flag system differs; `arguments.cpp`'s `model::ModelAdapter` is the model-registry seam, unrelated)
+- **qwen4exp:** `cc71e2c19` deletes `kernels/cvec.hpp`/`cvec.cu` (Tempest still on the standalone-control-vector lineage) and adds `adapters.hpp` + verify/expert_dispatch/layout/prefill integration on Tempest's diverged, `6afbcf699`-protected decode stack
+- **museglimmer:** session wiring needs new `places.hpp` (`At`/`place_of`), `Geometry::adapter_rank`, 4-param `PromptPath::bytes`, `Shared::{gu,ad_z}` — Tempest's museglimmer is the pre-split lineage (5-param `attach_bytes`, diverged `prompt.cpp`); `9801fcc` is docs-only
+- **serve (Python):** no `serve/adapters.py`; `18ad0bb`/`7a55997`/`5f3dd69`/`06a23a6`/`e1489f9` ride upstream's router/startup/openapi refactors Tempest's diverged serve lacks
+- **model seam:** `model/adapter.hpp`'s `adapter_id`/`set_adapter` virtuals + `LoadRequest::adapters` + `set_control_vector` removal ripple through every model's session
+
+### Zero-overhead fast path
+Nothing links `adapter_files`/`adapter_bank`, and no kernel call site exists, so a running engine allocates, launches and logs nothing for adapters (the `kernels` objects are pulled only on demand and nothing references the adapter symbols). The invariant upstream states — "an engine without adapters has no bank" — holds trivially until the wiring lands. Re-audit the full wiring only after the `session_runtime`/`slot_window`/`flags.toml` lineages and the qwen4exp cvec→adapters migration land in Tempest.
 
 ## Do-Not-Port Blocklist
 - **Caldera `5a39e09`, `4966052`:** `-6.5%` Spec=32 regression.

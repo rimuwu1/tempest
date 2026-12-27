@@ -1187,7 +1187,9 @@ set(_basalt_kernel_cu_srcs
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
-                        src/kernels/cuda/exl3_kernels.cu)
+                        src/kernels/cuda/exl3_kernels.cu
+                        src/kernels/cuda/adapter.cu
+                        src/kernels/cuda/adapter_experts.cu)
 basalt_mark_hip_sources(${_basalt_kernel_cu_srcs})
 add_library(kernels STATIC ${_basalt_kernel_cu_srcs} src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
@@ -1200,6 +1202,15 @@ endif()
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
 target_link_libraries(kernels PUBLIC core artifact kernels_tile)
+
+# ---- LoRA adapters and control vectors (Phase 3, standalone library: no model or serve wiring yet) ----
+# Read from their files (host only) and held on the cards beside the weights; no engine calls them until the
+# qwen4exp/museglimmer/serve wiring lands, so an engine without adapters allocates, launches and logs nothing.
+add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
+target_link_libraries(adapter_files PUBLIC artifact platform warnings)
+add_library(adapter_bank STATIC src/adapter/bank.cpp src/adapter/apply.cpp)
+target_include_directories(adapter_bank PRIVATE ${_gpu_include_directories})
+target_link_libraries(adapter_bank PUBLIC adapter_files kernels core ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP AND BASALT_BACKEND STREQUAL "CUDA")
 # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
 if(BUILD_TESTING)
@@ -2152,6 +2163,17 @@ add_executable(elementwise_parity tests/kernels/elementwise_parity.cpp)
 target_include_directories(elementwise_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(elementwise_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
+
+# an adapter's low-rank step beside a projection: windows, prompt chunks and routed experts against FP64 (GPU, synthetic)
+add_executable(adapter_parity tests/kernels/adapter_parity.cpp)
+target_include_directories(adapter_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(adapter_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME adapter_parity COMMAND adapter_parity)
+
+# the adapter readers on files written here (no model, no GPU)
+add_executable(adapter_read_test tests/adapter/adapter_read_test.cpp)
+target_link_libraries(adapter_read_test PRIVATE adapter_files)
+basalt_cpu_test(NAME adapter_read_test COMMAND adapter_read_test)
 
 # the device layernorm of a row, and the fused rms_norm_rows + q8_1, against the host loop and the two calls they
 # replace (bitwise; a one-ULP layernorm difference is reported with its distance)
