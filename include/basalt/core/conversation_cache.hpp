@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/conversation_buffer.hpp"
+#include "basalt/core/conversation_drop.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -484,6 +485,8 @@ public:
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
     size_t evictions() const { return evictions_; }
+    /// Called with each park destroyed for room, before its memory goes; one handed to the disk tier is not dropped.
+    void on_drop(std::function<void(const SavedConversation&, ConversationDrop)> note) { drop_note_ = std::move(note); }
     ConversationSegmentPool& segment_pool() { return segment_pool_; }
     const ConversationSegmentPool& segment_pool() const { return segment_pool_; }
     bool has_recyclable_slot() const {
@@ -645,7 +648,9 @@ public:
     // Release the old one-slot park before allocating its replacement.
     bool drop_untiered_park(size_t recycle_limit = 0) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
-        recycle_slot(take(0), recycle_limit, /*replace_pool=*/false);
+        SavedConversation gone = take(0);
+        drop_note_(gone, ConversationDrop::Replaced);
+        recycle_slot(std::move(gone), recycle_limit, /*replace_pool=*/false);
         ++evictions_;
         return true;
     }
@@ -668,8 +673,10 @@ public:
         held += extra;
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         if (budgeted_bytes() > budget_ - held - incoming) reuse_ = {};
-        while (entries_.size() - slot_count_ >= slots_ || bytes_ - slot_bytes_ > budget_ - held - incoming)
-            if (!evict_oldest(false)) break;
+        while (entries_.size() - slot_count_ >= slots_ || bytes_ - slot_bytes_ > budget_ - held - incoming) {
+            const auto cause = bytes_ - slot_bytes_ > budget_ - held - incoming ? ConversationDrop::Budget : ConversationDrop::Count;
+            if (!evict_oldest(false, cause)) break;
+        }
         return true;
     }
 
@@ -683,7 +690,7 @@ public:
         const size_t n = image.bytes();
         while (slot_count_ > 0 &&
                (slot_count_ >= limit || (enabled() && slot_count_ >= keep && slot_bytes_ + n > budget_)) &&
-               evict_oldest(true, recycle_limit)) {}
+               evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
         if (limit == 0) {
             if (spill_) spilled_.push_back(std::move(image));
             return;
@@ -715,7 +722,7 @@ public:
     size_t evict_until_fits(Fits fits, Drain drain) {
         size_t n = 0;
         while (!fits()) {
-            if (!evict_oldest(false) && !evict_oldest(true)) break;
+            if (!evict_oldest(false, ConversationDrop::HostRam) && !evict_oldest(true, ConversationDrop::HostRam)) break;
             ++n;
             if (spill_) drain();
         }
@@ -847,7 +854,7 @@ private:
     // the hours idle since the last take. Either policy picks within the kind asked for: each kind has its own
     // limit, and an idle slot's park is usually the one the next turn makes room for. False when there is none of
     // that kind.
-    bool evict_oldest(bool from_slot, size_t recycle_limit = 0) {
+    bool evict_oldest(bool from_slot, ConversationDrop cause, size_t recycle_limit = 0) {
         size_t pick = entries_.size();
         double best = 0;
         if (value_eviction_) {
@@ -868,7 +875,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
         forget(gone);
         if (spill_) spilled_.push_back(std::move(gone));
-        else recycle_slot(std::move(gone), recycle_limit);
+        else { drop_note_(gone, cause); recycle_slot(std::move(gone), recycle_limit); }
         ++evictions_;
         return true;
     }
@@ -886,6 +893,7 @@ private:
     size_t locked_ = 0;
     std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
     bool value_eviction_ = false;
+    std::function<void(const SavedConversation&, ConversationDrop)> drop_note_ = [](const auto&, auto) {};
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;

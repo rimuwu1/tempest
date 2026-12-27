@@ -101,6 +101,12 @@ inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, in
     return admit_slot >= 0 && n_slots > 1 && (size_t) admit_slot < n_slots && !has_ppl && prompt_cache > 0;
 }
 
+/// Whether the engine can park and resume a prompt that carries media (`prefill_yield_media=1` in INFO): either
+/// cooperative mid-chunk yield (`prefill_yieldable`), or batched chunk-boundary admission yield (`BYIELD <slot>`).
+inline bool prefill_yields_media(bool yieldable, int batch, int prompt_cache, int window_rows, int alone_rows) {
+    return yieldable || (batch > 1 && prompt_cache > 0 && (window_rows > 0 || alone_rows > 0));
+}
+
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
                                         int window_rows, int alone_rows, int beside_rows, bool one_part = false) {

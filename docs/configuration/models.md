@@ -60,8 +60,9 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 - A request for the loaded model runs at once while nothing waits. Once a request for another model waits, later arrivals queue behind it.
 - The head of the queue picks the next model; its swap starts when the running requests finish. The model takes every request queued
   for it at that moment, in one batch.
-- A failed load answers its batch with a 503 naming the model, and the queue goes on. A load tries twice. With one model, a failed start
-  load ends the server.
+- A failed load answers its batch with a 503 naming the model, and the queue goes on. If the engine exits before `READY` without
+  a useful log line for that attempt, the server reports its exit status when available. A swap gets at most two load attempts.
+  With one model, a failed start-up load ends the server.
 
 ## What a swap keeps
 

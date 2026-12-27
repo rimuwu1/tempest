@@ -497,9 +497,9 @@ class ProcessEngine:
                 except OSError:
                     pass
             try:
-                self.proc.wait(timeout=5)
+                status = self.proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
-                pass
+                status = None
             ready_pump.join(timeout=2)
             if self.err_pump is not None:               # the last lines, a crash's among them, reach the log first
                 self.err_pump.join(timeout=2)
@@ -523,8 +523,12 @@ class ProcessEngine:
                 reason = f"the engine did not report READY within {ENGINE_READY_S:.0f} s"
             elif errors := start_errors(log, log_start):   # the engine's own reason
                 reason = "; ".join(dict.fromkeys(errors))
+            elif last := start_last_line(log, log_start):
+                reason = last
+            elif status is not None:
+                reason = f"{self._format_exit_status(status)} before it was ready"
             else:
-                reason = start_last_line(log, log_start) or "the engine exited before it was ready"
+                reason = "the engine closed its output before it was ready (no exit status)"
             raise EngineStartError(reason + start_failure_hint(log, log_start), log)
         self.known_ctx = self.max_context   # survives a failed restart
         # an engine's own version (INFO engine=) beats the BUILD.json fallback
