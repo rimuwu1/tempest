@@ -126,7 +126,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             }
         }
         if (!w.from_sfx) {
-            const int rep_most = wide_ok ? std::min(lookup_most, 32) : most;
+            const bool rep_ok = lone_round && !constrained && sl.lp_top < 0 && sl.bias.empty();
+            const int rep_most = wide_ok ? std::min(lookup_most, 32)
+                : rep_ok ? (int) std::min<int64_t>({(int64_t) std::min(16, std::max(s.max_window(), s.max_lookup_window())),
+                                                    slot_context(b) - sl.p, (int64_t) limit,
+                                                    own_limit > 0 ? (int64_t) own_limit : INT64_MAX})
+                         : most;
             const int k = sl.sfx->propose(rep_most - 1, sl.sbuf);
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
