@@ -5,8 +5,12 @@
 use iced::widget::{button, container};
 use iced::{Border, Color, Shadow};
 
+/// Asymmetric padding — iced's `From` conversions only cover symmetric pairs.
+pub fn pad(top: f32, right: f32, bottom: f32, left: f32) -> iced::padding::Padding {
+    iced::padding::Padding { top, right, bottom, left }
+}
+
 pub const BG: Color = Color::from_rgb(8.0 / 255.0, 11.0 / 255.0, 16.0 / 255.0);           // #080B10
-pub const SIDEBAR: Color = Color::from_rgb(10.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0);     // #0A0E14
 pub const SURFACE: Color = Color::from_rgb(12.0 / 255.0, 16.0 / 255.0, 23.0 / 255.0);     // #0C1017
 pub const SURFACE_ALT: Color = Color::from_rgb(17.0 / 255.0, 23.0 / 255.0, 34.0 / 255.0); // #111722
 pub const RAISED: Color = Color::from_rgb(27.0 / 255.0, 36.0 / 255.0, 51.0 / 255.0);      // #1B2433
@@ -20,8 +24,6 @@ pub const FG_3: Color = Color::from_rgb(108.0 / 255.0, 123.0 / 255.0, 140.0 / 25
 
 // Tempest slime cyan accent (aliased as EMBER/OLIVINE/SULFUR/GARNET for caller compatibility)
 pub const SLIME: Color = Color::from_rgb(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0);     // #38BDF8
-pub const SLIME_HOT: Color = Color::from_rgb(125.0 / 255.0, 211.0 / 255.0, 252.0 / 255.0);// #7DD3FC
-pub const SLIME_DEEP: Color = Color::from_rgb(2.0 / 255.0, 132.0 / 255.0, 199.0 / 255.0); // #0284C7
 pub const EMBER: Color = SLIME;
 pub const EMBER_LINE: Color = Color::from_rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.42);
 pub const OLIVINE: Color = Color::from_rgb(74.0 / 255.0, 222.0 / 255.0, 128.0 / 255.0);   // #4ADE80
@@ -29,22 +31,101 @@ pub const SULFUR: Color = Color::from_rgb(250.0 / 255.0, 204.0 / 255.0, 21.0 / 2
 pub const GARNET: Color = Color::from_rgb(244.0 / 255.0, 63.0 / 255.0, 94.0 / 255.0);     // #F43F5E
 pub const GLASS: Color = Color::from_rgb(129.0 / 255.0, 140.0 / 255.0, 248.0 / 255.0);    // #818CF8
 
-pub fn sidebar_style(_theme: &iced::Theme) -> container::Style {
+// Web-console tokens (`serve/web/app.css`), exact hexes.
+pub const ACCENT: Color = SLIME;                                                          // #38BDF8
+pub const WARN: Color = SULFUR;                                                           // #FACC15
+pub const ERR: Color = GARNET;                                                            // #F43F5E
+pub const OK: Color = OLIVINE;                                                            // #4ADE80
+pub const T_VRAM: Color = Color::from_rgb(184.0 / 255.0, 201.0 / 255.0, 220.0 / 255.0);   // #B8C9DC
+pub const T_PEER: Color = GLASS;                                                          // #818CF8
+pub const T_CPU: Color = Color::from_rgb(71.0 / 255.0, 85.0 / 255.0, 105.0 / 255.0);      // #475569
+pub const MISS: Color = Color::from_rgb(143.0 / 255.0, 160.0 / 255.0, 174.0 / 255.0);     // #8FA0AE
+pub const POPOVER: Color = Color::from_rgb(9.0 / 255.0, 11.0 / 255.0, 13.0 / 255.0);      // #090B0D (.pp)
+pub const TAIL_BG: Color = Color::from_rgba(9.0 / 255.0, 11.0 / 255.0, 13.0 / 255.0, 0.94);
+
+// Layout tokens (app.css :root): gut 40 px, head 60/64 px, foot 36 px.
+pub const GUT: f32 = 40.0;
+pub const HEAD_H: f32 = 60.0;
+pub const FOOT_H: f32 = 36.0;
+pub const PANEL_H: f32 = 380.0;   // clamp(360px, 40vh, 520px) at the 1280x800 target
+
+// The heat scale: 0..400 tok/s and up (app.js HEAT); only live decode/prefill figures use it.
+const HEAT: [(f32, [u8; 3]); 6] = [
+    (0.0, [30, 41, 59]),
+    (0.32, [12, 74, 110]),
+    (0.54, [2, 132, 199]),
+    (0.74, [56, 189, 248]),
+    (0.88, [125, 211, 252]),
+    (1.0, [224, 242, 254]),
+];
+
+pub fn heat_at(t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let i = HEAT.iter().position(|s| s.0 >= t).unwrap_or(HEAT.len() - 1);
+    let b = HEAT[i.max(1)];
+    let a = HEAT[i.saturating_sub(1)];
+    let f = if b.0 == a.0 { 0.0 } else { (t - a.0) / (b.0 - a.0) };
+    let mix = |k: usize| (a.1[k] as f32 + (b.1[k] as f32 - a.1[k] as f32) * f) / 255.0;
+    Color::from_rgb(mix(0), mix(1), mix(2))
+}
+
+pub fn topbar_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(SIDEBAR.into()),
+        background: Some(BG.into()),
         border: Border {
             color: LINE_SOFT,
             width: 0.0,
             radius: 0.0.into(),
         },
-        shadow: Shadow::default(),
         text_color: Some(FG),
+        ..Default::default()
     }
 }
 
-pub fn vrule_style(_theme: &iced::Theme) -> container::Style {
+pub fn tail_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(LINE_SOFT.into()),
+        background: Some(TAIL_BG.into()),
+        border: Border {
+            color: LINE_SOFT,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(FG_3),
+        ..Default::default()
+    }
+}
+
+pub fn popover_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(POPOVER.into()),
+        border: Border {
+            color: LINE,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        text_color: Some(FG_2),
+        ..Default::default()
+    }
+}
+
+pub fn pane_card_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(SURFACE.into()),
+        border: Border {
+            color: LINE_SOFT,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        text_color: Some(FG),
+        ..Default::default()
+    }
+}
+
+pub fn pane_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::TRANSPARENT.into()),
+        border: Border::default(),
+        text_color: Some(FG_2),
         ..Default::default()
     }
 }
@@ -158,28 +239,6 @@ pub fn btn_danger(_theme: &iced::Theme, status: button::Status) -> button::Style
             radius: 7.0.into(),
         },
         shadow: Shadow::default(),
-    }
-}
-
-pub fn btn_nav(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        let (bg, fg) = if active {
-            (SURFACE_ALT, FG)
-        } else if matches!(status, button::Status::Hovered) {
-            (Color::from_rgb(15.0 / 255.0, 19.0 / 255.0, 23.0 / 255.0), FG_2)
-        } else {
-            (Color::TRANSPARENT, FG_3)
-        };
-        button::Style {
-            background: Some(bg.into()),
-            text_color: fg,
-            border: Border {
-                color: if active { LINE } else { Color::TRANSPARENT },
-                width: if active { 1.0 } else { 0.0 },
-                radius: 6.0.into(),
-            },
-            shadow: Shadow::default(),
-        }
     }
 }
 

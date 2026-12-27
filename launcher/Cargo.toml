@@ -6,13 +6,16 @@ license = "MIT"
 description = "Tempest — Zero-VRAM native launcher, model manager, VRAM app closer, chat, API log, and pi/OpenCode sync for local LLM engines."
 
 [dependencies]
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "advanced"] }
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "advanced", "canvas", "svg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
+pulldown-cmark = "0.12"
+portable-pty = "0.8"
+vtparse = "0.5"
 
 [profile.release]
 opt-level = "s"
