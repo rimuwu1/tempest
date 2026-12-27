@@ -319,11 +319,15 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
 
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
 
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq) {
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool split) {
     Pack p;
     p.geo = g;
     p.has_stq = has_stq;
-    return attach_bytes(p, context, kv, sessions, drafter) + 256 * kMiB;
+    // Beside them: kernel modules, cuBLAS, stream resources, and with several slots what the others hold before their first
+    // cells (logits, rings, window graphs), which no plan counts. A lone session on one card used under 64 MiB of it at 256K
+    // tokens with a 4096-token picture.
+    const uint64_t uncounted = (sessions > 1 || split ? 256 : 96) * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter) + uncounted;
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {

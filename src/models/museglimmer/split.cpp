@@ -140,12 +140,12 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c))
                 taken += floor_shapes_[(size_t) k].plan.conv(want) +
-                         (k == 0 ? shared_bytes(g, want, kv_, n_sess, has_drafter(), pack_.has_stq)
+                         (k == 0 ? shared_bytes(g, want, kv_, n_sess, has_drafter(), pack_.has_stq, true)
                                  : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq));
         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), gran, cut_.begin(c), cut_.end(c), c == 0);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own =
-            c == 0 ? shared_bytes(g, want, kv_, n_sess, has_drafter(), pack_.has_stq) + kSessionOwn
+            c == 0 ? shared_bytes(g, want, kv_, n_sess, has_drafter(), pack_.has_stq, true) + kSessionOwn
                    : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
         if (need > free_b) {
@@ -199,7 +199,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = (i == 0 ? reserve + vision_room(pack, ask.req.vision, draft) : 0) + kSplitMargin;
-        const uint64_t ws = i == 0 ? shared_bytes(g, want, kv, n, draft, pack.has_stq) : later_card_bytes(g, n, draft, pack.has_stq);
+        const uint64_t ws = i == 0 ? shared_bytes(g, want, kv, n, draft, pack.has_stq, true) : later_card_bytes(g, n, draft, pack.has_stq);
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
     }
