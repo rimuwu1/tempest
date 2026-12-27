@@ -1198,9 +1198,11 @@ class GpuChoice(unittest.TestCase):
         from serve.engine.vision import child_env
         env = child_env({"gpu": 1})
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "1")
+        self.assertEqual(env["HIP_VISIBLE_DEVICES"], "1")
         self.assertEqual(env["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
         plain = child_env({})                     # no choice: the environment unchanged
         self.assertEqual(plain.get("CUDA_VISIBLE_DEVICES"), os.environ.get("CUDA_VISIBLE_DEVICES"))
+        self.assertEqual(plain.get("HIP_VISIBLE_DEVICES"), os.environ.get("HIP_VISIBLE_DEVICES"))
         self.assertEqual(plain.get("CUDA_DEVICE_ORDER"), os.environ.get("CUDA_DEVICE_ORDER"))
 
     def test_vision_sidecar_args(self):
@@ -1266,9 +1268,12 @@ class GpuChoice(unittest.TestCase):
         env = child_env({"gpu": "0,1"})
         pinned = vision_env(env, "2")                       # the sidecar's own card, in gpu's numbering
         self.assertEqual(pinned["CUDA_VISIBLE_DEVICES"], "2")
+        self.assertEqual(pinned["HIP_VISIBLE_DEVICES"], "2")
         self.assertEqual(pinned["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
         self.assertEqual(vision_env(env, 2)["CUDA_VISIBLE_DEVICES"], "2")   # a number as well as a string
+        self.assertEqual(vision_env(env, 2)["HIP_VISIBLE_DEVICES"], "2")
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")                # the engine's environment untouched
+        self.assertEqual(env["HIP_VISIBLE_DEVICES"], "0,1")
         self.assertIs(vision_env(env, "cpu"), env)                          # the other modes inherit it
         self.assertIs(vision_env(env, "dynamic"), env)
         self.assertIsNone(vision_card("off"))

@@ -57,10 +57,15 @@ size_t act_row_bytes(int64_t n_embd) {
 
 /// Whether the current device runs the tile products for L: the tiles are built for Blackwell (an Ada peer keeps q8_1).
 bool tile_layer(const basalt::kernels::NativeExpertLayout& L) {
+#if defined(BASALT_BACKEND_HIP)
+    (void) L;
+    return false;
+#else
     if (!basalt::kernels::moe::tile_layout_ok(L)) return false;
     int dev = 0, major = 0;
     return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
            major >= 12;
+#endif
 }
 
 /// A layer's experts for the plan block `dm` (device): the tile products on rows in `xh`, h in `scratch`, rows into `out`.

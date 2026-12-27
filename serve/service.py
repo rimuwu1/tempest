@@ -436,18 +436,8 @@ class Service:
         return self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
 
     def free_vram_mib(self) -> int | None:
-        """Free VRAM on the first GPU from NVML; None when unreadable (nothing is then refused)."""
-        try:
-            from serve.util.telemetry import _Nvml
-            nv = _Nvml(int(getattr(self, "gpu_index", 0) or 0))
-            if not nv.ok():
-                return None
-            m = nv.Mem()
-            if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
-                return None
-            return int(m.free >> 20)
-        except Exception:
-            return None
+        """Free VRAM on the first GPU from NVML or AMD sysfs; None when unreadable (nothing is then refused)."""
+        return vram.free_mib(int(getattr(self, "gpu_index", 0) or 0))
 
     def stop(self):
         """Shutdown has begun: a request still in flight no longer restarts the engine."""
@@ -924,21 +914,14 @@ class Service:
         return None
 
     def used_vram_mib(self) -> int | None:
-        """VRAM in use on the engine's GPUs from NVML (every process on them); None when unreadable."""
-        try:
-            from serve.util.telemetry import _Nvml
-            total = 0
-            for i in getattr(self, "gpu_indices", None) or [int(getattr(self, "gpu_index", 0) or 0)]:
-                nv = _Nvml(int(i))
-                if not nv.ok():
-                    return None
-                m = nv.Mem()
-                if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
-                    return None
-                total += int(m.used >> 20)
-            return total
-        except Exception:
-            return None
+        """VRAM in use on the engine's GPUs from NVML or AMD sysfs (every process on them); None when unreadable."""
+        total = 0
+        for i in getattr(self, "gpu_indices", None) or [int(getattr(self, "gpu_index", 0) or 0)]:
+            used = vram.used_mib(int(i))
+            if used is None:
+                return None
+            total += used
+        return total
 
     def start_idle_sleep(self, announce: bool = True, name: str | None = None):
         """Put the model to sleep after idle_sleep_s; `announce` prints the line, naming `name` when given."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 import ctypes
 import os
 
-from serve.util.telemetry import _Nvml
+from serve.util.telemetry import _AmdSysfs, _Nvml
 
 
 class _ProcInfo(ctypes.Structure):
@@ -73,18 +73,51 @@ def process_mib(pid: int, gpus: list[int] | None = None) -> int | None:
     return None if by is None else sum(by.values())
 
 
-def free_mib(index: int) -> int | None:
-    """Free memory on GPU `index` in MiB; None when unreadable."""
+def _amd_mem_bytes(index: int, root: str = "/sys/class/drm") -> tuple[int, int] | None:
+    """(total_bytes, used_bytes) for AMD GPU `index` from sysfs; None when unavailable."""
+    amd = _AmdSysfs(index, root=root)
+    if not amd.ok():
+        return None
+    total = amd._read(os.path.join(amd.dev, "mem_info_vram_total"))
+    used = amd._read(os.path.join(amd.dev, "mem_info_vram_used"))
+    if total is None or used is None:
+        return None
+    return total, used
+
+
+def free_mib(index: int, drm_root: str = "/sys/class/drm") -> int | None:
+    """Free memory on GPU `index` in MiB from NVML or AMD sysfs; None when unreadable."""
     try:
         nv = _Nvml(index)
-        if not nv.ok():
-            return None
-        m = nv.Mem()
-        if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
-            return None
-        return int(m.free >> 20)
+        if nv.ok():
+            m = nv.Mem()
+            if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
+                return None
+            return int(m.free >> 20)
     except Exception:
         return None
+    mem = _amd_mem_bytes(index, root=drm_root)
+    if mem is None:
+        return None
+    total, used = mem
+    return int(max(0, total - used) >> 20)
+
+
+def used_mib(index: int, drm_root: str = "/sys/class/drm") -> int | None:
+    """Used memory on GPU `index` in MiB from NVML or AMD sysfs; None when unreadable."""
+    try:
+        nv = _Nvml(index)
+        if nv.ok():
+            m = nv.Mem()
+            if nv.lib.nvmlDeviceGetMemoryInfo(nv.dev, ctypes.byref(m)) != 0:
+                return None
+            return int(m.used >> 20)
+    except Exception:
+        return None
+    mem = _amd_mem_bytes(index, root=drm_root)
+    if mem is None:
+        return None
+    return int(mem[1] >> 20)
 
 
 def holders(gpus: list[int] | None = None, ignore: int | None = None) -> str:

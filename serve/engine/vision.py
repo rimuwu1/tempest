@@ -896,9 +896,11 @@ def engine_args(cfg: dict) -> list[str]:
 def child_env(cfg: dict) -> dict:
     """The engine environment: only the --gpu cards are visible."""
     env = dict(os.environ)
-    if gpu_list(cfg):                              # number cards as nvidia-smi does
+    if gpu_list(cfg):                              # number cards as nvidia-smi / rocm-smi does
+        gpus = ",".join(str(i) for i in gpu_list(cfg))
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
-        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+        env["CUDA_VISIBLE_DEVICES"] = gpus
+        env["HIP_VISIBLE_DEVICES"] = gpus
     return env
 
 
@@ -934,18 +936,23 @@ def vision_env(env: dict, mode) -> dict:
     env = dict(env)
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     env["CUDA_VISIBLE_DEVICES"] = str(card)
+    env["HIP_VISIBLE_DEVICES"] = str(card)
     return env
 
 
 def gpu_card_name(index: int) -> str | None:
-    """A card's name from one nvidia-smi query; None if unavailable."""
+    """A card's name from nvidia-smi or AMD sysfs; None if unavailable."""
     try:
         out = subprocess.run(["nvidia-smi", "-i", str(index), "--query-gpu=name", "--format=csv,noheader"],
                              capture_output=True, text=True, timeout=5)
         name = out.stdout.strip().splitlines()[0].strip() if out.returncode == 0 and out.stdout.strip() else ""
+        if name:
+            return name.removeprefix("NVIDIA GeForce ").removeprefix("NVIDIA ") or None
     except (OSError, subprocess.SubprocessError):
-        return None
-    return name.removeprefix("NVIDIA GeForce ").removeprefix("NVIDIA ") or None
+        pass
+    from serve.util.telemetry import _AmdSysfs
+    amd = _AmdSysfs(index)
+    return amd.name() if amd.ok() else None
 
 
 def vision_item(vision: dict | None, cfg: dict) -> str | None:

@@ -359,10 +359,12 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
 std::vector<GpuCard> visible_gpus(bool& known) {
 #if defined(BASALT_BACKEND_HIP)
     const NvmlCards nv = read_hip();
+    const char* env = std::getenv("HIP_VISIBLE_DEVICES");
+    if (env == nullptr) env = std::getenv("ROCR_VISIBLE_DEVICES");
 #else
     const NvmlCards nv = read_nvml();
-#endif
     const char* env = std::getenv("CUDA_VISIBLE_DEVICES");
+#endif
     if (env == nullptr) {
         known = nv.ok;
         return nv.cards;
@@ -398,9 +400,13 @@ void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& car
         if (!list.empty()) list += ',';
         list += (i >= 0 && (size_t) i < visible.size()) ? visible[(size_t) i].token : std::to_string(i);
     }
+#if defined(BASALT_BACKEND_HIP)
+    basalt::platform::set_env("HIP_VISIBLE_DEVICES", list);
+#else
     // numbers are nvidia-smi's, which is the PCI bus order; CUDA's own default order differs
     basalt::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     basalt::platform::set_env("CUDA_VISIBLE_DEVICES", list);
+#endif
 }
 
 // a card named only by its index

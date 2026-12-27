@@ -5,7 +5,9 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
+from serve.engine.vision import child_env, gpu_card_name, vision_env
 from serve.util import telemetry
 from serve.util.telemetry import _AmdSysfs, _amd_cards, _parse_rocm_smi
 
@@ -178,6 +180,27 @@ GPU[1]\t\t: Card Series: \t\tRadeon 680M
     def test_empty_or_junk_yields_nothing(self):
         self.assertEqual(_parse_rocm_smi(""), {})
         self.assertEqual(_parse_rocm_smi("WARNING: deprecated\nno gpu lines here\n"), {})
+
+    def test_gpu_card_name_falls_back_to_amd_sysfs_when_nvidia_smi_absent(self):
+        fake = mock.MagicMock()
+        fake.ok.return_value = True
+        fake.name.return_value = "AMD Radeon RX 7900 XT"
+        with mock.patch("serve.engine.vision.subprocess.run", side_effect=FileNotFoundError), \
+                mock.patch.object(telemetry, "_AmdSysfs", return_value=fake):
+            self.assertEqual(gpu_card_name(0), "AMD Radeon RX 7900 XT")
+        fake.ok.return_value = False
+        with mock.patch("serve.engine.vision.subprocess.run", side_effect=FileNotFoundError), \
+                mock.patch.object(telemetry, "_AmdSysfs", return_value=fake):
+            self.assertIsNone(gpu_card_name(9))
+
+    def test_hip_visible_devices_in_child_and_vision_env(self):
+        env = child_env({"gpu": "1,2"})
+        self.assertEqual(env["HIP_VISIBLE_DEVICES"], "1,2")
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "1,2")
+        pinned = vision_env(env, "3")
+        self.assertEqual(pinned["HIP_VISIBLE_DEVICES"], "3")
+        self.assertEqual(pinned["CUDA_VISIBLE_DEVICES"], "3")
+        self.assertEqual(env["HIP_VISIBLE_DEVICES"], "1,2")
 
 
 if __name__ == "__main__":
