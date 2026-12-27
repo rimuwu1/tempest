@@ -1,0 +1,128 @@
+//! Installed model scanner + curated recommended models catalog.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InstalledModel {
+    pub id: String,
+    pub display_name: String,
+    pub file_name: String,
+    pub path: String,
+    pub size_gib: f64,
+    pub config_path: Option<String>,
+    pub port: u16,
+    pub default_spec: u32,
+}
+
+impl fmt::Display for InstalledModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.display_name)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecommendedModel {
+    pub name: String,
+    pub role: String,
+    pub vram_tier: String,
+    pub quant: String,
+    pub size_note: String,
+    pub speed_note: String,
+    pub url: String,
+}
+
+pub fn recommended_catalog() -> Vec<RecommendedModel> {
+    vec![
+        RecommendedModel {
+            name: "Swift-Qwen4-35B-A3B-NVFP4".into(),
+            role: "Coding · Specs · Audits".into(),
+            vram_tier: "16 GB VRAM / 32 GB RAM".into(),
+            quant: "NVFP4 (.basalt)".into(),
+            size_note: "~32 GiB on SSD (19.6 GiB loaded)".into(),
+            speed_note: "~128–280 t/s decode · ~6,000 t/s prefill @ 72K".into(),
+            url: "https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-NVFP4-Basalt".into(),
+        },
+        RecommendedModel {
+            name: "Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50".into(),
+            role: "Creative · Vision · 256K".into(),
+            vram_tier: "16 GB VRAM".into(),
+            quant: "STQ 3.00 bpw (.basalt)".into(),
+            size_note: "~12.2 GiB loaded (with dynamic vision)".into(),
+            speed_note: "~108–236 t/s decode · ~1,075+ t/s prefill".into(),
+            url: "https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt".into(),
+        },
+        RecommendedModel {
+            name: "Qwen4-35B-A3B-STQ-3.000bpw-16GB".into(),
+            role: "All-in-VRAM Fast Alternative".into(),
+            vram_tier: "16 GB VRAM / 16 GB RAM".into(),
+            quant: "STQ 3.00 bpw (.basalt)".into(),
+            size_note: "~14.1 GiB loaded".into(),
+            speed_note: "~139–330 t/s decode · ~2,440 t/s prefill".into(),
+            url: "https://huggingface.co/yassinsolim/Qwen4-35B-A3B-STQ-3.000bpw-16GB".into(),
+        },
+        RecommendedModel {
+            name: "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS".into(),
+            role: "Strata / GGUF Alternative (RDNA3 & RDNA4)".into(),
+            vram_tier: "16 GB VRAM".into(),
+            quant: "IQ3_XXS (.gguf)".into(),
+            size_note: "~11.8 GiB + DFlash-2 + mmproj".into(),
+            speed_note: "~69–186 t/s decode on Strata".into(),
+            url: "https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS".into(),
+        },
+    ]
+}
+
+pub fn scan_installed_models(dirs_to_scan: &[PathBuf]) -> Vec<InstalledModel> {
+    let mut out = Vec::new();
+    for dir in dirs_to_scan {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext != "basalt" && ext != "gguf" {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let lower = file_name.to_ascii_lowercase();
+            let (id, display_name, cfg_name, port, default_spec) = if lower.contains("qwen4") {
+                ("qwen4-35b-a3b", "Swift-Qwen4-35B-A3B NVFP4", Some("swift-nvfp4.json"), 11435, 8)
+            } else if lower.contains("glimmer") && lower.contains("unbound") {
+                ("muse-glimmer-1.5-30b", "Muse-Glimmer 1.5 30B (Unbound STQ-3.00)", Some("glimmer-unbound-stq30.json"), 11436, 16)
+            } else if lower.contains("glimmer") {
+                ("muse-glimmer-1.5-30b", "Muse-Glimmer 1.5 30B (Base STQ-3.00)", Some("glimmer-stq30.json"), 11436, 16)
+            } else {
+                ("local-model", file_name.as_str(), None, 11435, 8)
+            };
+            let config_path = cfg_name
+                .map(|c| dir.join(c))
+                .filter(|cp: &PathBuf| Path::exists(cp))
+                .map(|cp| cp.to_string_lossy().to_string());
+            out.push(InstalledModel {
+                id: id.into(),
+                display_name: display_name.into(),
+                file_name,
+                path: p.to_string_lossy().to_string(),
+                size_gib: meta.len() as f64 / (1024.0 * 1024.0 * 1024.0),
+                config_path,
+                port,
+                default_spec,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    out
+}
+
+pub fn default_model_dirs() -> Vec<PathBuf> {
+    vec![PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models")]
+}

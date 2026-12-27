@@ -75,7 +75,15 @@ int Session::batch_capacity() const {
     if (e_.solo() || e_.turns) return 0;
     return std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t());
 }
-int Session::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+int Session::max_window() const {
+    if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
+    if (!e_.batch_spec) return 1;
+    // When solo graphs could not be captured (e.g., < 304 MiB free VRAM after load) or are off, decode_window
+    // falls back to slot_windows (batch_rec_=true), which is sized for kVerifySegMaxT (8) rows per segment.
+    // Feeding n=9..32 into it overflows/corrupts head logits to token 0 ('!').
+    if ((e_.solo_off_ || e_.solo_short_noted_) && !e_.turns) return std::min(e_.S, basalt::kernels::kVerifySegMaxT);
+    return e_.S;
+}
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {

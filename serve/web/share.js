@@ -10,8 +10,8 @@ function makeNoise(seed){const r=mulberry(seed),P=[];for(let i=0;i<256*256;i++)P
  const v=(x,y)=>{const xi=Math.floor(x),yi=Math.floor(y),fx=sm(x-xi),fy=sm(y-yi);
   return (g(xi,yi)*(1-fx)+g(xi+1,yi)*fx)*(1-fy)+(g(xi,yi+1)*(1-fx)+g(xi+1,yi+1)*fx)*fy};
  return(x,y)=>{let a=0,amp=.5,f=1;for(let o=0;o<5;o++){a+=amp*v(x*f,y*f);f*=2;amp*=.5}return a/.97}}
-const ramp=t=>{ // 0..1 : deep ember -> ember -> hot yellow
- const st=[[0,[184,64,26]],[.5,[242,102,43]],[1,[255,181,71]]];
+const ramp=t=>{ // 0..1 : deep slime -> cyan -> hot cyan
+ const st=[[0,[2,132,199]],[.5,[56,189,248]],[1,[125,211,252]]];
  for(let i=1;i<st.length;i++)if(t<=st[i][0]){const a=st[i-1],b=st[i],u=(t-a[0])/(b[0]-a[0]);return a[1].map((c,k)=>Math.round(c+(b[1][k]-c)*u))}
  return st[2][1]};
 const ST=[null,[[3,2]],[[2,1]],[[3,1]],[[0,1]],[[3,0],[2,1]],[[0,2]],[[3,0]],[[3,0]],[[0,2]],[[0,1],[3,2]],[[0,1]],[[3,1]],[[2,1]],[[3,2]],null];
@@ -20,7 +20,7 @@ const ST=[null,[[3,2]],[[2,1]],[[3,1]],[[0,1]],[[3,0],[2,1]],[[0,2]],[[3,0]],[[3
    layout size (the backing store is W*dpr), opt.ridge = [cx0,cxSpan,cy0,cySpan] in 0..1 of the canvas. */
 function drawTerrain(c,W,H,dpr,opt){
  c.width=W*dpr;c.height=H*dpr;const x=c.getContext("2d");x.scale(dpr,dpr);
- x.fillStyle="#090B0D";x.fillRect(0,0,W,H);
+ x.fillStyle="#080B10";x.fillRect(0,0,W,H);
  // a new terrain each time: the noise and the ridge's place and angle
  const sd=(Math.random()*4294967296)>>>0,rr=mulberry(sd^0x9e3779b9),[c0,cs,y0,ys]=opt.ridge,cx=c0+cs*rr(),cy=y0+ys*rr(),an=(rr()-.5)*.6,ca=Math.cos(.64+an),sa=Math.sin(.64+an);
  const nz=makeNoise(sd),CS=6,gw=Math.ceil(W/CS)+2,gh=Math.ceil(H/CS)+2,F=new Float32Array(gw*gh),asp=W/H/1.9;
@@ -66,7 +66,7 @@ function drawBench(c,d){
  const L=72;
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
- x.font='700 66px Geist';x.fillText("Basalt",L+92,118);
+ x.font='700 66px Geist';x.fillText("Tempest",L+92,118);
  x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,196);
  x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,232);
  const n=(v,dp)=>v==null?"-":v.toLocaleString("en-US",{minimumFractionDigits:dp,maximumFractionDigits:dp});
@@ -79,7 +79,7 @@ function drawBench(c,d){
   x.font='400 24px "Geist Mono"';x.fillStyle="#7E8993";x.fillText("tok/s",L+404,y);});
  x.fillStyle="rgba(46,56,66,.9)";x.fillRect(L,560,W-2*L,1);
  x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.build?`${d.date}  \u00b7  ${d.build}`:d.date,L,592);
- x.textAlign="right";x.fillText("basaltllm.com",W-L,592);x.textAlign="left";
+ x.textAlign="right";x.fillText("github.com/rimuwu1/tempest",W-L,592);x.textAlign="left";
 }
 
 function drawBest(c,d){
@@ -89,7 +89,7 @@ function drawBest(c,d){
  const L=72;
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
- x.font='700 66px Geist';x.fillText("Basalt",L+92,118);x.fillStyle="#E9ECEE";
+ x.font='700 66px Geist';x.fillText("Tempest",L+92,118);x.fillStyle="#E9ECEE";
  x.font='500 40px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,214);
  const stat=(sx,label,val)=>{x.font='500 13px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(label.toUpperCase().split("").join(String.fromCharCode(8202)),sx,318);
   x.font='500 84px "Geist Mono"';x.fillStyle="#E9ECEE";x.fillText(val,sx,398);
@@ -100,7 +100,7 @@ function drawBest(c,d){
  x.font='400 18px "Geist Mono"';x.fillStyle="#7E8993";if(d.cpu)x.fillText(d.cpu,L,522);
  x.fillStyle="rgba(46,56,66,.9)";x.fillRect(L,560,W-2*L,1);
  x.font='400 16px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(d.build?`${d.date}  \u00b7  ${d.build}`:d.date,L,592);
- x.textAlign="right";x.fillText("basaltllm.com",W-L,592);x.textAlign="left";
+ x.textAlign="right";x.fillText("github.com/rimuwu1/tempest",W-L,592);x.textAlign="left";
 }
 
 /* The playful Bench card, the Switch style button's other look: Salty on a trading card, one of six poses at random. Basalt colours
@@ -121,13 +121,13 @@ const spaced = s => s.toUpperCase().split("").join(String.fromCharCode(8202));
 function fit(x, text, weight, px, family, w) { for (; px > 12; px--) { x.font = `${weight} ${px}px ${family}`; if (x.measureText(text).width <= w) break; } }
 function drawSalty(c, d) {
  const W = 1200, H = 630, x = c.getContext("2d"), p = POSES[d.pose];
- x.fillStyle = "#12161A"; x.fillRect(0, 0, W, H);
- // one seamless ground: an ember glow behind Salty that fades out toward the text, faint rays from the same place
+ x.fillStyle = "#111722"; x.fillRect(0, 0, W, H);
+ // one seamless ground: a cyan glow behind Salty that fades out toward the text, faint rays from the same place
  const cx = 970, cy = 285;
  let g = x.createRadialGradient(cx, cy, 0, cx, cy, 640);
- [[0, "rgba(242,102,43,.95)"], [.22, "rgba(184,64,26,.75)"], [.5, "rgba(58,26,16,.55)"], [1, "rgba(18,22,26,0)"]].forEach(([o, col]) => g.addColorStop(o, col));
+ [[0, "rgba(56,189,248,.85)"], [.22, "rgba(2,132,199,.68)"], [.5, "rgba(12,74,110,.45)"], [1, "rgba(17,23,34,0)"]].forEach(([o, col]) => g.addColorStop(o, col));
  x.fillStyle = g; x.fillRect(0, 0, W, H);
- g = x.createRadialGradient(cx, cy, 0, cx, cy, 700); g.addColorStop(0, "rgba(255,241,214,.10)"); g.addColorStop(1, "rgba(255,241,214,0)"); x.fillStyle = g;
+ g = x.createRadialGradient(cx, cy, 0, cx, cy, 700); g.addColorStop(0, "rgba(224,242,254,.10)"); g.addColorStop(1, "rgba(224,242,254,0)"); x.fillStyle = g;
  for (let a = 0; a < 360; a += 15) { const r0 = a * Math.PI / 180, r1 = r0 + Math.PI / 36;
   x.beginPath(); x.moveTo(cx, cy); x.lineTo(cx + 1400 * Math.cos(r0), cy + 1400 * Math.sin(r0)); x.lineTo(cx + 1400 * Math.cos(r1), cy + 1400 * Math.sin(r1)); x.fill(); }
  // sparks scattered over the card, brighter near Salty
@@ -135,44 +135,44 @@ function drawSalty(c, d) {
  const rnd = mulberry(0x5a17 + d.pose.length * 977), star = (sx, sy, r, col) => { x.fillStyle = col; x.beginPath(); x.moveTo(sx, sy - r);
   x.quadraticCurveTo(sx, sy, sx + r, sy); x.quadraticCurveTo(sx, sy, sx, sy + r); x.quadraticCurveTo(sx, sy, sx - r, sy); x.quadraticCurveTo(sx, sy, sx, sy - r); x.fill(); };
  for (let i = 0; i < 26; i++) { const sx = 20 + rnd() * 1160, sy = 20 + rnd() * 590, near = Math.max(0, 1 - Math.hypot(sx - cx, sy - cy) / 700);
-  if (rnd() < .4 && sx > 700) star(sx, sy, 4 + rnd() * 6, `rgba(255,197,102,${.22 + .45 * near})`);
-  else { x.fillStyle = `rgba(255,181,71,${.2 + .4 * near})`; x.beginPath(); x.arc(sx, sy, 1 + rnd() * 1.8, 0, Math.PI * 2); x.fill(); } }
+  if (rnd() < .4 && sx > 700) star(sx, sy, 4 + rnd() * 6, `rgba(186,230,253,${.22 + .45 * near})`);
+  else { x.fillStyle = `rgba(125,211,252,${.2 + .4 * near})`; x.beginPath(); x.arc(sx, sy, 1 + rnd() * 1.8, 0, Math.PI * 2); x.fill(); } }
  x.restore();
  // Salty: a pose's place is given in a 406 x 494 window, here scaled by S about that window's middle
  const S = 1.15, ox = cx - 203 * S, oy = 286 - 247 * S;
  if (d.saltyImg) x.drawImage(d.saltyImg, ox + p.at[0] * S, oy + p.at[1] * S, p.at[2] * S, p.at[3] * S);
  // the pose's name, a badge in the corner
  x.font = '700 13px Geist'; const nm = spaced(p.name), nw = x.measureText(nm).width;
- x.fillStyle = "rgba(9,11,13,.7)"; x.beginPath(); x.roundRect(W - 24 - nw - 18, 24, nw + 18, 25, 6); x.fill();
- x.fillStyle = "#FFF1D6"; x.textBaseline = "alphabetic"; x.fillText(nm, W - 24 - nw - 9, 41);
+ x.fillStyle = "rgba(8,11,16,.7)"; x.beginPath(); x.roundRect(W - 24 - nw - 18, 24, nw + 18, 25, 6); x.fill();
+ x.fillStyle = "#E0F2FE"; x.textBaseline = "alphabetic"; x.fillText(nm, W - 24 - nw - 9, 41);
  // the side: model and version, the cards, the four results, a flavour line, the footer
  const L = 72, R = 684, [ver, commit] = String(d.build || "").split(" · ");
  let vw = 0;
- if (ver) { x.font = '700 22px "Geist Mono"'; x.fillStyle = "#FFB547"; x.textAlign = "right"; x.fillText(ver, R, 108); vw = x.measureText(ver).width + 24; x.textAlign = "left"; }
- fit(x, d.model, 800, 44, "Geist", R - L - vw); x.fillStyle = "#E9ECEE"; x.fillText(d.model, L, 108);
- if (d.gpu) { fit(x, d.gpu, 400, 19, "Geist", R - L); x.fillStyle = "#A7B0B8"; x.fillText(d.gpu, L, 144); }
- // the divider, a spell's trail: a spark, then a glowing line that tapers out, with a few embers along it
- x.save(); x.shadowColor = "#F2662B"; x.shadowBlur = 10;
- g = x.createLinearGradient(L + 14, 0, R, 0); g.addColorStop(0, "#FFC566"); g.addColorStop(.35, "#F2662B"); g.addColorStop(1, "rgba(242,102,43,0)"); x.fillStyle = g;
+ if (ver) { x.font = '700 22px "Geist Mono"'; x.fillStyle = "#7DD3FC"; x.textAlign = "right"; x.fillText(ver, R, 108); vw = x.measureText(ver).width + 24; x.textAlign = "left"; }
+ fit(x, d.model, 800, 44, "Geist", R - L - vw); x.fillStyle = "#E7EEF5"; x.fillText(d.model, L, 108);
+ if (d.gpu) { fit(x, d.gpu, 400, 19, "Geist", R - L); x.fillStyle = "#9AA8B8"; x.fillText(d.gpu, L, 144); }
+ // the divider, a spell's trail: a spark, then a glowing line that tapers out, with a few sparks along it
+ x.save(); x.shadowColor = "#38BDF8"; x.shadowBlur = 10;
+ g = x.createLinearGradient(L + 14, 0, R, 0); g.addColorStop(0, "#BAE6FD"); g.addColorStop(.35, "#38BDF8"); g.addColorStop(1, "rgba(56,189,248,0)"); x.fillStyle = g;
  x.beginPath(); x.moveTo(L + 14, 171.4); x.lineTo(R, 172.9); x.lineTo(L + 14, 174.4); x.closePath(); x.fill();
- x.fillStyle = "#FFE3A3"; x.beginPath(); x.moveTo(L + 6, 164); x.quadraticCurveTo(L + 6, 173, L + 15, 173); x.quadraticCurveTo(L + 6, 173, L + 6, 182);
+ x.fillStyle = "#E0F2FE"; x.beginPath(); x.moveTo(L + 6, 164); x.quadraticCurveTo(L + 6, 173, L + 15, 173); x.quadraticCurveTo(L + 6, 173, L + 6, 182);
  x.quadraticCurveTo(L + 6, 173, L - 3, 173); x.quadraticCurveTo(L + 6, 173, L + 6, 164); x.fill();
- for (const [ex, ey, er, ea] of [[L + 120, 167, 1.6, .9], [L + 230, 178, 1.2, .7], [L + 360, 168, 1.1, .5], [L + 470, 177, .9, .35]]) { x.fillStyle = `rgba(255,197,102,${ea})`; x.beginPath(); x.arc(ex, ey, er, 0, Math.PI * 2); x.fill(); }
+ for (const [ex, ey, er, ea] of [[L + 120, 167, 1.6, .9], [L + 230, 178, 1.2, .7], [L + 360, 168, 1.1, .5], [L + 470, 177, .9, .35]]) { x.fillStyle = `rgba(186,230,253,${ea})`; x.beginPath(); x.arc(ex, ey, er, 0, Math.PI * 2); x.fill(); }
  x.restore();
  const n = (v, dp) => v == null ? "-" : v.toLocaleString("en-US", { minimumFractionDigits: dp, maximumFractionDigits: dp });
  [["conv", "Conversation"], ["struct", "Structured JSON"], ["prose", "Prose"], ["prefill", "Prefill (16K)"]].forEach(([id, label], i) => {
   const cy = 226 + i * 72, r = d.bench.rows[id];
-  x.fillStyle = "#1E252B"; x.beginPath(); x.roundRect(L, cy - 24, 48, 48, 12); x.fill();
-  x.save(); x.translate(L + 12, cy - 12); x.strokeStyle = "#FFB547"; x.lineWidth = 2; x.lineCap = "round"; x.lineJoin = "round"; x.stroke(new Path2D(ICONS[id])); x.restore();
-  x.font = '600 21px Geist'; x.fillStyle = "#E9ECEE"; x.fillText(label, L + 64, cy + 7);
-  x.font = '500 15px "Geist Mono"'; x.fillStyle = "#7E8993"; x.textAlign = "right"; x.fillText("tok/s", R, cy + 10); const uw = x.measureText("tok/s").width;
-  x.font = '700 32px "Geist Mono"'; x.fillStyle = "#FFF1D6"; x.fillText(n(r && r.tps, id === "prefill" ? 0 : 1), R - uw - 8, cy + 10); x.textAlign = "left";
-  x.strokeStyle = "#2a3138"; x.lineWidth = 1; x.setLineDash([4, 4]); x.beginPath(); x.moveTo(L, cy + 36.5); x.lineTo(R, cy + 36.5); x.stroke(); x.setLineDash([]); });
- x.font = 'italic 400 16px Geist'; x.fillStyle = "#A7B0B8"; x.fillText(`“${p.flavor}”`, L, 532, R - L);
+  x.fillStyle = "#1B2433"; x.beginPath(); x.roundRect(L, cy - 24, 48, 48, 12); x.fill();
+  x.save(); x.translate(L + 12, cy - 12); x.strokeStyle = "#7DD3FC"; x.lineWidth = 2; x.lineCap = "round"; x.lineJoin = "round"; x.stroke(new Path2D(ICONS[id])); x.restore();
+  x.font = '600 21px Geist'; x.fillStyle = "#E7EEF5"; x.fillText(label, L + 64, cy + 7);
+  x.font = '500 15px "Geist Mono"'; x.fillStyle = "#6C7B8C"; x.textAlign = "right"; x.fillText("tok/s", R, cy + 10); const uw = x.measureText("tok/s").width;
+  x.font = '700 32px "Geist Mono"'; x.fillStyle = "#E0F2FE"; x.fillText(n(r && r.tps, id === "prefill" ? 0 : 1), R - uw - 8, cy + 10); x.textAlign = "left";
+  x.strokeStyle = "#18202B"; x.lineWidth = 1; x.setLineDash([4, 4]); x.beginPath(); x.moveTo(L, cy + 36.5); x.lineTo(R, cy + 36.5); x.stroke(); x.setLineDash([]); });
+ x.font = 'italic 400 16px Geist'; x.fillStyle = "#9AA8B8"; x.fillText(`“${p.flavor}”`, L, 532, R - L);
  if (d.markImg) x.drawImage(d.markImg, L, 574, 23, 22);
- x.font = '700 15px Geist'; x.fillStyle = "#A7B0B8"; x.fillText("Basalt", L + 31, 590);
- x.font = '400 13px "Geist Mono"'; x.fillStyle = "#7E8993"; x.textAlign = "right";
- x.fillText([d.date, commit, "basaltllm.com"].filter(Boolean).join("  ·  "), R, 590); x.textAlign = "left";
+ x.font = '700 15px Geist'; x.fillStyle = "#9AA8B8"; x.fillText("Tempest", L + 31, 590);
+ x.font = '400 13px "Geist Mono"'; x.fillStyle = "#6C7B8C"; x.textAlign = "right";
+ x.fillText([d.date, commit, "github.com/rimuwu1/tempest"].filter(Boolean).join("  ·  "), R, 590); x.textAlign = "left";
 }
 
 const drawCard=(c,d)=>d.pose?drawSalty(c,d):d.bench?drawBench(c,d):drawBest(c,d);
@@ -235,7 +235,7 @@ const BTShare = (function () {
     host.innerHTML = `<div class="shr" role="dialog" aria-modal="true" data-i18n-aria-label="${d.bench ? "topbar.bench" : "topbar.bestSession"}"><div class="cv"><canvas id="sh-card" width="1200" height="630"></canvas><div class="sc1"></div>`
       + `<button type="button" class="xb" id="sh-close" data-i18n-aria-label="topbar.close">${ICON.close}</button>`
       + `<div class="bs">${d.again?`<button type="button" class="btn q" id="sh-again" data-i18n="bench.again"></button>`:""}${d.bench?`<button type="button" class="btn q" id="sh-style">${ICON.swap}<span data-i18n="topbar.switchStyle"></span></button>`:""}<button type="button" class="btn" id="sh-copy">${ICON.copy}<span data-i18n="topbar.copyImage"></span></button>`
-      + `<a class="btn q" id="sh-dl" download="basalt-card.png" href="#">${ICON.down}<span data-i18n="topbar.download"></span></a></div></div><p class="note" id="sh-note" role="status"></p></div>`;
+      + `<a class="btn q" id="sh-dl" download="tempest-card.png" href="#">${ICON.down}<span data-i18n="topbar.download"></span></a></div></div><p class="note" id="sh-note" role="status"></p></div>`;
     BTI18N.apply(host);
     document.body.append(host);
     host.addEventListener("mousedown", e => { if (e.target === host) close(); });
@@ -251,7 +251,7 @@ const BTShare = (function () {
     if (host !== mine) return;
     const canvas = host.querySelector("#sh-card");
     const card = { bench: d.bench, dec: d.dec, pre: d.pre, model: d.model, gpu: d.gpu, cpu: d.cpu, build: d.build, date: new Date((d.bench && d.bench.at) || Date.now()).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }), markImg };
-    const name = "basalt-" + (d.model || "card").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const name = "tempest-" + (d.model || "card").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
     const draw = () => {
       drawCard(canvas, card);
       blob = null;

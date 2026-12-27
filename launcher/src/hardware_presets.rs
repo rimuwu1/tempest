@@ -1,0 +1,215 @@
+//! Hardware auto-detection and game-style preset recipes for RDNA 4 & RDNA 3.
+//! Keeps Tempest CLI clean while giving users smart calibrated defaults.
+
+use serde::{Deserialize, Serialize};
+use std::process::Command;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuPreset {
+    pub id: String,
+    pub label: String,
+    pub arch: String,
+    pub vram_gib: u32,
+    pub ram_gib: u32,
+    pub recommended_ctx: u64,
+    pub kv_format: String,
+    pub resident_budget_gib: u32,
+    pub spec_qwen: u32,
+    pub spec_glimmer: u32,
+    pub vision_mode: String,
+    pub recommended_model: String,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DetectedHardware {
+    pub gpu_name: String,
+    pub vram_gib: u32,
+    pub ram_gib: u32,
+    pub matched_preset_id: String,
+}
+
+pub fn preset_table() -> Vec<GpuPreset> {
+    vec![
+        GpuPreset {
+            id: "rdna4-16g-32g".into(),
+            label: "RDNA 4 · 16 GB VRAM / 32 GB RAM (RX 9070 XT / 9060 XT)".into(),
+            arch: "gfx1201;gfx1200".into(),
+            vram_gib: 16,
+            ram_gib: 32,
+            recommended_ctx: 262_144,
+            kv_format: "nvfp4".into(),
+            resident_budget_gib: 8,
+            spec_qwen: 8,
+            spec_glimmer: 16,
+            vision_mode: "dynamic".into(),
+            recommended_model: "Swift-Qwen4-35B-A3B-NVFP4.basalt".into(),
+            notes: "First-class Tempest target. Full 256K ctx + dynamic GPU vision with DXGI clamp.".into(),
+        },
+        GpuPreset {
+            id: "rdna4-16g-16g".into(),
+            label: "RDNA 4 · 16 GB VRAM / 16 GB RAM".into(),
+            arch: "gfx1201;gfx1200".into(),
+            vram_gib: 16,
+            ram_gib: 16,
+            recommended_ctx: 131_072,
+            kv_format: "nvfp4".into(),
+            resident_budget_gib: 6,
+            spec_qwen: 8,
+            spec_glimmer: 16,
+            vision_mode: "dynamic".into(),
+            recommended_model: "Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera".into(),
+            notes: "All-in-VRAM STQ pack avoids host RAM pressure on 16 GB systems.".into(),
+        },
+        GpuPreset {
+            id: "rdna4-8g-32g".into(),
+            label: "RDNA 4 · 8 GB VRAM / 32 GB RAM".into(),
+            arch: "gfx1200".into(),
+            vram_gib: 8,
+            ram_gib: 32,
+            recommended_ctx: 65_536,
+            kv_format: "nvfp4".into(),
+            resident_budget_gib: 4,
+            spec_qwen: 4,
+            spec_glimmer: 8,
+            vision_mode: "cpu".into(),
+            recommended_model: "Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera".into(),
+            notes: "Streams cold experts from 32 GB DDR5; CPU vision preserves VRAM headroom.".into(),
+        },
+        GpuPreset {
+            id: "rdna3-24g-32g".into(),
+            label: "RDNA 3 · 24 GB VRAM / 32 GB RAM (RX 7900 XTX)".into(),
+            arch: "gfx1100".into(),
+            vram_gib: 24,
+            ram_gib: 32,
+            recommended_ctx: 262_144,
+            kv_format: "int8".into(),
+            resident_budget_gib: 14,
+            spec_qwen: 8,
+            spec_glimmer: 16,
+            vision_mode: "dynamic".into(),
+            recommended_model: "Swift-Qwen4-35B-A3B-NVFP4.basalt".into(),
+            notes: "Extra VRAM allows INT8 KV at full 256K ctx for maximum draft acceptance.".into(),
+        },
+        GpuPreset {
+            id: "rdna3-16g-32g".into(),
+            label: "RDNA 3 · 16 GB VRAM / 32 GB RAM (RX 7800 XT / 7900 GRE)".into(),
+            arch: "gfx1101;gfx1102".into(),
+            vram_gib: 16,
+            ram_gib: 32,
+            recommended_ctx: 262_144,
+            kv_format: "nvfp4".into(),
+            resident_budget_gib: 8,
+            spec_qwen: 8,
+            spec_glimmer: 16,
+            vision_mode: "dynamic".into(),
+            recommended_model: "Swift-Qwen4-35B-A3B-NVFP4.basalt".into(),
+            notes: "Disable BASALT_KRATER_MOE (gfx12 only); uses standard HIP WMMA paths.".into(),
+        },
+        GpuPreset {
+            id: "rdna3-12g-32g".into(),
+            label: "RDNA 3 · 12 GB VRAM / 32 GB RAM (RX 7700 XT)".into(),
+            arch: "gfx1101".into(),
+            vram_gib: 12,
+            ram_gib: 32,
+            recommended_ctx: 131_072,
+            kv_format: "nvfp4".into(),
+            resident_budget_gib: 6,
+            spec_qwen: 6,
+            spec_glimmer: 8,
+            vision_mode: "cpu".into(),
+            recommended_model: "Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera".into(),
+            notes: "128K ctx keeps expert cache healthy with zero WDDM spill.".into(),
+        },
+        GpuPreset {
+            id: "rdna3-8g-32g".into(),
+            label: "RDNA 3 · 8 GB VRAM / 32 GB RAM (RX 7600)".into(),
+            arch: "gfx1102".into(),
+            vram_gib: 8,
+            ram_gib: 32,
+            recommended_ctx: 65_536,
+            kv_format: "nvfp4".into(),
+            resident_budget_gib: 4,
+            spec_qwen: 4,
+            spec_glimmer: 8,
+            vision_mode: "cpu".into(),
+            recommended_model: "Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera".into(),
+            notes: "64K ctx + CPU vision recommended; offload cold experts to system RAM.".into(),
+        },
+    ]
+}
+
+pub fn match_preset(gpu_name: &str, vram_gib: u32, ram_gib: u32) -> GpuPreset {
+    let lower = gpu_name.to_ascii_lowercase();
+    let is_rdna4 = lower.contains("9070") || lower.contains("9060") || lower.contains("r9700");
+    let presets = preset_table();
+    let id = if is_rdna4 {
+        if vram_gib >= 14 && ram_gib >= 24 {
+            "rdna4-16g-32g"
+        } else if vram_gib >= 14 {
+            "rdna4-16g-16g"
+        } else {
+            "rdna4-8g-32g"
+        }
+    } else if vram_gib >= 20 {
+        "rdna3-24g-32g"
+    } else if vram_gib >= 14 {
+        "rdna3-16g-32g"
+    } else if vram_gib >= 10 {
+        "rdna3-12g-32g"
+    } else {
+        "rdna3-8g-32g"
+    };
+    presets
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap_or_else(|| preset_table().remove(0))
+}
+
+#[cfg(windows)]
+pub fn detect_hardware() -> DetectedHardware {
+    let script = r#"
+$gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon|AMD' } | Sort-Object AdapterRAM -Descending | Select-Object -First 1
+$os = Get-CimInstance Win32_OperatingSystem
+$vram = if ($gpu -and $gpu.AdapterRAM -gt 0) { [math]::Round($gpu.AdapterRAM / 1GB) } else { 16 }
+$ram = if ($os) { [math]::Round($os.TotalVisibleMemorySize / 1MB) } else { 32 }
+$name = if ($gpu) { $gpu.Name } else { 'AMD Radeon GPU' }
+Write-Output "$name|$vram|$ram"
+"#;
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .output();
+    if let Ok(o) = out {
+        let s = String::from_utf8_lossy(&o.stdout);
+        let line = s.lines().rev().find(|l| l.contains('|')).unwrap_or("");
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() == 3 {
+            let gpu_name = parts[0].trim().to_string();
+            let vram_gib = parts[1].trim().parse::<u32>().unwrap_or(16);
+            let ram_gib = parts[2].trim().parse::<u32>().unwrap_or(32);
+            let matched = match_preset(&gpu_name, vram_gib, ram_gib);
+            return DetectedHardware {
+                gpu_name,
+                vram_gib,
+                ram_gib,
+                matched_preset_id: matched.id,
+            };
+        }
+    }
+    DetectedHardware {
+        gpu_name: "AMD Radeon RX 9070 XT".into(),
+        vram_gib: 16,
+        ram_gib: 32,
+        matched_preset_id: "rdna4-16g-32g".into(),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_hardware() -> DetectedHardware {
+    DetectedHardware {
+        gpu_name: "AMD Radeon GPU".into(),
+        vram_gib: 16,
+        ram_gib: 32,
+        matched_preset_id: "rdna4-16g-32g".into(),
+    }
+}
