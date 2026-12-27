@@ -298,6 +298,10 @@ inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* pStream, unsigned int
     return hipStreamCreateWithFlags(pStream, flags);
 }
 inline cudaError_t cudaStreamCreateWithPriority(cudaStream_t* pStream, unsigned int flags, int priority) {
+    // Avoid high-priority HSA queues (priority < 0) on HIP: on RDNA3 / ROCm 7.1,
+    // creating a high-priority queue alongside normal compute queues leaves GFX
+    // stuck at 100% utilization and max clock while idle.
+    if (priority < 0) return hipStreamCreateWithFlags(pStream, flags);
     return hipStreamCreateWithPriority(pStream, flags, priority);
 }
 inline cudaError_t cudaStreamDestroy(cudaStream_t stream) {
