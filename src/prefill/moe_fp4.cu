@@ -2732,7 +2732,11 @@ __device__ __forceinline__ void dequant_w_e2m1_16(uint32_t w0, uint32_t w1, uint
 }
 
 template <bool Swiglu, bool Two>
+#if defined(BASALT_HIP_GFX11)
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) void moe_fp4_run_wmma_128_kernel(Product p) {
+#else
 __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_kernel(Product p) {
+#endif
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(BASALT_HIP_GFX103)
     const int64_t out_cols = Swiglu ? (p.w_rows / 2) : p.w_rows;
     const int64_t n0 = (int64_t) blockIdx.x * (Swiglu ? 64 : 128);

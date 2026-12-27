@@ -140,6 +140,17 @@ Result Engine::slot_kv_back(int b, int64_t positions) {
     return {};
 }
 
+// Cells a slot keeps on kv_trim(positions): a lone slot (batch <= 1, slot 0) retains its startup elastic floor
+// when idle so back-to-back short requests do not unmap and immediately remap the base granule; multi-slot pools
+// and extra slots release to 0 so sibling slots can reclaim the pages. (Adapted from basalt's pool_floor_room.hpp,
+// which Tempest does not carry; the only caller is Engine::slot_kv_trim below.)
+static int64_t trim_keep_cells(int batch, int slot, int64_t positions, int64_t kv_floor, int64_t needed,
+                               int64_t grow_cells) {
+    if (positions <= 0) return (batch <= 1 && slot == 0) ? kv_floor : 0;
+    if (batch <= 0) return positions + grow_cells;
+    return (batch == 1 && slot == 0) ? std::max(needed, kv_floor) : needed;
+}
+
 void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
@@ -147,7 +158,7 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
-        const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
+        const int64_t keep = trim_keep_cells(o.batch, b, positions, kv_floor, cells_needed(u, positions), kKvGrowCells);
         if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0))
             basalt::log::warn("basalt serve", "elastic KV: %s", e.c_str());
     }

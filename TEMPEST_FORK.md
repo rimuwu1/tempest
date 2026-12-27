@@ -12,7 +12,7 @@ Tempest (`rimuwu1/tempest`, branch `tempest/main`) fork policy, protected hot-pa
 - **`upstream/main` (`yassinsolim/caldera`):** `bde86b041fc8f2fafcd383c5c481438c35274101`
 - **`basalt/main` (`jesdga95/basalt`):** `413be71dd3a0b839f510836e5caa1222aa3782d6`
 - **`basalt/museglimmer-decode`:** `1fdd40b7ca6d1da0649002f146d527ed7f81284f`
-- **`tempest/main`:** `014b6c4c4` + Batch 1B (working tree, uncommitted)
+- **`tempest/main`:** `ee65bc0b2` + Batch 2D ports (working tree, uncommitted — build + benchmark gate pending)
 
 ## Protected Hot-Path Files (Intentional Divergences)
 - RX 7600 (`gfx1102`) Windows HIP non-cooperative spinlock & doorbell hardening (`6afbcf6`):
@@ -49,6 +49,14 @@ Tempest (`rimuwu1/tempest`, branch `tempest/main`) fork policy, protected hot-pa
 | 2E | Basalt | `fc847028` + `fbd81cd5` | Prompt-path buffers mapped in pieces when no single free block is large enough (VMM fallback; OOM-only; handles reserved first) | Resolved in `prompt.cpp`: kept Tempest `park`/destructor stage-plane frees, now via new `free_base()`; upstream `kv_k_`/`free_kv_prefetch`/`kv_host_vmm` layout hunks N/A; `core::vmm` HIP path pre-existing; no test file in commit |
 | 2E | Basalt | `17d20195` | Lone single-card uncounted slack in `shared_bytes` trimmed 256 -> 96 MiB | Adapted: `shared_bytes` gained `split` (default false), `split.cpp`'s three main-card call sites pass `true`; test hunk N/A (Tempest `split_test.cpp` has no `shared_bytes` fixtures) |
 | 2E | Basalt | `8dc76444` | Trailing barrier removed from `block_sum` (row sum) | Clean cherry-pick (`glue.cu`, `glue_parity.cu` rows 15/17); `__syncthreads`-only change, Wave32-safe; no `6afbcf699`/`ea88fb3` region touched |
+| 2D | Caldera | `233fe43` | BF16 MMVF scatter: explicit unrolled copy replaces `&acc[0][0]` reinterpret (80 B -> 0 B scratch, SROA promotion) | Clean cherry-pick (`native_bf16.cu` only); no wave semantics touched |
+| 2D | Caldera | `ceffc3a` | IQ3_S/grouped-down codebooks staged in LDS; SuffixDrafter line-number/JSON-escaped prompt views | `iq_kernels.cu`/`suffix_drafter.*`/test clean; `session_engine.cpp` resolved (kept Tempest's `std::max(max_window(), max_lookup_window())` sbuf line, took `index_prompt_views` wiring) |
+| 2D | Caldera | `8892c40` | ExpertTier persistent hot-expert usage prior (`load/save_usage_prior`, BSP1) + `score_with_hint` router hint | Clean cherry-pick; opt-in, zero overhead unused; test pre-registered |
+| 2D | Caldera | `a6fb235` | RDNA3 `moe_fp4_run_wmma_128_kernel` `amdgpu_waves_per_eu(8, 8)` (196 -> 192 VGPR, 2 WG/CU) | Clean cherry-pick; `BASALT_HIP_GFX11`-only attribute, gfx12 `__launch_bounds__(256, 2)` path preserved |
+| 2D | Basalt | `5f77050` | Expert-refill direct reads batched via `DirectFile::submit_batch` (256 KiB pieces, 96 deep) | Clean cherry-pick; `submit_batch`/`ReadRequest` API coherent with HEAD (`771385884`); test pre-registered |
+| 2D | Basalt | `3adae2d` | Lone slot 0 retains startup elastic floor on idle trim (no unmap/remap churn) | Adapted: `trim_keep_cells` helper file-local in `slots.cpp` (upstream `pool_floor_room.hpp` absent); error-wrapper context hunk not taken; test N/A |
+| 2D | Basalt | `c217f6f` | Empty private expert tier (`homes.ram == 0`) charges 0 planned RAM | Adapted: basalt-only one-liner mapped onto Tempest's caldera-lineage `est_ram_bytes` expression |
+| 2D | Basalt | `f3891690` | `CUDA_BINARY_LOADER_THREAD_COUNT` set to min(physical cores, 8) for eager batched starts | `startup.cpp` include + `diagnostics.md` row resolved (kept Tempest's older doc rows); no-op on the HIP backend |
 
 ## Batch 2 Audit (2A/2B/2C) — 2026-12-28, upstream `bde86b04`
 Inspected all 11 candidate commits (`git show --stat`, `merge-base --is-ancestor` vs HEAD, `git apply --check`, 3-way `git cherry-pick -n` then abort). **No 2B/2C source files were modified; tree left clean except this doc.** Nothing was ALREADY_IN HEAD (every candidate applies-fresh or conflicts, none is a prior cherry-pick).
@@ -95,6 +103,70 @@ Baseline (RX 9070 XT 16 GB, `gfx1201`, pre-2E `STQ-3.00bpw-Attn3.50` `spec=16`):
 - **SKIPPED** `d22f53a8` (overlap vision attention tile loads) — new shared `src/vision/attention.cuh` uses CUDA-only PTX (`mma.sync`, `ldmatrix`, `cp.async` — no HIP equivalent; the overlap win is `cp.async`-specific); Tempest's vision attention is already the HIP-guarded Wave32 path (`mma16816` -> `basalt::gpu::mma_m16n8k16_f32_f16` via `hip_mma.cuh`) in `kernels.cu`; `src/vision_kernels.cu` absent in Tempest.
 
 No commit touched the `6afbcf699` spinlock/doorbell regions or `ea88fb3`'s `prep_stq_kernel` fusion. The three kernel-bearing candidates (`76a4ed01`, `5ee7393c`, `98427716`, `d22f53a8`) were audited for Wave32: none was ported; `76a4ed01`'s sampler convention is Wave32-safe for a future port.
+
+## Batch 2D — 2026-12-28, upstream `bde86b04` / basalt `413be71d`
+26 candidates audited (`git show --stat`, `merge-base --is-ancestor` vs HEAD — all not-in-HEAD, 3-way `git cherry-pick -n`). **8 PORTED (left uncommitted for the build + benchmark gate), 18 skipped.** No ported file is in the protected set; no `BASALT_BACKEND_HIP`/Wave32/`__gfx*` guard was removed; no conflict markers remain.
+
+### Group D1 — Caldera (`upstream/main`)
+| Commit | Subject | Disposition | Reason |
+| --- | --- | --- | --- |
+| `233fe43` | BF16 MMVF scatter scratch spills | **PORTED** | Clean (`native_bf16.cu`); SROA copy, no wave semantics |
+| `a143c9e` | host-side gfx11/gfx12 dispatch in moe_combine/i8p_head | SKIPPED | BLOCKED_CONFLICT: Tempest `i8p_head.cu` already has its own runtime `is_gfx12` dispatch (`grids<NC>(screen, grid, is_gfx12)`) vs upstream `arch_flag` rework; `kernels_body.inc` hunk collides with Tempest-local layout at `moe_combine`. Tempest still carries the dead `#if defined(BASALT_HIP_GFX11) \|\| defined(BASALT_HIP_GFX12)` host guards (lines ~1346/1399/1874/1888) — candidate for a future hand-port of the moe_combine half only |
+| `ceffc3a` | IQ3_S/down LDS codebook staging + suffix-drafter views | **PORTED** | `session_engine.cpp` conflict resolved (kept Tempest wide-lookup `sbuf_` line; `Runtime::token_bytes`/`text_tokenizer`/`encode_proposal` verified present); LDS staging is `__syncthreads`-only, Wave32-safe |
+| `8892c40` | expert-tier usage prior + `score_with_hint` | **PORTED** | Clean; host-only, opt-in |
+| `36540b4` | low-CU RDNA3 dense_sk -> 16-row WMMA kernel | SKIPPED | BLOCKED_CONFLICT (2B lineage): upstream assumes `dense_sk_wmma_gfx11_kernel<T, CH>`; Tempest's local `7b530e6d1` ships the same-named `<CH, BM, BN, WM, WN, ST>` kernel, and the `arch_major[64]` dispatch anchor is absent from HEAD. Note: RX 7600 (`gfx1102`, 32 CU) would fall in the `sm_count <= 32` route if the lineage ever lands — re-audit then |
+| `c3ae12d` | RDNA3 low-CU `min_ctas_128` threshold | SKIPPED | BLOCKED_CONFLICT (2C lineage): Tempest `launch_wmma_gfx11` has no `cu_count`/`min_ctas_128` parameter at all — the intermediate upstream lineage `bda40a4`-family is absent |
+| `a6fb235` | RDNA3 NVFP4 MoE WMMA occupancy attribute | **PORTED** | Clean; `BASALT_HIP_GFX11`-only `amdgpu_waves_per_eu`, gfx12 path untouched |
+
+### Group D2 — Basalt (`basalt/main`)
+| Commit | Subject | Disposition | Reason |
+| --- | --- | --- | --- |
+| `3585a37` | fold partial prompt read into first reply window | SKIPPED | Lineage gap: core `session_request_read.cpp` deleted in Tempest (older read path — same family as 1B `5ab14e41`); `adapter.hpp`/`session.hpp`/`prompt_window.hpp`/test hunks collide with Tempest's diverged versions; wiring without the core file is dead code |
+| `5f77050` | batch direct reads for expert refills | **PORTED** | Clean; `submit_batch`/`ReadRequest{offset, buffer, length, tag}` field order verified against HEAD's `direct_file.hpp` |
+| `bf8fd00` | O(S^2) `unique_bytes` rehashing in `slot_kv_by_card` | SKIPPED | Lineage gap: Tempest's `ElasticArray` has no `unique_bytes`/`shared_bytes`/COW-page lineage and no `slot_kv_by_card` stats path at all |
+| `3adae2d` | retain startup elastic floor on lone slot 0 trim | **PORTED (adapted)** | `slots.cpp` anchor matched exactly; `pool_floor_room.hpp` absent -> helper added file-local above `Engine::slot_kv_trim`; upstream's unrelated error-wrapper context hunk not taken; test file N/A |
+| `c217f6f` | empty private expert tiers out of planned RAM | **PORTED (adapted)** | basalt-only one-liner (`homes.ram == 0 ? 0`) mapped onto Tempest's caldera-lineage `est_ram_bytes` expression; basalt's `shared_held_`/`ram_extra`/`finish_open` context not taken. Dormant on RX 7600 MoE configs (`homes_.ram > 0`); correctness fix for GPU-only/dense layouts |
+| `b2ef83a` | expert cache slots count as free under pinned RAM complement | SKIPPED | Lineage gap: `expert_source_complement.cpp` absent (Tempest keeps it in `expert_source.cpp`); commit needs the 6-arg `allocation.allocate(..., complement_all_devices_, card_slots)` API — Tempest's is 3-arg (pre-`8ec2213e8`/`bf5c7b816` allocator lineage) |
+| `8f80927` | pack spilling variable-size RAM tiers into size classes | SKIPPED | Lineage gap: 7/12 files absent (`ram_classes.hpp`, `expert_tier_{fetch,lookup,peer,places,ram,split}.cpp`, both tests, `tests_host.cmake`); Tempest's expert_tier is the pre-split monolith with no `ram_classes` lineage |
+| `f3891690` | parallelize CUDA binary loading for eager batched starts | **PORTED** | Main hunk clean; include + docs-row conflicts resolved (kept Tempest's older doc rows, no `flag_table.hpp`); `detect_cpu_topology`/`worker_cores` verified in HEAD's `cpu.hpp`; env var is a CUDA-runtime knob — no-op on HIP |
+
+### Group D3 — Basalt `--kv-disk` & streamed-KV chain
+| Commit | Subject | Disposition | Reason |
+| --- | --- | --- | --- |
+| `a9e0474` | layer-grouped prefill + async disk stage flush (chain head) | SKIPPED | BLOCKED_CONFLICT on 10 files (`kv_disk.hpp/cpp`, `run.cpp/hpp`, `qsa.cpp`, `lifecycle.cpp`, `inputs.cpp`, `handoff.cpp`, `layer.cpp`, `ahead.cpp`, `routing.cpp`, `stream.cpp`) + creates `grouped.cpp`/`grouped_plan.hpp` on basalt's prefill lineage. Tempest's disk-KV is a different design (circular host ring, direct `h_io_buf_` memcpy stage path); the chain is a redesign over lineage Tempest does not carry |
+| `01acfd8` | expect history_copy stream for kv_mode=1 | SKIPPED | Only touches `prefill_cancel_stream_sync_test.cpp` — absent in Tempest; no source change |
+| `ec42a1b` | overlap host Rb pre-faulting, ping-pong D2H/H2D | SKIPPED | Depends on `grouped.cpp` (absent; chain head blocked) |
+| `26bb439` | overlap drafter taps, PLE Rb handoff, host chunk release | SKIPPED | Depends on `grouped.cpp`/`grouped_plan.hpp` (absent) |
+| `f28af81` | dynamic multi-QSA-stage grouping | SKIPPED | Depends on `grouped.cpp`/`grouped_plan.hpp` (absent) |
+| `e1b64f1` | disk stage order before rollback rewind | SKIPPED | Fix for the async-flush lineage (`kv_disk.cpp` + `grouped.cpp`) — both absent/blocked |
+| `d39441c` | staging headroom + automatic grouped planner | SKIPPED | Depends on `grouped.cpp`/`grouped_plan.hpp` (absent) |
+| `5897373` | stream QSA block selection during long reads | SKIPPED | New `qsa_stream.cuh` + `qsa.cpp`/`qsa_topk_part.cu` hunks target the basalt QSA lineage already conflicting at the chain head |
+| `d36dad1` | lossless R[L-1.5] async NVMe prefetch (#4981) | SKIPPED | Built on the async-flush `kv_disk.cpp` + `grouped.cpp` lineage (absent/blocked); new `kv_disk_prefetch.{hpp,cpp,cu}` |
+| `aa1869e` | warm-seed streamed KV resident pool (#4992) | SKIPPED | New `kv_stream_warm_seed.cu` + `qsa.cpp` hunks on the blocked lineage |
+| `30e6604` | elastic idx_pooled + RoPE VMM arenas under `--kv-disk` | SKIPPED | `load/elastic_plan.hpp` + both tests absent; enables arenas "under `--kv-disk`" — a feature Tempest does not carry in this form |
+
+Chain verdict: the whole D3 series is one feature lineage (grouped prefill + async flush + NVMe prefetch + warm seed + elastic arenas) over basalt's prefill/kv_disk code; with the head blocked, every member is blocked. Re-audit only if Tempest adopts the basalt disk-KV redesign.
+
+## Batch 2E-WIP — `basalt/museglimmer-decode` `1fdd40b7` — 2026-12-28, 8 candidates audited, 0 ported
+The 8 WIP commits interleave with Blackwell NVFP4 TC kernel commits (`1fdd40b7c`, `ab47cbe2e`, `48123d962`, `9978ffc04`, `da85dbb70`, `05feff820`, `2fb7fb39a`, `b4fef1e03`, `335bee251`, `1ef1f0f06`, `c176bfcbb`, `300fb8e50`), which are excluded by instruction and were not touched.
+| Commit | Subject | Disposition | Reason |
+| --- | --- | --- | --- |
+| `be245d1e` | skip next draft pass after verified full series | SKIPPED | Lineage conflict: Tempest carries its own wide-lookup impl (`max_lookup_window` -> `kLookupRows`, `#3855`) vs upstream's `verify_rows` variant; `draft_next` signature diverged (upstream `sfx_match`/`gguard` held-call grammar lineage absent — same block as 2E `e324fdc3`); `session_runtime.hpp`/`slot_window.cpp` absent (Tempest's slot-window home is `batch_round.cpp`) |
+| `45a766d3` | seed solo slot with drafts after first token | SKIPPED | Same lineage: `seed_slot` plumbing needs Tempest's `batch_round.cpp` re-derivation; `session_request.cpp`/`session_runtime.hpp` absent; `gguard`/`sfx_match` anchors absent |
+| `cfb4db9d` | compare wide lookup growth with next neural block | SKIPPED | Modifies `window_limit`/`skip_draft_for_series` — APIs introduced by blocked `be245d1e`; pre-image absent in Tempest |
+| `38114b8b` | check full greedy series in one target tile | SKIPPED | Built on `be245d1e`/`cfb4db9d` APIs (`skip_draft_for_series`, `series_window`, `series_continues`, `2 * kRows` window_limit) — all blocked |
+| `ce625a5a` | size penalty histories for full input window | SKIPPED | Only touches `SessionRequest::history_stage()` in `session_request.cpp` — absent in Tempest; fix targets upstream's prompt-fold/lookup-row lineage |
+| `b2b6b117` | share decode cache lookup between keys/values | SKIPPED | CUDA-only `cp.async` optimization of `attn_mma_kernel`; Tempest's HIP build compiles the separate local `attn_mma_hip_kernel` (Wave32, `attn_mma.cu:83` `#if defined(__HIPCC__)`; CUDA section is `#else`-guarded at :515) — zero runtime/compile effect on gfx1201. Auto-merges clean if a future CUDA build wants it |
+| `769c0dea` | overlap query packing with first cache tile | SKIPPED | Same: CUDA `cp.async` path only; auto-merges clean, inert on HIP |
+| `999948d9` | overlap decode attention tile copies/conversion | SKIPPED | Same CUDA-only family; additionally hard-conflicts (needs `b2b6b117` post-image + NVFP4 parent `ab47cbe2e`) |
+
+No WIP commit touched `ea88fb3`'s `prep_stq_kernel` (`attn.cu`) or any Wave32 guard. The attn_mma trio's changes are Wave32-neutral by construction (CUDA branch excluded from HIP builds).
+
+## Batch 2F — `basalt/main` `0a7208ec` (#4057) — HIGH-CARE GATE: NOT APPLIED (blocked)
+Audit-only dry run (`git cherry-pick -n`, then reverted; nothing left in the tree). 79 files, +3504/-1053. Parent is `f3891690` (ported in 2D).
+- **Feasibility: BLOCKED.** 59 of 79 files conflict (UU/DU), including **every** `6afbcf699`-protected implementation file: `src/kernels/cuda/elementwise.cu` (doorbell `signal_flag_kernel`), `src/models/qwen4exp/decode/verify/execution.cpp` (atomic release + `store_fence`), `hc_fp8_mix.cu` (T==1 persistent launch), `native_router.cu` (barrier reset + `ef2fec7` gfx12 router), `shared_expert.cu` (T1 shexp launch). Plus 12+ DU files absent in Tempest (`verify_inline.hpp`, `dflash2_tap.*`, `dmtp_load.cpp`, `dense_ops_*{attn_prep,candidates}*.cuh`, `hc_fp8_mix_{encoded,io,up}.cuh`, `hc_fused_prims.cuh`, `qsa_prompt_union_tile.cuh`, `cmake/tests_{prefill_cpu,runs_kernels}.cmake`, ...) — Tempest's qwen4exp decode/verify/dflash2 lineage diverged deeply from the fused-kernel base.
+- **Clean sub-hunks: none independently portable.** The 20 files that 3-way-apply clean are (a) headers/parity tests bound to conflicted implementations (`hc_fp8_mix.hpp`, `shared_expert.hpp`, `hc_fp8_mix_ref_parity.cu`, `shared_expert_parity.cpp`, `native_moe.hpp`, `dense_ops.hpp`, `verify_kernels.hpp`, `dflash2_solo.cpp`, `dmtp.*`, `verify/common.hpp`, `attn_chain_kernel.cuh`, 4 test files), (b) glue calling conflicted-file APIs (`qsa_mid.cu`'s new `dense_sk_half` fast path needs the conflicted `dense_sk.cu`), or (c) themselves inside the protected release/doorbell region (`verify_kernels.cu`'s new `release_sys` uses CUDA-only PTX `fence.acq_rel.sys` / `st.release.sys.global.u32` — the exact region `6afbcf699` hardened with `doorbell_store_release`).
+- **Recommendation:** do not force-apply. If any piece is ever wanted (e.g. the QSA `dense_sk_half` qproj fast path), hand-port it after the underlying fused-kernel lineage decision, with a fresh gfx1201 benchmark gate.
 
 ## Do-Not-Port Blocklist
 - **Caldera `5a39e09`, `4966052`:** `-6.5%` Spec=32 regression.

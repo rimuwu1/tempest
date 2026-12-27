@@ -143,8 +143,12 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
     }
     constexpr int P = R * NT;
     static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
-    float* flat = &acc[0][0];
-    float sum = mmvf_warp_scatter<P>(*reinterpret_cast<float(*)[P]>(flat));
+    float p_acc[P];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) p_acc[r * NT + k] = acc[r][k];
+    float sum = mmvf_warp_scatter<P>(p_acc);
     if constexpr (BLOCK_SIZE > 32) {
         // lane l holds item l & (P - 1): the first P lanes of a warp write its partials
         if ((t & 31) < P) (&partials[0][0][0])[((t & 31) * 32) + t / 32] = sum;
@@ -399,8 +403,12 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
 #endif
     constexpr int P = R * NT;
     static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
-    float* flat = &acc[0][0];
-    float sum = mmvf_warp_scatter<P>(*reinterpret_cast<float(*)[P]>(flat));
+    float p_acc[P];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) p_acc[r * NT + k] = acc[r][k];
+    float sum = mmvf_warp_scatter<P>(p_acc);
     if constexpr (BLOCK_SIZE > 32) {
         if ((t & 31) < P) (&partials[0][0][0])[((t & 31) * 32) + t / 32] = sum;
         __syncthreads();
