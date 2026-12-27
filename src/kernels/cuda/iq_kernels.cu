@@ -544,7 +544,7 @@ __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq,
     }
     const float2 dm5 = __half22float2(bq5_1->dm);
     const float d8 = __low2float(bq8_1->ds);
-    return sumi * (dm5.x * d8) + sumu * (dm5.y * d8);
+    return __fmaf_rn((float) sumi, __fmul_rn(dm5.x, d8), __fmul_rn((float) sumu, __fmul_rn(dm5.y, d8)));
 }
 __device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -1406,7 +1406,7 @@ template<> struct Split<7> {   // Q5_1
             sumu = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, sumu));
         }
         const float d8 = __low2float(bq8_1->ds);
-        return sumi * (r.dm.x * d8) + sumu * (r.dm.y * d8);
+        return __fmaf_rn((float) sumi, __fmul_rn(r.dm.x, d8), __fmul_rn((float) sumu, __fmul_rn(r.dm.y, d8)));
     }
 };
 template<> inline constexpr bool kSplit<6> = true;
@@ -2730,7 +2730,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
             const int kbx = kbx0 + 2 * i;
 #pragma unroll
             for (int c = 0; c < NC; ++c)
-                a[i][c] = (EXACT_N || c < n) ? S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs) : 0.0f;
+                a[i][c] = (EXACT_N || c < n) ? __fadd_rn(0.0f, S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs)) : 0.0f;
         }
     } else
 #endif

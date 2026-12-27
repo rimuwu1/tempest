@@ -3475,6 +3475,11 @@ if(BUILD_TESTING)
     target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
     basalt_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
 
+    add_executable(iq_multi_parity tests/kernels/iq_multi_parity.cpp)
+    target_include_directories(iq_multi_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(iq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME iq_multi_parity COMMAND iq_multi_parity)
+
     add_executable(bf16_gemv_parity tests/kernels/bf16_gemv_parity.cpp)
     target_include_directories(bf16_gemv_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(bf16_gemv_parity PRIVATE kernels ${_gpu_runtime_target})
