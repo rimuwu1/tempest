@@ -260,7 +260,7 @@ static bool hip_shexp_is_gfx11() {
     if (cached[dev] == 0) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            cached[dev] = (prop.major == 11) ? 1 : -1;
+            cached[dev] = (prop.major == 11 || prop.major == 12) ? 1 : -1;
         } else {
             cached[dev] = -1;
         }
