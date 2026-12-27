@@ -75,6 +75,10 @@ void stq_dense_prepare_device();
 void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int T,
                     const StqDecodeScratch& sc, void* stream);
 
+/// stq_dense_gemm's input Hadamard+scale and row decode only, leaving the pre-Hadamard inner product in sc.inner_u
+/// ([T][m.rows] fp32) for a fused consumer (the qgkv projection's output stage fuses into attn_prep_stq).
+void stq_dense_rows(const StqDenseMat& m, const void* x, bool x_bf16, int T, const StqDecodeScratch& sc, void* stream);
+
 /// Fused gate + up + SwiGLU for T in 1..64: h = silu(gate * x) * (up * x). Writes BF16 [T][rows] into `act_h` (when
 /// non-null) and/or FP32 [T][rows] into `y_f32` (when non-null).
 void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16, uint16_t* act_h,

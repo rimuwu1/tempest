@@ -136,6 +136,11 @@ struct Prep {
     int64_t warm_keys = 0;
 };
 void attn_prep(const Prep& p, int rows, void* stream);
+/// The qgkv projection's STQ output stage fused with the prep (kHad == kHeadDim, so every Hadamard-128 block is one
+/// head): `u` is the projection's pre-Hadamard inner product [rows][ldq] fp32 (the STQ decode's inner_u), `svh` the
+/// matrix's output scales. The gate blocks' dequantized values go to `qg` (the gate's rows); q, k and v run through
+/// their norm, rotation and cache write without ever touching memory.
+void attn_prep_stq(const Prep& p, int rows, const float* u, const uint16_t* svh, float* qg, void* stream);
 
 /// Attention of each row over its conversation's cells: a window layer's positions (pos - window, pos], a global
 /// layer's [0, pos]; scores q . k (the scale is in q), softmax in fp32; the output times sigmoid(gate). The keys are

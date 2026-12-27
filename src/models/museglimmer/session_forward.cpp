@@ -143,7 +143,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        if (w.stq_qgkv.blob) stq_dense_rows(dense_of(w.stq_qgkv), x.act, true, rows, x.stq, st);   // the output stage fuses into the prep below
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
@@ -155,7 +155,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
         p.warm_keys = kWarmKeys;
-        attn_prep(p, rows, st);
+        if (w.stq_qgkv.blob) attn_prep_stq(p, rows, x.stq.inner_u, dense_of(w.stq_qgkv).svh, x.qg, st);
+        else attn_prep(p, rows, st);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;

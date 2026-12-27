@@ -187,6 +187,114 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     }
 }
 
+// ---- the qgkv projection's STQ output stage fused with the prep: one 128-thread block per 128-column block of a row ----
+// kHad == kHeadDim, so every Hadamard-128 block is exactly one q, gate, k or v head. The block dequantizes its u
+// values in the out stage's order (fwht128 * svh, fp32, no rounding); q, k and v heads then run the prep's warp-0
+// lane layout (lane L's dims 4L..4L+3, as the prep's float4 load gives them) through their norm, rotation and cache
+// write, so their rows never touch memory. The gate blocks' dequantized values are the only ones written back, to
+// the gate's rows of qg (the attention's output gate reads them).
+__global__ void __launch_bounds__(128) prep_stq_kernel(Prep p, int rows, const float* u, const uint16_t* svh, float* qg) {
+    if (p.warm_keys > 0) warm_keys(p, rows);
+    bk::pdl_launch_dependents();   // the attention after it reads nothing before its own wait
+    bk::pdl_wait();
+    __shared__ float sm[stq_detail::kHad];
+    __shared__ __align__(16) float red[stq_detail::kHad];
+    const int t = blockIdx.y, tx = threadIdx.x, b = blockIdx.x;
+    const float dv = stq_detail::fwht128(u[(size_t) t * p.ldq + (size_t) b * stq_detail::kHad + tx], sm, tx) *
+                     __half2float(__ushort_as_half(svh[(size_t) b * stq_detail::kHad + tx]));
+    const LayerShape& sh = p.sh;
+    const int nh = sh.n_head, nk = sh.n_kv;
+    if (b >= nh && b < 2 * nh) {   // a gate block: its dequantized values, as the out kernel wrote them
+        qg[(size_t) t * p.ldq + (size_t) b * stq_detail::kHad + tx] = dv;
+        return;
+    }
+    red[tx] = dv;
+    __syncthreads();
+    if (tx >= 32) return;   // the prep's one warp per head
+    const int lane = tx;
+    float x[D];
+    const float4 v4 = *reinterpret_cast<const float4*>(red + lane * D);
+    x[0] = v4.x, x[1] = v4.y, x[2] = v4.z, x[3] = v4.w;
+    const int pos = p.pos[t];
+    int kind, head;
+    if (b < nh) {
+        kind = 0, head = b;
+    } else if (b < 2 * nh + nk) {
+        kind = 1, head = b - 2 * nh;
+    } else {
+        kind = 2, head = b - 2 * nh - nk;
+    }
+    if (kind < 2) {   // the weightless norm (eps inside the root, as the reference's pow(mean + eps, -0.5))
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < D; ++i) ss += x[i] * x[i];
+        const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kHeadDim + p.eps);
+        const float f = kind == 0 ? inv * p.q_scale : inv;
+#pragma unroll
+        for (int i = 0; i < D; ++i) x[i] *= f;
+        rotate(x, lane, sh.rot, pos, p.rope);
+    }
+    if (kind == 0) {
+        float* o = p.q_out + ((size_t) t * sh.n_head + head) * kHeadDim + lane * D;
+        *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
+        return;
+    }
+    const SegKv& c = seg_kv(p.kv, t);
+    const int64_t cell = tree_cell(p.tree ? p.tree + (size_t) t * kTreeSlots : nullptr, pos) % c.cap;
+    const int64_t cs = kind == 2 ? c.vcs : c.cs;
+    uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
+    if (p.kv_type == KvType::F16) {
+        __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
+        o[0] = __floats2half2_rn(x[0], x[1]);
+        o[1] = __floats2half2_rn(x[2], x[3]);
+        return;
+    }
+    if (p.kv_type == KvType::N4) {   // the group of 16 (4 lanes): its E4M3 scale and the codes against it, two bytes a lane
+        constexpr int rb = kHeadDim / 2;   // a head's code bytes
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < D; ++i) amax = fmaxf(amax, fabsf(x[i]));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const uint32_t sb = kv4_scale_code(amax);
+        const float sd = kv4_scale_value(sb);
+        uint32_t q[D];
+#pragma unroll
+        for (int i = 0; i < D; ++i) q[i] = kv4_code(fminf(fmaxf(__fdiv_rn(x[i], sd), -6.0f), 6.0f));
+        uint8_t* cell0 = base + (cs ? cell * cs : cell * kv_cell_bytes(KvType::N4, sh.n_kv, kHeadDim));
+        *reinterpret_cast<uint16_t*>(cell0 + head * rb + lane * 2) = (uint16_t) (q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
+        if ((lane & 3) == 0) cell0[sh.n_kv * rb + head * (kHeadDim / kKvGroup4) + (lane >> 2)] = (uint8_t) sb;
+        return;
+    }
+    uint8_t* codes = base + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 1) + lane * D;
+    if (p.kv_type == KvType::F8) {   // unit scale, saturating
+        uint32_t w = 0;
+#pragma unroll
+        for (int i = 0; i < D; ++i) w |= (uint32_t) __nv_cvt_float_to_fp8(x[i], __NV_SATFINITE, __NV_E4M3) << (8 * i);
+        *reinterpret_cast<uint32_t*>(codes) = w;
+        return;
+    }
+    // I8: the 64-channel group's scale (lanes 0..15, 16..31) rounded to fp16, the codes against it
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < D; ++i) amax = fmaxf(amax, fabsf(x[i]));
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const __half sh16 = __float2half_rn(amax / 127.0f);
+    const float sd = __half2float(sh16), inv = sd > 0.f ? 1.0f / sd : 0.f;
+    uint32_t w = 0;
+#pragma unroll
+    for (int i = 0; i < D; ++i) {
+        const int q = max(-127, min(127, __float2int_rn(x[i] * inv)));
+        w |= (uint32_t) (uint8_t) (int8_t) q << (8 * i);
+    }
+    *reinterpret_cast<uint32_t*>(codes) = w;
+    if ((lane & 15) == 0) {
+        __half* sc = reinterpret_cast<__half*>(base + kv_elem(cs, cell, sh.n_kv, 0, kHeadDim, 1) + (int64_t) sh.n_kv * kHeadDim);
+        sc[head * (kHeadDim / kKvGroup) + (lane >> 4)] = sh16;
+    }
+}
+
 // ---- decode attention: the chunks on the tensor cores (attn_mma.cu), then their merge
 
 // grid (row * n_head), a thread per dim: the row's chunks merged in chunk order, each chunk's weight exp(max - M) computed
@@ -277,6 +385,14 @@ void attn_prep(const Prep& p, int rows, void* stream) {
     const int items = p.sh.n_head + 2 * p.sh.n_kv;
     bk::launch_pdl(prep_kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
     check("attn_prep");
+}
+
+void attn_prep_stq(const Prep& p, int rows, const float* u, const uint16_t* svh, float* qg, void* stream) {
+    if (rows <= 0) return;
+    check_shape(p.sh);
+    bk::launch_pdl(prep_stq_kernel, dim3((unsigned) ((p.sh.n_head + p.sh.n_kv) * 2), (unsigned) rows), dim3(128), 0,
+                   (cudaStream_t) stream, p, rows, u, svh, qg);
+    check("attn_prep_stq");
 }
 
 void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, float* hi) {
