@@ -2,7 +2,7 @@
 // residual (rms_norm_quantize, the layer's attn_norm) times q/gate/k/v and the gated attention (quantize) times o, W4A4
 // with per-token scales. Each product against a double sum of the codes the quantizer wrote and the release's weights;
 // its distance from the A16 product of the same rows (the rounding the activations take); and each row's bits the same
-// whatever the chunk's other rows. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77
+// whatever the chunk's other rows. Needs a Muse Glimmer NVFP4 pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77
 // without either.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/model.hpp"
@@ -147,6 +147,14 @@ int main(int argc, char** argv) {
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
         return 77;
+    }
+    {   // an STQ pack has no NVFP4 attention planes for these products to read
+        models::museglimmer::Pack p;
+        std::string err;
+        if (models::museglimmer::open_pack(pack, p, err) && p.has_stq) {
+            std::printf("skip: the pack's attention is STQ_PAIR1, not NVFP4\n");
+            return 77;
+        }
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     model::LoadRequest req;
