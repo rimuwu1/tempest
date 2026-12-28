@@ -113,9 +113,15 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
         const int64_t slots = (std::max(qsa_kv_resident(), qsa_kv_resident_min()) + shapes.page_size - 1) / shapes.page_size;
         if (slots < pages) {
+            const basalt::kernels::KvDiskFormat dfmt =
+                qsa_kv_k8v5() ? basalt::kernels::KvDiskFormat::K8v5
+                : qsa_kv_q4() ? basalt::kernels::KvDiskFormat::Q4_0
+                              : basalt::kernels::KvDiskFormat::Int8;
             s.kv_disk = new basalt::kernels::KvDiskBacking();
             std::string kerr;
-            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr)) {
+            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
+                                 basalt::kernels::kKvDiskDefaultRingBlocks,
+                                 basalt::kernels::kKvDiskMaxWindowBlocks, dfmt)) {
                 basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
                 delete s.kv_disk;
                 s.kv_disk = nullptr;

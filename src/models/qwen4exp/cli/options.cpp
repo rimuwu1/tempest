@@ -147,7 +147,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
-    if (o.kv != "int8") return "--kv-disk requires --kv int8";
+    if (o.kv != "int8" && o.kv != "k8v5" && o.kv != "q4_0")
+        return "--kv-disk requires --kv int8, k8v5, or q4_0";
     if (o.kv_resident <= 0) return "--kv-disk requires an explicit positive --kv-resident value (minimum 20480)";
     if (o.kv_resident < basalt::core::qsa_kv_resident_min())
         return "--kv-disk requires --kv-resident >= 20480";

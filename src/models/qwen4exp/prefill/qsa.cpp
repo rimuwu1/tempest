@@ -107,8 +107,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         }
         if (st.kv_k8v5)
             basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                            st.host.k_q80, st.host.v_q51,
-                                            staged ? m.stage.k_q80 : nullptr, staged ? m.stage.v_q51 : nullptr);
+                                            host_w != nullptr ? host_w->k_q80 : nullptr,
+                                            host_w != nullptr ? host_w->v_q51 : nullptr,
+                                            staged ? m.stage.k_q80 : nullptr, staged ? m.stage.v_q51 : nullptr,
+                                            host_w != nullptr ? host_w->ring_blocks : 0);
         else if (st.kv_q4)
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                           host_w, staged ? &m.stage : nullptr, st.kv_fp4);
@@ -129,10 +131,19 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             // stage[0..b_complete) holds blocks [0, b_complete); flush only the newly completed range [b0, b_complete).
             basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
             const int64_t row_off = b0 * s.n_head_kv * s.page_size;
-            src.k_q += row_off * s.head_dim;
-            src.v_q += row_off * s.head_dim;
-            src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
-            src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+            if (st.kv_k8v5) {
+                src.k_q80 += row_off * (int64_t) basalt::kernels::kv_k8v5_key_bytes_per_head(s.head_dim);
+                src.v_q51 += row_off * (int64_t) basalt::kernels::kv_k8v5_value_bytes_per_head(s.head_dim);
+            } else if (st.kv_q4) {
+                const int64_t q4_row = (int64_t) basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+                src.k_q4 += row_off * q4_row;
+                src.v_q4 += row_off * q4_row;
+            } else {
+                src.k_q += row_off * s.head_dim;
+                src.v_q += row_off * s.head_dim;
+                src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+            }
             if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err)) return false;
         }
         if ((p0 + T) % s.page_size != 0) {

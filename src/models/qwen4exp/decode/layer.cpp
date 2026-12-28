@@ -138,6 +138,7 @@ if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset,
 namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_hybrid = false, g_kv_k8v5 = false; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
+bool qsa_kv_q4() { return g_kv_q4; }
 void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 void qsa_set_kv_fp4(bool enabled) { g_kv_fp4 = enabled; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
@@ -815,7 +816,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_disk = nullptr;
     st.kv_disk_layer = -1;
     if (p.mode != 0) {
-        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && st.kv_int8 && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5);
+        const bool disk_mode = (p.mode == 1 && kv_disk != nullptr && !st.kv_hybrid &&
+                                (st.kv_int8 || st.kv_k8v5 || (st.kv_q4 && !st.kv_fp4)));
         const int64_t host_blocks = disk_mode ? kv_disk->ring_blocks() : pages;
         const uint64_t hrows = (uint64_t) host_blocks * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) host_blocks * basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
@@ -839,9 +841,37 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         if (st.kv_k8v5) {
             st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
             st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
+            if (disk_mode) {
+                st.host.ring_blocks = host_blocks;
+                Cursor hh{h};
+                uint8_t* hk_q80 = hh.take<uint8_t>(hrows * k80_row);
+                uint8_t* hv_q51 = hh.take<uint8_t>(hrows * q51_row);
+                std::string kerr;
+                if (!kv_disk->register_layer_k8v5(kv_disk_layer, hk_q80, hv_q51, kerr)) {
+                    basalt::log::error("basalt", "kv_disk: register_layer_k8v5(%d): %s", kv_disk_layer, kerr.c_str());
+                    qsa_state_release(st);
+                    return 0;
+                }
+                st.kv_disk = kv_disk;
+                st.kv_disk_layer = kv_disk_layer;
+            }
         } else if (st.kv_q4) {
             st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
             st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            if (disk_mode) {
+                st.host.ring_blocks = host_blocks;
+                Cursor hh{h};
+                uint8_t* hk_q4 = hh.take<uint8_t>(hrows * q4_row);
+                uint8_t* hv_q4 = hh.take<uint8_t>(hrows * q4_row);
+                std::string kerr;
+                if (!kv_disk->register_layer_q4(kv_disk_layer, hk_q4, hv_q4, kerr)) {
+                    basalt::log::error("basalt", "kv_disk: register_layer_q4(%d): %s", kv_disk_layer, kerr.c_str());
+                    qsa_state_release(st);
+                    return 0;
+                }
+                st.kv_disk = kv_disk;
+                st.kv_disk_layer = kv_disk_layer;
+            }
         } else if (st.kv_int8) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
             st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
@@ -1312,7 +1342,7 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0
 }
 if (st.kv_k8v5) {
     basalt::kernels::kv_append_k8v5_step(st.k_q80, st.v_q51, st.page_table, st.step, b.kcur, b.vcur, s, stream,
-                                         st.host.k_q80, st.host.v_q51);
+                                         st.host.k_q80, st.host.v_q51, st.host.ring_blocks);
 } else if (st.kv_q4) {
     basalt::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, st.kv_fp4);
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};        try {

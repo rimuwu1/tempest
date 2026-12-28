@@ -2343,6 +2343,11 @@ add_executable(kv_q4_parity tests/models/qwen4exp/kernels/kv_q4_parity.cpp)
 target_include_directories(kv_q4_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_q4_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_q4_parity COMMAND kv_q4_parity)
+# Disk-backed KV round-trip, coalescing, mid-page rewind, and error latching for Int8, K8v5, and Q4_0.
+add_executable(kv_disk_formats_test tests/models/qwen4exp/kernels/kv_disk_formats_test.cpp)
+target_include_directories(kv_disk_formats_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_disk_formats_test PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_disk_formats_test COMMAND kv_disk_formats_test)
 # NVFP4 KV (E2M1 + E4M3/16) in the Q4_0 slots: the append, prompt batch, staging and gather against the CPU
 # block reference (GPU, synthetic, no model).
 add_executable(kv_nvfp4_parity tests/models/qwen4exp/kernels/kv_nvfp4_parity.cpp)
@@ -3389,6 +3394,11 @@ if(BUILD_TESTING)
     target_include_directories(hc_fp8_mix_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(hc_fp8_mix_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
     basalt_gpu_test(NAME hc_fp8_mix_parity COMMAND hc_fp8_mix_parity)
+
+    add_executable(kv_disk_formats_test tests/models/qwen4exp/kernels/kv_disk_formats_test.cpp)
+    target_include_directories(kv_disk_formats_test PRIVATE ${_gpu_include_directories})
+    target_link_libraries(kv_disk_formats_test PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+    basalt_gpu_test(NAME kv_disk_formats_test COMMAND kv_disk_formats_test)
 
     add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
