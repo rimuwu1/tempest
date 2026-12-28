@@ -289,6 +289,12 @@ inline cudaError_t cudaMemset(void* devPtr, int value, size_t count) {
 inline cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaStream_t stream = nullptr) {
     return hipMemsetAsync(devPtr, value, count, stream);
 }
+/// ROCm refuses a 2D memset of contiguous rows across the boundary of two VMM mappings and writes nothing; the 1D one covers it.
+inline cudaError_t cudaMemset2DAsync(void* devPtr, size_t pitch, int value, size_t width, size_t height,
+                                     cudaStream_t stream = nullptr) {
+    if (width == pitch) return hipMemsetAsync(devPtr, value, width * height, stream);
+    return hipMemset2DAsync(devPtr, pitch, value, width, height, stream);
+}
 
 // ---- Streams ------------------------------------------------------------------------------------
 inline cudaError_t cudaStreamCreate(cudaStream_t* pStream) {
@@ -863,9 +869,6 @@ __device__ __forceinline__ int __vabs4(int a) {
 #endif
 #ifndef cudaThreadExchangeStreamCaptureMode
 #define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
-#endif
-#ifndef cudaMemset2DAsync
-#define cudaMemset2DAsync hipMemset2DAsync
 #endif
 #ifndef cudaMemcpyPeer
 #define cudaMemcpyPeer hipMemcpyPeer
