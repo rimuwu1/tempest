@@ -8,11 +8,11 @@ Tempest (`rimuwu1/tempest`, branch `tempest/main`) fork policy, protected hot-pa
 - **Per-batch gates:** Record baseline before each batch; preserve all RX 7600 spinlock/doorbell fixes and `BASALT_BACKEND_HIP` / Wave32 guards; build clean, pass unit/parity tests, and revert + blocklist any individual commit that regresses `gfx1201` by `> 0.5%`.
 
 ## Last Audited Hashes
-- **Date:** 2026-12-28
-- **`upstream/main` (`yassinsolim/caldera`):** `bde86b041fc8f2fafcd383c5c481438c35274101`
-- **`basalt/main` (`jesdga95/basalt`):** `413be71dd3a0b839f510836e5caa1222aa3782d6`
+- **Date:** 2026-12-29
+- **`upstream/main` (`yassinsolim/caldera`):** `918086b3e`
+- **`basalt/main` (`jesdga95/basalt`):** `18fa5d9d3`
 - **`basalt/museglimmer-decode`:** `1fdd40b7ca6d1da0649002f146d527ed7f81284f`
-- **`tempest/main`:** `05e4b3139` (reverted Phase 1 pacing `b5e34b884` & Phase 2 throttling `edac3dbe2` per `>0.5%` A/B gate; kept `kv_arena::zero_stream()` safety fix `2bde70931`)
+- **`tempest/main`:** `2c9214a7c` (includes `--kv-disk` `k8v5`/`q4_0` `e238029f3`, `uint4` PCIe fix `b028e42a6`, Batch 1B-1 `d46a4443e`, Batch 1B-2 9 commits, Batch 2 `2c9214a7c`)
 
 ## Protected Hot-Path Files (Intentional Divergences)
 - RX 7600 (`gfx1102`) Windows HIP non-cooperative spinlock & doorbell hardening (`6afbcf6`):
@@ -62,6 +62,11 @@ Tempest (`rimuwu1/tempest`, branch `tempest/main`) fork policy, protected hot-pa
 | Phase 2 | Tempest | `edac3dbe2` | Dynamic `batch_plan.hpp` spec/MTP throttling by `running` count | **REVERTED (`05e4b3139`)** on live `max-running: 8` A/B (`P2SAFE` vs `dc3606ca3`): `pure1 -1.2%`, `pure4 -5.3%`, `pure8 -0.9%`, `mixed4 -6.9%`, `mixed8 -1.3%`. |
 | Phase 3 | Audit | Glimmer (`sess_edd684579799`) | Audited `batch.cpp`/`batch_round.cpp`, `dec_moe.cuh`/`native_router.cu`, shared-prefix KV | **3.1 & 3.2 ALREADY_DONE** (drafting, sampling, and MoE expert coalescing already batched/grouped across slots). **3.3 DEFERRED** (shared-block KV absent, high-risk; prefix cache already hits `4194c/4220` in `0.1s`, `prefix8 150.2 t/s`). |
 | Phase 4 | Audit | Glimmer (`sess_edd684579799`) | Audited `--kv k8v4` / hybrid KV tiering | **ALREADY SHIPPED** (`--kv k8v4` INT8 K + Q4_0 V; `--kv k8v5` batch-capable in `cli/kv_batch.hpp:12`). Not KV-bound at `8× / 16K` on 16 GB (expert-BW bound). |
+| Phase 5 | Tempest | `e238029f3` + `b028e42a6` | `--kv-disk` `k8v5` (padded-4K, 0 B RAM scale table) & `q4_0` (2-blocks/4K split-scale, coalesced read batching, mid-page rewind) + `uint4` PCIe split/combine vectorization | `kv_disk_formats_test` PASS; `--spec 0` greedy bit-exact ON vs OFF (`k8v5` 1,378 ch, `q4_0` 1,411 ch); `q4_0` 36K pp `1,491.4 → 2,109.5 t/s` (`+41.4%`, `-4.7%` vs RAM); `-50.0%` backing file (`1,169.9 MiB` @ 256K, `4.52 GiB` @ 1M); filled `240,915`-tok `256K` recall 2/2 PASS (`2,488.9 t/s` pp, `100.1 t/s` tg, 0 errors); Glimmer review `VERDICT: PASS` |
+| 1B-1 | Caldera | `d46a4443e` (`21f1bc5c`) | `museglimmer`: discard stale draft offers when a session changes context | Clean cherry-pick; 6 others (`15c76d0a`, `8d0f5a86`, `a19a65b0`, `9c60aefb`, `431c6b41`, `365986c4`) skipped (UU conflicts with diverged `museglimmer` STQ/attn/drafter lineage) |
+| 1B-2 | Caldera | `6e8d4cb18` (`44bfac0e`), `20fa41eba` (`213ee809`), `26de2e516` (`1a05bd49`), `099c0635e` (`a053d3fa`), `e021f1e28` (`afaecc1f`), `a0d015192` (`fb4e230b`), `fecfe5f1e` (`0f7c8712`), `d14329a7b` (`e2e357a7`), `2a708a9bd` (`5d231a90`) | HIP wide/IQ/GU MMA guards, `gfx12` fp4 `dst_ids` (#56), `FP4_MIN_TOKENS` NaN fix, RDNA4 NVFP4 byte-shuffle + chunk overlap, VMM 1D memset, remaining `q8_0`-layout MMQ WMMA, pinned `sample_rows_sorted` params | All 9 clean cherry-picks; `tempest.exe` + `kv_disk_formats_test` + `iq_multi_parity` (`0 failures`, bitwise equal) PASS; `q4_0 --kv-disk` 36K pp `2,117.1 t/s` (`+0.36%` vs `2,109.5`), `135/215` accept, `129.0 t/s` tg, 2/2 PASS. Skipped: `233fe437` (already in 2D), `6a4b4529`/`d86a5ef5`/`6651e246` (blocklist), `e835bc85`/`bda40a4b`/`42f3d586`/`31160878`/`a97c14f8`/`114303af` (conflicts) |
+| 2 | Basalt | `2c9214a7c` (`7824d29b`) | `qwen4exp`: with one slot a prompt read keeps its own buffers | Clean cherry-pick; `c217f6fe`/`1b756af7`/`4d39efbc` already in (1B/2D); remaining 18 commits (`2e3f0841`, `eaa4a0a7`, `90ef86c5`, `0a021edb`, `aa1869e2`, `30e6604c`, `8f809276`, `253b1cb6`, `26b3e1d9`, `17b1cd3c`, `06952c99`, `1d5e9d0e`, `79afb4ee`, `79c2faa6`, `1f83d83f`, `ab7517c2`, `531d792c`, `fb4aadd0`) skipped (conflicts/lineage gaps per `git merge-tree`) |
+| 3 | Basalt | `0a7208ec` (#4057) | Fused decode/drafter kernels & verify graphs | **BLOCKED** (re-confirmed via Qwen4 triage `sess_09218fbbd90b`): 59/79 files conflict incl. every `6afbcf6` protected file |
 
 ## Batch 2 Audit (2A/2B/2C) — 2026-12-28, upstream `bde86b04`
 Inspected all 11 candidate commits (`git show --stat`, `merge-base --is-ancestor` vs HEAD, `git apply --check`, 3-way `git cherry-pick -n` then abort). **No 2B/2C source files were modified; tree left clean except this doc.** Nothing was ALREADY_IN HEAD (every candidate applies-fresh or conflicts, none is a prior cherry-pick).
