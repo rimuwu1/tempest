@@ -139,9 +139,7 @@ Session::~Session() {
 }
 
 bool Session::init(std::string& err) {
-    int lo = 0, hi = 0;
-    cudaDeviceGetStreamPriorityRange(&lo, &hi);   // decode stream at hi priority (dab75a331)
-    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, hi) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }

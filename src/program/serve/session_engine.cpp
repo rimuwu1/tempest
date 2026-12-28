@@ -2339,60 +2339,37 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     req.beside = true;
     std::atomic<bool> done{false};
     basalt::model::Result res;
-    // Shared pacing state is initialised before the worker starts; the scope resets it even on exception.
-    auto& credit = basalt::model::beside_credit();
-    auto& need = basalt::model::beside_need();
-    auto& unpaced = basalt::model::beside_unpaced();
-    const auto share = [&] { return basalt::model::step_tokens(rt_.last_round_rows, basalt::model::kStepTokens); };
-    const bool ready0 = !failed && rt_.read_window_ready();
-    credit.store(basalt::model::beside_initial_credit(share(), ready0), std::memory_order_release);
-    need.store(0, std::memory_order_release);
-    unpaced.store(!ready0, std::memory_order_release);
-    basalt::model::batch_capture_held().store(true, std::memory_order_release);
-    struct BesideScope {
-        std::thread worker;
-        ~BesideScope() {
-            basalt::model::beside_unpaced().store(true, std::memory_order_release);
-            if (worker.joinable()) worker.join();
-            basalt::model::beside_unpaced().store(false, std::memory_order_release);
-            basalt::model::beside_need().store(0, std::memory_order_release);
-            basalt::model::beside_credit().store(0, std::memory_order_release);
-            basalt::model::batch_capture_held().store(false, std::memory_order_release);
-        }
-    } scope;
-    scope.worker = std::thread([&] {   // (a session makes its own card current for a prompt read, on any thread)
+    std::thread worker([&] {   // (a session makes its own card current for a prompt read, on any thread)
         res = ses.prefill_chunk(req);
         done.store(true, std::memory_order_release);
     });
+    basalt::model::batch_capture_held().store(true);
+    struct Release {
+        ~Release() { basalt::model::batch_capture_held().store(false); }
+    } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
-    int64_t baseline_round_us = 0;
-    auto last_round = Clock::now();
+    auto& credit = basalt::model::beside_credit();
+    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
+    basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
-            unpaced.store(false, std::memory_order_release);
-            const int64_t s = share();
-            const int64_t waited_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - last_round).count();
-            if (!basalt::model::beside_should_run_round(credit.load(std::memory_order_acquire), s,
-                                                        need.load(std::memory_order_acquire), waited_us,
-                                                        basalt::model::beside_wait_budget_us(baseline_round_us))) {
+            // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
+            // overlap the round
+            if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&
+                credit.load(std::memory_order_acquire) > basalt::model::step_tokens(rt_.last_round_rows) / 4) {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
-            const auto t0 = Clock::now();
             if (!rt_.next_batch_window()) failed = true;
-            const auto t1 = Clock::now();
-            baseline_round_us = basalt::model::beside_update_round_us(
-                baseline_round_us, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-            last_round = t1;
-            basalt::model::beside_grant(share());
+            credit.fetch_add(basalt::model::step_tokens(rt_.last_round_rows));
             basalt::core::progress_beat();
         } else {
-            unpaced.store(true, std::memory_order_release);   // nothing decodes: the chunk runs on unpaced
+            credit.store(INT64_MAX / 2);   // nothing decodes: the chunk runs on unpaced
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }
-    scope.worker.join();
+    worker.join();
+    credit.store(0);
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
 }

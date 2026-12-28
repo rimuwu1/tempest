@@ -10,7 +10,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -34,12 +33,6 @@ void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32
 /// Apply only the prefix that has landed since the caller's last successful publication.
 void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,
                          std::vector<int32_t>& residency);
-
-/// The latched loan-return failure a full wait re-reports (ported from basalt f198b0f73; pure, header-inline).
-inline std::optional<std::string> latched_loan_return_error(bool wait, bool multi_slot, const std::string& failed) {
-    if (wait && multi_slot && !failed.empty()) return "expert loan return failed: " + failed;
-    return std::nullopt;
-}
 
 enum class LoanEvent { Pending, Landed, Failed };
 

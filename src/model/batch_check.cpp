@@ -397,7 +397,7 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         r.pos = (int64_t) lp.size() - 1;
         return s->decode_window(r);
     };
-    basalt::model::beside_unpaced().store(true, std::memory_order_release);   // the check's rounds run beside the chunks unpaced
+    basalt::model::beside_credit().store(INT64_MAX / 2);   // the check's rounds run beside the chunks unpaced
     if (Result r = read_long(ss[0], nullptr); !r.ok()) return r;
     Win alone;
     if (Result r = first_window(ss[0], alone); !r.ok()) return r;

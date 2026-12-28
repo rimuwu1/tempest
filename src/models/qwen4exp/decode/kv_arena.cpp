@@ -8,25 +8,9 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <mutex>
 #include <utility>
 
 namespace basalt::core {
-
-// Dedicated stream for zeroing new pages: waiting for the whole device would wait for queued layers of a prompt
-// read beside decode windows too. Created once per card, kept for the process; non-blocking, no doorbell use.
-cudaStream_t zero_stream() {
-    constexpr int kCards = 16;
-    static std::mutex mu;
-    static cudaStream_t streams[kCards] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kCards) { (void) cudaGetLastError(); return nullptr; }
-    const std::lock_guard<std::mutex> lk(mu);
-    if (streams[dev] == nullptr && cudaStreamCreateWithFlags(&streams[dev], cudaStreamNonBlocking) != cudaSuccess) {
-        (void) cudaGetLastError(); streams[dev] = nullptr;
-    }
-    return streams[dev];
-}
 
 KvArena::~KvArena() { close(); }
 
@@ -119,7 +103,6 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
 }
 
 bool KvArena::map(int64_t cells, std::string& err) {
-    const cudaStream_t zs = zero_stream();
     bool any = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
@@ -141,9 +124,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
             }
             a.extents.push_back({at, end - at, h});
             const uint64_t have = at < a.contents.size() ? std::min<uint64_t>(end - at, a.contents.size() - at) : 0;
-            const cudaError_t z = zs != nullptr ? cudaMemsetAsync(a.base + at, 0, (size_t) (end - at), zs)
-                                   : cudaMemset(a.base + at, 0, (size_t) (end - at));
-            if (z != cudaSuccess || (have > 0 && zs != nullptr && cudaStreamSynchronize(zs) != cudaSuccess) ||
+            if (cudaMemset(a.base + at, 0, (size_t) (end - at)) != cudaSuccess ||
                 (have > 0 && basalt::core::device_copy(a.base + at, a.contents.data() + at, (size_t) have, cudaMemcpyHostToDevice) != cudaSuccess)) {
                 recount();
                 err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
@@ -154,7 +135,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
     }
     recount();
     // the zeroing is ordered before work on any stream that follows
-    if (any && (zs != nullptr ? cudaStreamSynchronize(zs) : cudaDeviceSynchronize()) != cudaSuccess) {
+    if (any && cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("zeroing new KV pages failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
