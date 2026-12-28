@@ -28,22 +28,28 @@ inline int drafts_ahead(int T, int most) {
 /// 0..k are all kept. With no more slots than rows, one pass serves them all: each slot takes one row, then each further
 /// row goes to the slot whose next draft is likeliest kept (the earlier slot on a tie), and rows no draft wants go round
 /// the slots in turn (a lookup proposal may still take them). With more slots than rows each may take the cap.
-inline std::vector<int> batch_shares(const std::vector<std::vector<double>>& joint, int cap) {
+inline std::vector<int> batch_shares(const std::vector<std::vector<double>>& joint, int cap, int running = -1) {
     const size_t n = joint.size();
     if (n == 0) return {};
+    cap = std::max(1, cap);
     if ((int) n > cap) return std::vector<int>(n, cap);
+    // Per-slot ceiling under throttling: never below 1, and never above the room left after one row each.
+    const int ceiling = running >= 8 ? 2 : running >= 4 ? 3 : std::max(cap, 1);
+    const int room_ceiling = std::max(1, std::min(ceiling, cap - (int) n + 1));
     std::vector<int> rows(n, 1);
     int left = cap - (int) n;
     for (; left > 0; --left) {
         size_t best = n;
         for (size_t i = 0; i < n; ++i) {
+            if (rows[i] >= room_ceiling) continue;
             const size_t k = (size_t) rows[i] - 1;   // the draft its next row would verify
             if (k < joint[i].size() && joint[i][k] > 0 && (best == n || joint[i][k] > joint[best][(size_t) rows[best] - 1])) best = i;
         }
         if (best == n) break;
         ++rows[best];
     }
-    for (size_t i = 0; left > 0; i = (i + 1) % n, --left) ++rows[i];
+    for (size_t i = 0; left > 0; i = (i + 1) % n, --left)
+        if (rows[i] < room_ceiling) ++rows[i];
     return rows;
 }
 
@@ -54,6 +60,18 @@ inline std::vector<int> batch_shares(const std::vector<std::vector<double>>& joi
 constexpr double kConfident = 0.5;
 constexpr int kSpecMin = 2, kSpecMax = 4;
 
+/// Dynamic spec/MTP throttling by concurrency (`running` = busy slots). Lossless: this only changes how many
+/// draft rows a round asks for, never what a verified draft commits, so greedy output is unchanged. `running <= 2`
+/// keeps the aggressive defaults; from 4 up the confidence bar tightens and the draft floor drops to 1, so
+/// speculative rows stop over-saturating MoE expert fan-out at high concurrency.
+inline int spec_min_for(int running) { return running >= 4 ? 1 : kSpecMin; }
+inline double spec_theta_factor(int running) {
+    if (running >= 8) return 2.0;
+    if (running >= 6) return 1.5;
+    if (running >= 4) return 1.25;
+    return 1.0;
+}
+
 /// The rows of each slot's window by that rule (joint[i][k]: the chance slot i's drafts 0..k are all kept; `slots` the
 /// batch slots there are), within `cap`: past it the least likely drafts beyond each slot's first kSpecMin come off first,
 /// then a row at a time from the slot with most, the later slot on a tie, down to one each. With more slots than rows
@@ -62,21 +80,27 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
                                                int active_slots = 0) {
     const size_t n = joint.size();
     if (n == 0) return {};
+    cap = std::max(1, cap);   // guard: cap is always >= 1
     if ((int) n > cap) return std::vector<int>(n, cap);
     const size_t busy = active_slots > 0 ? std::max<size_t>(n, (size_t) active_slots) : n;
-    const double theta = std::max(0.05, kConfident * (double) busy / (double) std::max<size_t>(busy, (size_t) slots));
+    const int running = (int) std::min<size_t>(busy, (size_t) INT_MAX);
+    const int spec_min = spec_min_for(running);
+    // Tightened bar at higher concurrency (theta rises, so fewer drafts clear it); capped so it stays < 1.
+    const double theta = std::min(0.95, std::max(0.05, kConfident * (double) busy /
+                                                  (double) std::max<size_t>(busy, (size_t) std::max(1, slots)) *
+                                                      spec_theta_factor(running)));
     std::vector<int> rows(n, 1);
     int total = 0;
     for (size_t i = 0; i < n; ++i) {
         int k = 0;
-        while (k < kSpecMax && k < (int) joint[i].size() && (joint[i][(size_t) k] > theta || k < kSpecMin)) ++k;
+        while (k < kSpecMax && k < (int) joint[i].size() && (joint[i][(size_t) k] > theta || k < spec_min)) ++k;
         rows[i] = 1 + k;
         total += rows[i];
     }
-    while (total > cap) {   // the least likely draft past the first kSpecMin of its slot, the later slot on a tie
+    while (total > cap) {   // the least likely draft past the first spec_min of its slot, the later slot on a tie
         size_t worst = n;
         for (size_t i = 0; i < n; ++i)
-            if (rows[i] - 1 > kSpecMin && (worst == n || joint[i][(size_t) rows[i] - 2] <= joint[worst][(size_t) rows[worst] - 2])) worst = i;
+            if (rows[i] - 1 > spec_min && (worst == n || joint[i][(size_t) rows[i] - 2] <= joint[worst][(size_t) rows[worst] - 2])) worst = i;
         if (worst == n) break;
         --rows[worst];
         --total;
@@ -84,7 +108,8 @@ inline std::vector<int> batch_confident_shares(const std::vector<std::vector<dou
     while (total > cap) {
         size_t most = 0;
         for (size_t i = 1; i < n; ++i)
-            if (rows[i] >= rows[most]) most = i;
+            if (rows[i] > 1 && rows[i] >= rows[most]) most = i;
+        if (rows[most] <= 1) break;   // never drop a slot below one row
         --rows[most];
         --total;
     }
