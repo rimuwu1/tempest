@@ -95,9 +95,11 @@ __global__ void quantize_mxfp8_kernel(const void* __restrict__ x, int64_t rows, 
 
 __global__ void quantize_range_mxfp8_kernel(const float* __restrict__ x, int64_t cols, int64_t ld,
                                             uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                                            const int32_t* __restrict__ first, const int32_t* __restrict__ end) {
-    const int64_t r = (int64_t)(*first) + blockIdx.y;
-    if (r >= (int64_t)(*end)) return;
+                                            const int32_t* __restrict__ first, const int32_t* __restrict__ end,
+                                            int64_t max_rows) {
+    const int64_t row = (int64_t) blockIdx.z * gridDim.y + blockIdx.y;
+    const int64_t r = (int64_t) (*first) + row;
+    if (row >= max_rows || r >= (int64_t) (*end)) return;
     const int64_t b = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int64_t nb = cols / 32;
@@ -1115,8 +1117,11 @@ void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t
     if (max_rows <= 0) return;
     auto* c = static_cast<uint8_t*>(act);
     auto* s = c + scale_off(act_rows, cols);
-    dim3 grid((unsigned)((cols / 32 + 7) / 8), (unsigned) max_rows);
-    quantize_range_mxfp8_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, cols, ld, c, s, first, end);
+    // grid.y holds at most 65535 rows; a prompt chunk's experts together can have more
+    const int64_t planes = (max_rows + 65534) / 65535;
+    const int64_t rows_per_plane = (max_rows + planes - 1) / planes;
+    const dim3 grid((unsigned) ((cols / 32 + 7) / 8), (unsigned) rows_per_plane, (unsigned) planes);
+    quantize_range_mxfp8_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, cols, ld, c, s, first, end, max_rows);
 }
 void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
     if (t.n <= 0) return;

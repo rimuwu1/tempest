@@ -108,6 +108,46 @@ double dot(const uint8_t* ac, const uint8_t* as, const uint8_t* w, int cols, dou
 
 size_t soff(int64_t rows, int64_t cols) { return ((size_t) rows * cols + 15) & ~(size_t) 15; }
 
+// more rows than one grid dimension holds, in one launch against two halves
+bool wide_range_parity() {
+    constexpr int32_t first = 5, rows = 11008 * 8, end = first + rows, total = end + 3;
+    constexpr int32_t split = first + rows / 2;
+    const int32_t bounds[] = {first, split, end};
+    const size_t bytes = mx::act_bytes(total, F);
+    std::vector<float> input((size_t) total * F);
+    std::mt19937 rng(17);
+    std::normal_distribution<float> sample(0.0f, 0.3f);
+    for (float& value : input) value = sample(rng);
+
+    float* gpu_input;
+    int32_t* gpu_bounds;
+    void *single, *sliced;
+    ck(cudaMalloc(&gpu_input, input.size() * sizeof(float)), "wide input");
+    ck(cudaMalloc(&gpu_bounds, sizeof(bounds)), "wide bounds");
+    ck(cudaMalloc(&single, bytes), "wide output");
+    ck(cudaMalloc(&sliced, bytes), "sliced output");
+    ck(cudaMemcpy(gpu_input, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice), "wide input copy");
+    ck(cudaMemcpy(gpu_bounds, bounds, sizeof(bounds), cudaMemcpyHostToDevice), "wide bounds copy");
+    ck(cudaMemset(single, 0x5A, bytes), "wide sentinel");
+    ck(cudaMemset(sliced, 0x5A, bytes), "sliced sentinel");
+    mx::quantize_range(gpu_input, F, F, sliced, total, gpu_bounds, gpu_bounds + 1, split - first, nullptr);
+    ck(cudaGetLastError(), "first half of wide range");
+    mx::quantize_range(gpu_input, F, F, sliced, total, gpu_bounds + 1, gpu_bounds + 2, end - split, nullptr);
+    ck(cudaGetLastError(), "second half of wide range");
+    mx::quantize_range(gpu_input, F, F, single, total, gpu_bounds, gpu_bounds + 2, rows, nullptr);
+    ck(cudaGetLastError(), "entire wide range");
+    std::vector<uint8_t> actual(bytes), reference(bytes);
+    ck(cudaMemcpy(actual.data(), single, bytes, cudaMemcpyDeviceToHost), "wide readback");
+    ck(cudaMemcpy(reference.data(), sliced, bytes, cudaMemcpyDeviceToHost), "sliced readback");
+    ck(cudaFree(sliced), "sliced free");
+    ck(cudaFree(single), "wide free");
+    ck(cudaFree(gpu_bounds), "wide bounds free");
+    ck(cudaFree(gpu_input), "wide input free");
+    const bool same = actual == reference;
+    std::printf("MXFP8 range of %d rows: %s against two launches\n", rows, same ? "bitwise exact" : "mismatch");
+    return same;
+}
+
 struct Dev {
     unsigned long long* blobs;
     int32_t* blk;
@@ -184,6 +224,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
+    if (!wide_range_parity()) return 1;
 
     const int n = 5, tokens = 200, row0 = 100, rows_total = 700;
     const int counts[n] = {0, 1, 67, 130, 300};
