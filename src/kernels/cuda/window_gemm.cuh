@@ -260,6 +260,17 @@ __global__ __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 1) vo
     const int ks = a.ks, groups = a.groups, items = a.tiles * ks * groups, G = gridDim.x;
     const int64_t row_bytes = kQ8 ? a.K : kBf16 ? 2 * a.K : a.K / 2;
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    // RDNA 4, NVFP4: a chunk's weights and scales wait in registers while the chunk before it is worked on (the widest
+    // windows have none to spare).
+    constexpr int kWords = RS * C::P / kThreads;   // a thread's 16-byte pieces of a matrix's chunk
+    constexpr bool kAhead = F == (int) Format::Nvfp4 && ST == 1 && NT <= 4 && KB * 32 == kThreads && (kWords == 4 || kWords == 2);
+    using Word = uint32_t __attribute__((ext_vector_type(4)));
+    Word held[kAhead ? NM : 1][kAhead ? kWords : 1];
+    uint32_t held_s[kAhead ? NM : 1][2];
+#else
+    constexpr bool kAhead = false;
+#endif
     // a work item is (row tile, K slice); a block takes items blockIdx.x, + G, ... and streams their chunks as one
     // sequence through the stages
     auto matrix_of = [&](int tile) {
@@ -282,7 +293,7 @@ __global__ __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 1) vo
             const int64_t rows = a.rows[mat];
             uint8_t* sm = st + m * C::MB;
 #ifdef BASALT_BACKEND_HIP
-            if constexpr (F == (int) Format::Nvfp4 && (KB * 32) == kThreads &&
+            if constexpr (!kAhead && F == (int) Format::Nvfp4 && (KB * 32) == kThreads &&
                           ((RS * C::P) == 4 * kThreads || (RS * C::P) == 2 * kThreads)) {
                 const uint8_t* Wk = W + kc * C::CB;
                 const uint8_t* S = a.sp[mat];
@@ -345,10 +356,49 @@ __global__ __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 1) vo
             }
         }
     };
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    auto fetch = [&](int item, int i) {
+        item /= groups;
+        const int tile = item / ks, mi = matrix_of(tile);
+        const int64_t row0 = (int64_t) (tile - a.tile0[mi]) * RS, kc = (int64_t) ((item % ks) * a.cps + i);
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            const int mat = NM == 1 ? mi : m;
+            const uint8_t* Wk = a.w[mat] + kc * C::CB;
+#pragma unroll
+            for (int u = 0; u < kWords; ++u) {
+                const int p = threadIdx.x + u * kThreads, r = p / C::P;
+                held[m][u] = *(const Word*) (Wk + min(row0 + r, a.rows[mat] - 1) * row_bytes + (p - r * C::P) * 16);
+            }
+            const uint8_t* sp = a.sp[mat] + ((row0 >> 7) * (a.K / 64) + kc * KB + (threadIdx.x >> 5)) * 512 +
+                                (threadIdx.x & 31) * 16 + (int) ((row0 & 127) >> 5) * 4;
+            held_s[m][0] = *(const uint32_t*) sp;
+            if constexpr (C::kScalePiece == 8) held_s[m][1] = *(const uint32_t*) (sp + 4);
+        }
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            uint8_t* sm = smem + m * C::MB;
+#pragma unroll
+            for (int u = 0; u < kWords; ++u) {
+                const int p = threadIdx.x + u * kThreads, r = p / C::P, q = p - r * C::P;
+                *(Word*) (sm + r * C::CB + ((q ^ swz<F, C::P>(r)) << 4)) = held[m][u];
+            }
+            uint32_t* to = (uint32_t*) (sm + RS * C::CB + (threadIdx.x >> 5) * RS * 4 + (threadIdx.x & 31) * C::kScalePiece);
+            to[0] = held_s[m][0];
+            if constexpr (C::kScalePiece == 8) to[1] = held_s[m][1];
+        }
+    };
+#endif
     int iss_item = blockIdx.x, iss_c = 0, iss_q = 0;
     int iss_n = iss_item < items ? chunks_of(iss_item) : 0;
     auto issue_next = [&]() {
         if (iss_item < items) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            if constexpr (kAhead) fetch(iss_item, iss_c);
+            else
+#endif
             issue(iss_item, iss_c, iss_q % ST);
             ++iss_q;
             if (++iss_c == iss_n) {
@@ -361,7 +411,7 @@ __global__ __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 1) vo
     };
 
 #pragma unroll
-    for (int i = 0; i < ST - 1; ++i) issue_next();
+    for (int i = 0; i < ST - (kAhead ? 0 : 1); ++i) issue_next();
     pdl_wait();   // the activations and the workspace come from the kernels before this one
     // the next kernel may take SM room as blocks finish and stage its weights meanwhile; only after the wait, since a
     // dependent may read what the kernel before this one wrote before its own wait
@@ -400,9 +450,13 @@ __global__ __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 1) vo
 
 #pragma unroll 1
         for (int i = 0; i < n; ++i, ++q) {
-            issue_next();
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            if constexpr (kAhead) store();
+#endif
+            if constexpr (!kAhead) issue_next();
             cp_wait<ST - 1>();
             __syncthreads();
+            if constexpr (kAhead) issue_next();   // the next chunk's loads run beside this one's products
             const uint8_t* sm = smem + (q % ST) * C::kStage + wm * C::MB;
             const int64_t chunk_k = k0 + (int64_t) i * CH;
 #pragma unroll 1
