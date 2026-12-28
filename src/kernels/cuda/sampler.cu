@@ -2161,34 +2161,62 @@ bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, v
 }
 
 namespace {
-// the params' device copy, one per (device, stream) like the split's scratch; never freed
-SamplerParams* rows_params_device(void* stream) {
-    struct Slot { int device; void* stream; SamplerParams* ptr; };
+// the params' device copy and pinned host staging, one per (device, stream) like the split's scratch; never freed
+struct RowsParamsSlot {
+    int device;
+    void* stream;
+    SamplerParams* dev;
+    SamplerParams* host_pinned;
+};
+
+RowsParamsSlot rows_params_slot(void* stream, cudaError_t& err) {
     static std::mutex mu;
-    static std::vector<Slot> slots;
+    static std::vector<RowsParamsSlot> slots;
     int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) return nullptr;
+    err = cudaGetDevice(&device);
+    if (err != cudaSuccess) return {};
     std::lock_guard<std::mutex> lock(mu);
-    for (const Slot& sl : slots)
-        if (sl.device == device && sl.stream == stream) return sl.ptr;
+    for (const RowsParamsSlot& sl : slots)
+        if (sl.device == device && sl.stream == stream) return sl;
     SamplerParams* d = nullptr;
-    if (cudaMalloc((void**) &d, kSplitMaxRows * sizeof(SamplerParams)) != cudaSuccess) {
+    err = cudaMalloc((void**) &d, kSplitMaxRows * sizeof(SamplerParams));
+    if (err != cudaSuccess) {
         (void) cudaGetLastError();
-        return nullptr;
+        return {};
     }
-    slots.push_back({device, stream, d});
-    return d;
+    SamplerParams* h = nullptr;
+    if (cudaHostAlloc((void**) &h, kSplitMaxRows * sizeof(SamplerParams), cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        h = nullptr;
+    }
+    const RowsParamsSlot sl{device, stream, d, h};
+    slots.push_back(sl);
+    return sl;
 }
 }  // namespace
 
 void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
                         const SamplerParams* host_params, int* out, void* stream) {
+    if (n_rows <= 0 || n_rows > kSplitMaxRows) {
+        basalt::log::error("basalt", "sample_rows_sorted: invalid row count %d", n_rows);
+        std::exit(1);
+    }
     const cudaStream_t cs = (cudaStream_t) stream;
-    SamplerParams* d_params = rows_params_device(stream);
-    if (d_params == nullptr ||
-        cudaMemcpyAsync(d_params, host_params, (size_t) n_rows * sizeof(SamplerParams), cudaMemcpyHostToDevice, cs) !=
-            cudaSuccess) {
-        basalt::log::error("basalt", "sample_rows_sorted: the params upload failed");
+    cudaError_t upload_err = cudaSuccess;
+    const RowsParamsSlot slot = rows_params_slot(stream, upload_err);
+    SamplerParams* d_params = slot.dev;
+    if (d_params != nullptr) {
+        const size_t bytes = (size_t) n_rows * sizeof(SamplerParams);
+        if (slot.host_pinned != nullptr) {
+            std::memcpy(slot.host_pinned, host_params, bytes);
+            upload_err = cudaMemcpyAsync(d_params, slot.host_pinned, bytes, cudaMemcpyHostToDevice, cs);
+        } else {
+            upload_err = cudaMemcpy(d_params, host_params, bytes, cudaMemcpyHostToDevice);
+        }
+    }
+    if (d_params == nullptr || upload_err != cudaSuccess) {
+        basalt::log::error("basalt", "sample_rows_sorted: the params upload failed (%s)",
+                           cudaGetErrorString(upload_err));
         std::exit(1);
     }
     const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
