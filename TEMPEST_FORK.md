@@ -223,3 +223,15 @@ Nothing links `adapter_files`/`adapter_bank`, and no kernel call site exists, so
   - `253b1cb6` (`small`→`pilot`): `qsa_stream.cuh` does not exist in Tempest.
   - `cf721b6d` (tensor-mode VRAM reserve): Tempest has no tensor-mode/TP=2 architecture (`tensor_budget.hpp`/`tensor_cards.inc` absent).
   - `e4e55962` (<2-min clean build): 705-file repo-wide CMake/header refactor on basalt's layout; disruptive on the diverged tree and the Windows HIP 7.2 build.
+
+## Master Optimization Plan — Batches B–F (2026-12-29)
+| Batch | Commit(s) | Status | Result / Reason |
+| --- | --- | --- | --- |
+| B (`head_screen`) | — | ALREADY SURPASSED | Built-in exact two-stage top-6-bit interval verify heads (`i8p_vhead`, `q80p_vhead`, `q6k_vhead`) already wired in `record_head.cpp` / `sampling.cpp` |
+| B (`PRO-KV` `--kv-center`) | — | DEFERRED | Cross-cutting across all QSA decode/prompt/verify kernels; defer until `qsa_prompt_attn_union_bf16` supports `q4_0` + KLD harness |
+| C (`qsa_q4_bf16`) | `65895578a` | **PORTED / PUSHED** | `q4_0 --kv-disk` 36K: `2,047.9 → 2,092.1 t/s` pp (`+2.2%`), `134.8` dec (`134/216`), `391` + 2/2 PASS; remaining ~2× gap vs `int8` is inside `prompt_attn_kernel<4>` vs `qsa_prompt_union.cu:2251` |
+| D (`AcceptMoE`) | — | DEFERRED | Lossy verify pruning touches protected `6afbcf6` paths; requires offloaded `UD-IQ4_XS` pack + HumanEval/LiveCodeBench suite (absent locally) |
+| E (RDNA4 attn + rewind) | `0f2e620ce` | **PORTED / PUSHED** | Ports `15c76d0a8` (DFlash-2 rewind ring), `9c60aefbf` + `365986c45` (RDNA4 LDS-spread V stores + branchless `kv4_decode8`), `431c6b41e` (decode V stores + `exp2f`). Glimmer `ctx=65536`: `185.2` dec coding, `1,455.9` pp / `135.1` dec on 16K, `391` + 2/2 PASS |
+| E (`--draft-conf-cut`) | `969053ddb` | **PORTED / PUSHED** | Opt-in `AdaFlash` linear draft tail cutoff (`0.0` default, exit `2` on invalid); tree mode (`conf=2.0`) unaffected (`185.0–185.2` dec) |
+| E (`8d0f5a86a`, `a19a65b07`) | — | DEFERRED | Conflicted in `stq_prompt_mxfp8.cu` / `stq_dense_ws.cu`; separate STQ microbenchmark PR |
+| F (`k8v5` / `KVQSA`) | — | DEFERRED | `Muse-Glimmer` already ships `nvfp4` (`0.56 B/elem` < `k8v5` `0.91 B/elem`); separate branch with KLD harness if pursued |
