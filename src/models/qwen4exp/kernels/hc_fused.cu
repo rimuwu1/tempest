@@ -8,6 +8,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -139,6 +140,454 @@ __global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int 
     *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<const uint4*>(o);
 }
 #endif
+
+#ifndef HC_FUSED_N
+#define HC_FUSED_N 2560
+#define HC_FUSED_LR 320
+#endif
+constexpr int HIP_N = HC_FUSED_N;
+constexpr int HIP_HC = 4;
+constexpr int HIP_D = HIP_N * HIP_HC;
+constexpr int HIP_LR = HC_FUSED_LR;
+constexpr int HIP_T_TILE = 8;
+constexpr int HIP_MAX_WINDOW = 256;
+constexpr int HIP_NE = 512;
+constexpr int HIP_KT = 10;
+
+struct HcQ81 {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(HcQ81) == 36, "Q8_1 block size");
+
+enum HipWKind { HIP_W_BF16 = 0, HIP_W_HC8 = 1, HIP_W_I8 = 2 };
+
+__device__ __forceinline__ float hip_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 32);
+    return v;
+}
+
+__device__ __forceinline__ float hip_sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+__device__ __forceinline__ float4 hip_bo_at4(const HcFusedArgs& a, int k, int e) {
+    if (a.c_parts == nullptr) return *reinterpret_cast<const float4*>(a.bo_prev + (size_t) k * HIP_N + e);
+    const float* p = a.c_parts + (size_t) k * a.c_k * HIP_N + e;
+    const float* w = a.c_w + k * a.c_k;
+    float4 v = *reinterpret_cast<const float4*>(p);
+    const float w0 = w[0];
+    float4 s = make_float4(v.x * w0, v.y * w0, v.z * w0, v.w * w0);
+    for (int j = 1; j < a.c_k; ++j) {
+        v = *reinterpret_cast<const float4*>(p + (size_t) j * HIP_N);
+        const float wj = w[j];
+        s = make_float4(fmaf(v.x, wj, s.x), fmaf(v.y, wj, s.y), fmaf(v.z, wj, s.z), fmaf(v.w, wj, s.w));
+    }
+    if (a.c_shared != nullptr) {
+        v = *reinterpret_cast<const float4*>(a.c_shared + (size_t) k * HIP_N + e);
+        s = make_float4(s.x + v.x, s.y + v.y, s.z + v.z, s.w + v.w);
+    }
+    return s;
+}
+
+__device__ __forceinline__ float hip_dot8_bf16(uint4 w, const float* x) {
+    float acc = 0.0f;
+    const uint32_t v[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        acc = fmaf(__uint_as_float(v[j] << 16), x[2 * j], acc);
+        acc = fmaf(__uint_as_float(v[j] & 0xffff0000u), x[2 * j + 1], acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float hip_dot8_i8(uint2 q, const float* x) {
+    float acc = 0.0f;
+    const uint32_t w[2] = {q.x, q.y};
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int8_t iv = static_cast<int8_t>((w[k] >> (8 * b)) & 0xffu);
+            acc = fmaf(static_cast<float>(iv), x[k * 4 + b], acc);
+        }
+    }
+    return acc;
+}
+
+__device__ __forceinline__ void hip_q8_1_store_native(float xi, HcQ81* __restrict__ y, int ib, int lane) {
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o, 32);
+    }
+    const float d = q8_1_finite(amax / 127.0f);
+    y[ib].qs[lane] = q8_1_quant(xi, d, amax);
+    if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
+}
+
+__device__ unsigned g_hip_up_done = 0;
+__device__ unsigned g_hip_rt_done = 0;
+
+__global__ void __launch_bounds__(256) hc_hip_norm_kernel(HcFusedArgs a, float* __restrict__ xn_dst) {
+    __shared__ float s_part[8];
+    __shared__ float s_rs;
+    const int c = (int) blockIdx.x;
+    const int t = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float gw = a.apply ? 2.0f * hip_sigmoidf(a.inj_prev[t * HIP_HC + c] / (float) HIP_HC) : 0.0f;
+
+    constexpr int MAX_CHUNKS = (HIP_N + 256 * 4 - 1) / (256 * 4);
+    float4 rg[MAX_CHUNKS];
+    float ss = 0.0f;
+#pragma unroll
+    for (int ch = 0; ch < MAX_CHUNKS; ++ch) {
+        const int d = (ch * 256 + tid) * 4;
+        if (d < HIP_N) {
+            const size_t idx = (size_t) t * HIP_D + (size_t) c * HIP_N + d;
+            float4 r = *reinterpret_cast<const float4*>(a.R + idx);
+            if (a.apply) {
+                const float4 b = hip_bo_at4(a, t, d);
+                r.x = fmaf(b.x, gw, r.x);
+                r.y = fmaf(b.y, gw, r.y);
+                r.z = fmaf(b.z, gw, r.z);
+                r.w = fmaf(b.w, gw, r.w);
+                if (a.R_out != nullptr) *reinterpret_cast<float4*>(a.R_out + idx) = r;
+            }
+            ss += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            const float4 wn = *reinterpret_cast<const float4*>(a.w_norm + (size_t) c * HIP_N + d);
+            rg[ch] = make_float4(r.x * wn.x, r.y * wn.y, r.z * wn.z, r.w * wn.w);
+        }
+    }
+    const float ws = hip_warp_sum(ss);
+    if (lane == 0) s_part[warp] = ws;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += s_part[w];
+        const float rs = rsqrtf(tot / (float) HIP_N + a.eps);
+        s_rs = rs;
+        a.rs[t * HIP_HC + c] = rs;
+    }
+    __syncthreads();
+    const float rs = s_rs;
+#pragma unroll
+    for (int ch = 0; ch < MAX_CHUNKS; ++ch) {
+        const int d = (ch * 256 + tid) * 4;
+        if (d < HIP_N) {
+            const size_t idx = (size_t) t * HIP_D + (size_t) c * HIP_N + d;
+            *reinterpret_cast<float4*>(xn_dst + idx) =
+                make_float4(rg[ch].x * rs, rg[ch].y * rs, rg[ch].z * rs, rg[ch].w * rs);
+        }
+    }
+}
+
+template <int WK_DOWN, int WK_INJ>
+__global__ void __launch_bounds__(128) hc_hip_down_kernel(
+    HcFusedArgs a, const float* __restrict__ xn,
+    const int8_t* __restrict__ q_down, const uint16_t* __restrict__ s_down, int srow_down,
+    const int8_t* __restrict__ q_inj, const uint16_t* __restrict__ s_inj, int srow_inj) {
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int t0 = (int) blockIdx.y * HIP_T_TILE;
+    const int nt = min(HIP_T_TILE, a.T - t0);
+    const bool inject_block = (int) blockIdx.x == (HIP_LR / 4);
+    const int row = inject_block ? warp : (int) blockIdx.x * 4 + warp;
+    if (inject_block && a.w_inject == nullptr) return;
+
+    const int wk = inject_block ? WK_INJ : WK_DOWN;
+    float acc[HIP_T_TILE];
+#pragma unroll
+    for (int k = 0; k < HIP_T_TILE; ++k) acc[k] = 0.0f;
+
+    if (wk == HIP_W_BF16) {
+        const uint4* w4 = reinterpret_cast<const uint4*>((inject_block ? a.w_inject : a.w_down) + (size_t) row * HIP_D);
+        for (int j = lane; j < HIP_D / 8; j += 32) {
+            const uint4 w = __ldg(w4 + j);
+            for (int k = 0; k < nt; ++k) {
+                const float* xp = xn + (size_t) (t0 + k) * HIP_D + j * 8;
+                acc[k] += hip_dot8_bf16(w, xp);
+            }
+        }
+    } else if (wk == HIP_W_HC8) {
+        const int8_t* qrow = (inject_block ? q_inj : q_down) + (size_t) row * HIP_D;
+        const uint16_t* srow = (inject_block ? s_inj : s_down) + (size_t) row * (inject_block ? srow_inj : srow_down);
+        const uint2* q2p = reinterpret_cast<const uint2*>(qrow);
+        for (int j = lane; j < HIP_D / 8; j += 32) {
+            const uint2 q2 = __ldg(q2p + j);
+            const float sc = __half2float(__ushort_as_half(__ldg(srow + (j >> 2))));
+            for (int k = 0; k < nt; ++k) {
+                const float* xp = xn + (size_t) (t0 + k) * HIP_D + j * 8;
+                acc[k] = fmaf(sc, hip_dot8_i8(q2, xp), acc[k]);
+            }
+        }
+    } else {
+        const int8_t* qrow = a.i8_down + (size_t) row * HIP_D;
+        const uint2* q2p = reinterpret_cast<const uint2*>(qrow);
+        for (int j = lane; j < HIP_D / 8; j += 32) {
+            const uint2 q2 = __ldg(q2p + j);
+            for (int k = 0; k < nt; ++k) {
+                const float* xp = xn + (size_t) (t0 + k) * HIP_D + j * 8;
+                acc[k] += hip_dot8_i8(q2, xp);
+            }
+        }
+        const float rsc = __ldg(reinterpret_cast<const float*>(a.i8_down + (size_t) HIP_LR * HIP_D) + row);
+        for (int k = 0; k < nt; ++k) acc[k] *= rsc;
+    }
+
+    for (int k = 0; k < nt; ++k) {
+        const float v = hip_warp_sum(acc[k]);
+        if (lane == 0) {
+            if (inject_block) {
+                a.inject_out[(t0 + k) * HIP_HC + row] = v;
+            } else {
+                const float x = v / (float) HIP_HC;
+                a.lo[(t0 + k) * HIP_LR + row] = x / (1.0f + expf(-x));
+            }
+        }
+    }
+}
+
+template <int WK_UP>
+__global__ void __launch_bounds__(256) hc_hip_up_kernel(
+    HcFusedArgs a, const float* __restrict__ xn,
+    const int8_t* __restrict__ q_up, const uint16_t* __restrict__ s_up, int srow_up) {
+    __shared__ float s_lo[HIP_T_TILE][HIP_LR];
+    __shared__ float s_g[HIP_T_TILE][HIP_HC][32];
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d0 = (int) blockIdx.x * 32;
+    const int t0 = (int) blockIdx.y * HIP_T_TILE;
+    const int nt = min(HIP_T_TILE, a.T - t0);
+
+    for (int idx = tid; idx < nt * HIP_LR; idx += 256) {
+        const int k = idx / HIP_LR;
+        const int r = idx - k * HIP_LR;
+        s_lo[k][r] = a.lo[(t0 + k) * HIP_LR + r];
+    }
+    __syncthreads();
+
+    for (int r = warp; r < HIP_HC * 32; r += 8) {
+        const int c = r >> 5;
+        const int dd = r & 31;
+        const int i = c * HIP_N + d0 + dd;
+        float acc[HIP_T_TILE];
+#pragma unroll
+        for (int k = 0; k < HIP_T_TILE; ++k) acc[k] = 0.0f;
+
+        if (WK_UP == HIP_W_BF16) {
+            const uint4* w4 = reinterpret_cast<const uint4*>(a.w_up + (size_t) i * HIP_LR);
+            for (int j = lane; j < HIP_LR / 8; j += 32) {
+                const uint4 w = __ldg(w4 + j);
+                for (int k = 0; k < nt; ++k) acc[k] += hip_dot8_bf16(w, s_lo[k] + j * 8);
+            }
+        } else if (WK_UP == HIP_W_HC8) {
+            const uint2* q2p = reinterpret_cast<const uint2*>(q_up + (size_t) i * HIP_LR);
+            const uint16_t* srow = s_up + (size_t) i * srow_up;
+            for (int j = lane; j < HIP_LR / 8; j += 32) {
+                const uint2 q2 = __ldg(q2p + j);
+                const float sc = __half2float(__ushort_as_half(__ldg(srow + (j >> 2))));
+                for (int k = 0; k < nt; ++k) acc[k] = fmaf(sc, hip_dot8_i8(q2, s_lo[k] + j * 8), acc[k]);
+            }
+        } else {
+            const uint2* q2p = reinterpret_cast<const uint2*>(a.i8_up + (size_t) i * HIP_LR);
+            for (int j = lane; j < HIP_LR / 8; j += 32) {
+                const uint2 q2 = __ldg(q2p + j);
+                for (int k = 0; k < nt; ++k) acc[k] += hip_dot8_i8(q2, s_lo[k] + j * 8);
+            }
+            const float rsc = __ldg(reinterpret_cast<const float*>(a.i8_up + (size_t) HIP_D * HIP_LR) + i);
+            for (int k = 0; k < nt; ++k) acc[k] *= rsc;
+        }
+
+        for (int k = 0; k < nt; ++k) {
+            const float v = hip_warp_sum(acc[k]);
+            if (lane == 0) {
+                const float x = xn[(size_t) (t0 + k) * HIP_D + i];
+                s_g[k][c][dd] = x * hip_sigmoidf(v);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp < nt) {
+        const int k = warp;
+        const float mix_val = (s_g[k][0][lane] + s_g[k][1][lane] + s_g[k][2][lane] + s_g[k][3][lane]) / (float) HIP_HC;
+        a.mixed[(size_t) (t0 + k) * HIP_N + d0 + lane] = mix_val;
+        const int ib = (t0 + k) * (HIP_N / 32) + (int) blockIdx.x;
+        if (a.xq != nullptr) hip_q8_1_store_native(mix_val, static_cast<HcQ81*>(a.xq), ib, lane);
+        if (a.xq_sh != nullptr) hip_q8_1_store_native(mix_val, static_cast<HcQ81*>(a.xq_sh), ib, lane);
+    }
+    if (a.pub_ctr != nullptr && a.xq != nullptr) {
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            const unsigned total = (unsigned) gridDim.x * (unsigned) gridDim.y;
+            if (atomicAdd(&g_hip_up_done, 1u) + 1u == total) {
+                g_hip_up_done = 0u;
+                __threadfence();
+                atomicAdd(a.pub_ctr + 2, 1u);
+            }
+        }
+    }
+}
+
+__global__ void hc_hip_sigmoid_inplace_kernel(float* __restrict__ g, int T) {
+    const int t = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (t < T) g[t] = __fdividef(1.0f, 1.0f + __expf(-g[t]));
+}
+
+__global__ void __launch_bounds__(256) hc_hip_router_gemv_kernel(HcFusedArgs a) {
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int e = (int) blockIdx.x * 8 + warp;
+    const int t0 = (int) blockIdx.y * HIP_T_TILE;
+    const int nt = min(HIP_T_TILE, a.T - t0);
+    if (e < HIP_NE) {
+        const uint4* w4 = reinterpret_cast<const uint4*>(a.w_router + (size_t) e * HIP_N);
+        float acc[HIP_T_TILE];
+#pragma unroll
+        for (int k = 0; k < HIP_T_TILE; ++k) acc[k] = 0.0f;
+        for (int j = lane; j < HIP_N / 8; j += 32) {
+            const uint4 w = __ldg(w4 + j);
+            for (int k = 0; k < nt; ++k) {
+                const float* mp = a.mixed + (size_t) (t0 + k) * HIP_N + j * 8;
+                acc[k] += hip_dot8_bf16(w, mp);
+            }
+        }
+        for (int k = 0; k < nt; ++k) {
+            const float v = hip_warp_sum(acc[k]);
+            if (lane == 0) a.logits[(t0 + k) * HIP_NE + e] = v;
+        }
+    }
+    if (a.pub_ctr != nullptr) {
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            const unsigned total = (unsigned) gridDim.x * (unsigned) gridDim.y;
+            if (atomicAdd(&g_hip_rt_done, 1u) + 1u == total) {
+                g_hip_rt_done = 0u;
+                __threadfence();
+                atomicAdd(a.pub_ctr, 1u);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t hip_ordered_bits(float v) {
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) != 0 ? ~b : (b | 0x80000000u);
+}
+
+__device__ __forceinline__ float hip_ordered_float(uint32_t k) {
+    return __uint_as_float((k & 0x80000000u) != 0 ? k ^ 0x80000000u : ~k);
+}
+
+__global__ void __launch_bounds__(256) hc_hip_router_top10_kernel(HcFusedArgs a) {
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int t = (int) blockIdx.x * 8 + warp;
+    if (t < a.T) {
+        constexpr int REG = HIP_NE / 32;
+        const float* logits = a.logits + (size_t) t * HIP_NE;
+        int32_t* ids = a.ids + (size_t) t * HIP_KT;
+        float* weights = a.weights + (size_t) t * HIP_KT;
+        float values[REG];
+#pragma unroll
+        for (int i = 0; i < REG; ++i) values[i] = logits[lane + i * 32];
+        float maximum = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < REG; ++i) maximum = fmaxf(maximum, values[i]);
+        maximum = hip_ordered_float(__reduce_max_sync(0xffffffffu, hip_ordered_bits(maximum)));
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < REG; ++i) {
+            values[i] = expf(values[i] - maximum);
+            sum += values[i];
+        }
+        const float reciprocal = 1.0f / hip_warp_sum(sum);
+        unsigned long long key[REG];
+#pragma unroll
+        for (int i = 0; i < REG; ++i) {
+            values[i] *= reciprocal;
+            if (isnan(values[i])) values[i] = -FLT_MAX;
+            key[i] = ((unsigned long long) hip_ordered_bits(values[i]) << 32) | (uint32_t) ~(lane + i * 32);
+        }
+#pragma unroll
+        for (int k = 2; k <= REG; k <<= 1) {
+#pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+#pragma unroll
+                for (int i = 0; i < REG; ++i) {
+                    const int l = i ^ j;
+                    if (l > i) {
+                        const unsigned long long ka = key[i], kb = key[l];
+                        const bool swap = (i & k) == 0 ? ka < kb : ka > kb;
+                        key[i] = swap ? kb : ka;
+                        key[l] = swap ? ka : kb;
+                    }
+                }
+            }
+        }
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < HIP_KT; ++rank) {
+            const uint32_t head = (uint32_t) (key[0] >> 32);
+            const uint32_t top = __reduce_max_sync(0xffffffffu, head);
+            const int expert = (int) __reduce_min_sync(0xffffffffu, head == top ? ~(uint32_t) key[0] : 0xffffffffu);
+            const float best = hip_ordered_float(top);
+            if ((expert & 31) == lane) {
+#pragma unroll
+                for (int i = 0; i + 1 < REG; ++i) key[i] = key[i + 1];
+                key[REG - 1] = 0ull;
+                ids[rank] = expert;
+                selected_sum += best;
+            }
+            if (rank == lane) selected = best;
+        }
+        selected_sum = fmaxf(hip_warp_sum(selected_sum), 6.103515625e-5f);
+        const float inv_sum = 1.0f / selected_sum;
+        if (lane < HIP_KT) weights[lane] = selected * inv_sum;
+    }
+    if (a.pub_ctr != nullptr) {
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            static __device__ unsigned g_hip_t10_done = 0;
+            const unsigned total = (unsigned) gridDim.x;
+            if (atomicAdd(&g_hip_t10_done, 1u) + 1u == total) {
+                g_hip_t10_done = 0u;
+                __threadfence();
+                atomicAdd(a.pub_ctr + 1, 1u);
+            }
+        }
+    }
+}
+
+float* hip_xn_scratch(size_t need_floats) {
+    static std::mutex mu;
+    static float* ptrs[16] = {};
+    static size_t caps[16] = {};
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) return nullptr;
+    std::lock_guard<std::mutex> lk(mu);
+    if (caps[dev] < need_floats) {
+        if (ptrs[dev] != nullptr) (void) cudaFree(ptrs[dev]);
+        ptrs[dev] = nullptr;
+        caps[dev] = 0;
+        if (cudaMalloc((void**) &ptrs[dev], need_floats * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        caps[dev] = need_floats;
+    }
+    return ptrs[dev];
+}
 }  // namespace
 
 #ifndef HC_FUSED_READ
@@ -226,12 +675,8 @@ size_t hc8_bytes() {
 #endif
 
 #ifdef HC_FUSED_VARIANT
-bool hc_fused_supported_a3b() { return false; }
+bool hc_fused_supported_a3b() { return true; }
 void hc_fused_set_debug_a3b(unsigned long long*) {}
-void hc_fused_read_a3b(const HcFusedArgs&, void*) {
-    basalt::log::error("basalt", "hc_fused_read_a3b: Hopper TMA fused HC read is not supported on HIP");
-    std::exit(1);
-}
 #else
 bool hc_fused_supported_a3b();
 void hc_fused_set_debug_a3b(unsigned long long*);
@@ -241,19 +686,116 @@ bool hc_fused_q8_rows_ok() { return true; }
 unsigned hc_fused_pub_arrivals() { return 1u; }
 void hc_fused_init() {}
 void hc_fused_set_debug(unsigned long long*) {}
-void hc_fused_read(const HcFusedArgs& a, void* stream) {
-    if (a.n_embd == 2048 && hc_fp8_mix_has(a.w_down)) {
-        if (!hc_fp8_mix_read(a, stream)) {
-            basalt::log::error("basalt", "hc_fused_read: the FP8 read refused its arguments");
-            std::exit(1);
-        }
-        return;
-    }
-    basalt::log::error("basalt", "hc_fused_read: Hopper TMA fused HC read is not supported on HIP");
-    std::exit(1);
-}
 void hc_test_hold_sms(int, int*, int*, void*) {}
 #endif
+
+#ifndef HC_FUSED_READ
+#define HC_FUSED_READ hc_fused_read
+#endif
+
+void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
+#ifndef HC_FUSED_VARIANT
+    if (a.n_embd == 2048) {
+        if (hc_fp8_mix_has(a.w_down)) {
+            if (!hc_fp8_mix_read(a, stream)) {
+                basalt::log::error("basalt", "hc_fused_read: the FP8 read refused its arguments");
+                std::exit(1);
+            }
+            return;
+        }
+        hc_fused_read_a3b(a, stream);
+        return;
+    }
+#endif
+    if (a.n_embd != HIP_N || a.T < 1 || a.T > HIP_MAX_WINDOW ||
+        a.R == nullptr || a.w_norm == nullptr || a.w_down == nullptr || a.w_up == nullptr ||
+        a.lo == nullptr || a.rs == nullptr || a.mixed == nullptr ||
+        (a.apply && a.c_parts == nullptr && a.bo_prev == nullptr) ||
+        (a.apply && (a.inj_prev == nullptr || a.inj_prev == a.inject_out)) ||
+        (a.w_inject != nullptr && a.inject_out == nullptr) ||
+        (a.w_router != nullptr && (HIP_N != 2560 || a.logits == nullptr || a.ids == nullptr || a.weights == nullptr)) ||
+        (a.w_gate_sh != nullptr && (a.w_router == nullptr || a.gate_sh == nullptr || (reinterpret_cast<uintptr_t>(a.w_gate_sh) & 15u) != 0)) ||
+        (a.xq_sh != nullptr && a.w_router == nullptr) ||
+        (a.c_parts != nullptr && (!a.apply || a.c_w == nullptr || a.c_k < 1 || a.c_k > 16)) ||
+        (a.pub_ctr != nullptr && (a.w_router == nullptr || a.xq == nullptr))) {
+        basalt::log::error("basalt", "hc_fused_read: invalid arguments for HIP (%d tokens, width %d)", a.T, a.n_embd);
+        std::exit(1);
+    }
+
+    const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    float* xn = a.xn != nullptr ? a.xn : hip_xn_scratch((size_t) a.T * HIP_D);
+    if (xn == nullptr) {
+        basalt::log::error("basalt", "hc_fused_read: failed to allocate xn scratch");
+        std::exit(1);
+    }
+
+    const int8_t *q_down = a.q_down, *q_up = a.q_up, *q_inj = a.q_inject;
+    const uint16_t *s_down = a.s_down, *s_up = a.s_up, *s_inj = a.s_inject;
+    bool use_hc8 = (q_down != nullptr && s_down != nullptr && q_up != nullptr && s_up != nullptr);
+    if (!use_hc8 && a.i8_down == nullptr && a.i8_up == nullptr) {
+        use_hc8 = hc8_lookup(a.w_down, &q_down, &s_down) && hc8_lookup(a.w_up, &q_up, &s_up);
+    }
+    const bool use_i8 = !use_hc8 && a.i8_down != nullptr && a.i8_up != nullptr;
+    bool inj_hc8 = false;
+    if (a.w_inject != nullptr) {
+        if (q_inj != nullptr && s_inj != nullptr) inj_hc8 = true;
+        else inj_hc8 = hc8_lookup(a.w_inject, &q_inj, &s_inj);
+    }
+
+    const int srow_down = ((HIP_D / G8) + 7) & ~7;
+    const int srow_up = ((HIP_LR / G8) + 7) & ~7;
+    const int srow_inj = srow_down;
+    const int t_tiles = (a.T + HIP_T_TILE - 1) / HIP_T_TILE;
+
+    hc_hip_norm_kernel<<<dim3(HIP_HC, (unsigned) a.T), 256, 0, cs>>>(a, xn);
+
+    const unsigned down_blocks = (unsigned) (HIP_LR / 4 + (a.w_inject != nullptr ? 1 : 0));
+    if (use_hc8) {
+        if (inj_hc8 || a.w_inject == nullptr)
+            hc_hip_down_kernel<HIP_W_HC8, HIP_W_HC8><<<dim3(down_blocks, (unsigned) t_tiles), 128, 0, cs>>>(
+                a, xn, q_down, s_down, srow_down, q_inj, s_inj, srow_inj);
+        else
+            hc_hip_down_kernel<HIP_W_HC8, HIP_W_BF16><<<dim3(down_blocks, (unsigned) t_tiles), 128, 0, cs>>>(
+                a, xn, q_down, s_down, srow_down, nullptr, nullptr, 0);
+        hc_hip_up_kernel<HIP_W_HC8><<<dim3(HIP_N / 32, (unsigned) t_tiles), 256, 0, cs>>>(
+            a, xn, q_up, s_up, srow_up);
+    } else if (use_i8) {
+        if (inj_hc8)
+            hc_hip_down_kernel<HIP_W_I8, HIP_W_HC8><<<dim3(down_blocks, (unsigned) t_tiles), 128, 0, cs>>>(
+                a, xn, nullptr, nullptr, 0, q_inj, s_inj, srow_inj);
+        else
+            hc_hip_down_kernel<HIP_W_I8, HIP_W_BF16><<<dim3(down_blocks, (unsigned) t_tiles), 128, 0, cs>>>(
+                a, xn, nullptr, nullptr, 0, nullptr, nullptr, 0);
+        hc_hip_up_kernel<HIP_W_I8><<<dim3(HIP_N / 32, (unsigned) t_tiles), 256, 0, cs>>>(
+            a, xn, nullptr, nullptr, 0);
+    } else {
+        if (inj_hc8)
+            hc_hip_down_kernel<HIP_W_BF16, HIP_W_HC8><<<dim3(down_blocks, (unsigned) t_tiles), 128, 0, cs>>>(
+                a, xn, nullptr, nullptr, 0, q_inj, s_inj, srow_inj);
+        else
+            hc_hip_down_kernel<HIP_W_BF16, HIP_W_BF16><<<dim3(down_blocks, (unsigned) t_tiles), 128, 0, cs>>>(
+                a, xn, nullptr, nullptr, 0, nullptr, nullptr, 0);
+        hc_hip_up_kernel<HIP_W_BF16><<<dim3(HIP_N / 32, (unsigned) t_tiles), 256, 0, cs>>>(
+            a, xn, nullptr, nullptr, 0);
+    }
+
+    if (a.w_router != nullptr) {
+        if (a.w_gate_sh != nullptr) {
+            bf16_gemv_fp32_mmvf_multi(a.mixed, HIP_N, a.w_gate_sh, a.gate_sh, 1, HIP_N, 1, a.T, stream);
+            hc_hip_sigmoid_inplace_kernel<<<(unsigned) ((a.T + 63) / 64), 64, 0, cs>>>(a.gate_sh, a.T);
+        }
+        const unsigned rt_blocks = (unsigned) (HIP_NE / 8);
+        hc_hip_router_gemv_kernel<<<dim3(rt_blocks, (unsigned) t_tiles), 256, 0, cs>>>(a);
+        const unsigned t10_blocks = (unsigned) ((a.T + 7) / 8);
+        hc_hip_router_top10_kernel<<<t10_blocks, 256, 0, cs>>>(a);
+    }
+
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "hc_fused_read: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
 #endif  // !FZ_DEV_ONLY
 }  // namespace basalt::kernels
 #else
