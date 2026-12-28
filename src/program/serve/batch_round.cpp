@@ -1295,7 +1295,7 @@ bool Runtime::batch_round() {
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
             if (confident && wins[i].want > 0)
-                wins[i].want = n_act * (spec_min_for(n_act) + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
+                wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];

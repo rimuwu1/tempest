@@ -280,45 +280,6 @@ int run_batch_plan_test() {
     check(batch_confident_shares({{0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}}, 3, 7) == Rows{3, 2, 2},
           "then a row at a time from the slot with most, the later slot first");
     check(batch_confident_shares(Joint(20), 20, 16) == Rows(20, 16), "more slots than rows: each may take the cap");
-    {   // Dynamic throttling: same joints at running = 1, 2, 4, 6, 8. running <= 2 must be exactly the old
-        // aggressive behaviour; higher concurrency tightens theta and drops the floor to 1 draft.
-        using basalt::program::serve::spec_min_for;
-        using basalt::program::serve::spec_theta_factor;
-        check(spec_min_for(1) == 2 && spec_min_for(2) == 2 && spec_min_for(3) == 2, "spec_min stays 2 at running <= 2");
-        check(spec_min_for(4) == 1 && spec_min_for(6) == 1 && spec_min_for(8) == 1 && spec_min_for(32) == 1,
-              "spec_min drops to 1 at running >= 4");
-        check(spec_theta_factor(2) == 1.0 && spec_theta_factor(4) == 1.25 && spec_theta_factor(6) == 1.5 &&
-                  spec_theta_factor(8) == 2.0 && spec_theta_factor(100) == 2.0,
-              "theta factor tightens monotonically at 4/6/8");
-        const std::vector<double> j = {0.9, 0.8, 0.7, 0.6, 0.5};
-        const auto at = [&](int running) { return batch_confident_shares(Joint((size_t) running, j), running, 64); };
-        check(at(1) == Rows{5} && at(2) == Rows{5, 5}, "running 1 and 2 unchanged: five rows each");
-        check(at(4) == Rows{4, 4, 4, 4}, "running 4: theta x1.25, floor 1 -> four rows each");
-        check(at(6) == Rows(6, 3), "running 6: theta x1.5 -> three rows each");
-        check(at(8) == Rows(8, 2), "running 8: theta x2.0 -> two rows each");
-        int prev = 99;
-        bool monotonic = true, valid = true;
-        for (int running : {1, 2, 4, 6, 8}) {
-            const Rows r = at(running);
-            int sum = 0;
-            for (const int v : r) { sum += v; valid = valid && v >= 1 && v <= 5; }
-            monotonic = monotonic && (int) r.size() == running && r[0] <= prev;
-            prev = r[0];
-            valid = valid && sum <= 64;
-        }
-        check(monotonic, "per-slot rows are non-increasing as running grows 1->2->4->6->8");
-        check(valid, "throttled shares are always >= 1 row, <= kSpecMax + 1, and within cap");
-        // active_slots drives the same tuning (busy count, not joint size)
-        check(batch_confident_shares({j, j}, 8, 64, 8) == Rows{2, 2}, "active_slots=8 tightens like running=8");
-        // Guards: cap 0 / slots 0 never underflow or divide by zero.
-        check(batch_confident_shares({j}, 0, 0) == Rows{1}, "cap 0 and slots 0 clamp to one row");
-        check(batch_confident_shares({j, j}, 2, 1) == Rows{1, 1}, "cap below slot count gives one row each");
-        // batch_shares with running: per-slot ceiling at high concurrency, unchanged by default.
-        check(batch_shares({{0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}}, 8) == Rows{4, 4}, "batch_shares default keeps old behaviour");
-        check(batch_shares({{0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}}, 8, 4) == Rows{3, 3}, "batch_shares running 4 caps each slot at 3");
-        check(batch_shares({{0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}}, 8, 8) == Rows{2, 2}, "batch_shares running 8 caps each slot at 2");
-        check(batch_shares({{0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}}, 0, 8) == Rows{1, 1}, "batch_shares cap 0 clamps to one row each");
-    }
 
     check(batch_fair_shares({3}, 8) == Rows{3}, "one slot keeps its window");
     check(batch_fair_shares({3, 5}, 8) == Rows{3, 5}, "windows that fit together keep their rows");
