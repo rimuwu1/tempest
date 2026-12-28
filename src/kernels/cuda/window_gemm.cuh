@@ -133,6 +133,20 @@ __device__ __forceinline__ void wgemm_nvfp4_8_to_bf16x4(uint32_t w, float sc, ui
 #if defined(BASALT_HIP_GFX11)
     const __half hs = __float2half_rn(sc);
     wgemm_nvfp4_8_to_bf16x4_h2(w, __half2(hs, hs), out);
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+    // An E2M1 value's FP16 pattern has a zero low byte: one byte shuffle looks up four high bytes, the signs go on beside
+    // them. Each FP16 half times the FP32 scale is one mixed fused multiply; the product is exact in BF16 (below).
+    constexpr uint32_t kHi = 0x46444240u, kLo = 0x3E3C3800u;
+    using half2 = _Float16 __attribute__((ext_vector_type(2)));
+    const uint32_t even = __builtin_amdgcn_perm(kHi, kLo, w & 0x07070707u) | ((w << 4) & 0x80808080u);
+    const uint32_t odd = __builtin_amdgcn_perm(kHi, kLo, (w >> 4) & 0x07070707u) | (w & 0x80808080u);
+    constexpr uint32_t kPair[4] = {0x040C000Cu, 0x050C010Cu, 0x060C020Cu, 0x070C030Cu};   // {0, even byte i, 0, odd byte i}
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const half2 h = __builtin_bit_cast(half2, (uint32_t) __builtin_amdgcn_perm(odd, even, kPair[i]));
+        const float f0 = __builtin_fmaf((float) h[0], sc, -0.0f), f1 = __builtin_fmaf((float) h[1], sc, -0.0f);
+        out[i] = __builtin_amdgcn_perm(__float_as_uint(f1), __float_as_uint(f0), 0x07060302u);
+    }
 #else
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
