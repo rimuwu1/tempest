@@ -39,6 +39,12 @@ inline uint64_t kv_q4_bytes_per_cell(const QsaShapes& s) {
 /// Orthonormal Fast Walsh-Hadamard Transform of rows of 256 floats (scale 1/16): its own inverse.
 void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream);
 inline void fwht256_inplace_cuda(float* data, int64_t n_rows, void* stream) { fwht256_cuda(data, data, n_rows, stream); }
+/// Orthonormal FWHT-256 over BF16 rows (FP32 registers, BF16 load/store) and BF16 -> FP32 fused rotate.
+void fwht256_bf16_cuda(const uint16_t* src, uint16_t* dst, int64_t n_rows, void* stream);
+inline void fwht256_inplace_bf16_cuda(uint16_t* data, int64_t n_rows, void* stream) {
+    fwht256_bf16_cuda(data, data, n_rows, stream);
+}
+void fwht256_bf16_to_f32_cuda(const uint16_t* src, float* dst, int64_t n_rows, void* stream);
 
 /// Append the (already rotated) cell at step[kStepPos]. With a host copy (KV streaming) it is written there too,
 /// and to VRAM only if its block is resident.
@@ -51,6 +57,10 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
 void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T, const float* K,
                   const float* V, const QsaShapes& s, void* stream, const KvHostPools* host = nullptr,
                   const KvHostPools* stage = nullptr, bool fp4 = false);
+/// BF16 prompt overload for `kv_append_q4` (reads BF16 K/V directly into Q4_0 blocks).
+void kv_append_q4_bf16(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T,
+                       const uint16_t* K, const uint16_t* V, const QsaShapes& s, void* stream,
+                       const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr, bool fp4 = false);
 
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch [id][kv_head][head_dim] (still rotated).
 void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,

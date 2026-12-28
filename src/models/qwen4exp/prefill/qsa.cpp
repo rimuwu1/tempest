@@ -46,7 +46,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
-    if (m.qsa_bf16) {
+    if (m.qsa_bf16 || m.qsa_q4_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
         // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
         // are small)
@@ -93,6 +93,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                   st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                   host_w, staged ? &m.stage : nullptr);
+    } else if (m.qsa_q4_bf16) {   // Q4_0 BF16 fast path: FWHT-256 on BF16 K/V, append directly from BF16
+        basalt::kernels::fwht256_inplace_bf16_cuda(m.Kb, T * 2, m.cs);
+        basalt::kernels::fwht256_inplace_bf16_cuda(m.Vb, T * 2, m.cs);
+        basalt::kernels::kv_append_q4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
+                                           host_w, staged ? &m.stage : nullptr, st.kv_fp4);
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
@@ -156,14 +161,17 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // in its prologue and the output back in its epilogue and runs the gate itself, so q stays UNROTATED here.
     const bool fused = st.kv_fp4 && !st.kv_hybrid;
     // q from q_full's q halves, normed and rotated
-    if (m.qsa_bf16)
+    if (m.qsa_bf16 || m.qsa_q4_bf16)
         norm_rope(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     else
         norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     // nothing reads m.q between here and the attention calls below (m.q_idx is a separate buffer)
-    if (st.kv_rot && !fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+    if (m.qsa_q4_bf16)
+        basalt::kernels::fwht256_bf16_to_f32_cuda(m.qb, m.q, T * NH, m.cs);
+    else if (st.kv_rot && !fused)
+        basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
     norm_rope(m.q_idx, IDXQ, IDXD, m.q_idx, IDXQ, IDXD, (const float*) wiqn->data, T, 4, IDXD, EPS, p0,
               basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -335,7 +343,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                        s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
             }
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
-        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+        if (m.qsa_q4_bf16)
+            gate_attn_bf16(m.attn, m.Qfb, m.attn_h, T, m.cs);
+        else
+            gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     }
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
     if (!dense_proj(m.gemm, o_native, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,

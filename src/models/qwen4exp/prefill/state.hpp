@@ -67,6 +67,7 @@ struct Prefill::Impl {
     /// the FP32 ones above, which stay null then.  `attn` is then only the union and selection scratch (attn_bytes).
     uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
     bool qsa_bf16 = false;
+    bool qsa_q4_bf16 = false;   ///< q4_0 BF16 Q/K/V projection + FWHT-BF16 + kv_append_q4_bf16 fast path (FP32 m.q/m.attn)
     uint64_t attn_bytes = 0;
     uint16_t* attn_h = nullptr;
     int32_t* steps_dev = nullptr;

@@ -359,5 +359,12 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
         default: prefill_flash::gate_attn(attn, q_full, out16, T, stream);
     }
 }
+void gate_attn_bf16(const float* attn, const uint16_t* q_full, uint16_t* out16, int64_t T, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::gate_attn_bf16(attn, q_full, out16, T, stream); break;
+        case kA3bShape: prefill_a3b::gate_attn_bf16(attn, q_full, out16, T, stream); break;
+        default: prefill_flash::gate_attn_bf16(attn, q_full, out16, T, stream);
+    }
+}
 
 }  // namespace basalt::prefill

@@ -1535,6 +1535,14 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
     const int64_t t = i / (NH * 256), h = (i / 256) % NH, d = i % 256;
     o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * NH * 512 + h * 512 + 256 + d]))));
 }
+__global__ void gate_attn_bf16_kernel(const float* __restrict__ a, const uint16_t* __restrict__ qf,
+                                      uint16_t* __restrict__ o16, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * NH * 256) return;
+    const int64_t t = i / (NH * 256), h = (i / 256) % NH, d = i % 256;
+    const float gv = __uint_as_float((uint32_t) qf[t * NH * 512 + h * 512 + 256 + d] << 16);
+    o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-gv))));
+}
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
 // resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
@@ -1967,6 +1975,10 @@ void split_q(const float* q_full, float* q, int64_t T, void* stream) {
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {
     gate_attn_kernel<<<blocks_for(T * NH * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
     check("gate_attn");
+}
+void gate_attn_bf16(const float* attn, const uint16_t* q_full, uint16_t* out16, int64_t T, void* stream) {
+    gate_attn_bf16_kernel<<<blocks_for(T * NH * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
+    check("gate_attn_bf16");
 }
 
 }  // namespace Q4_NS

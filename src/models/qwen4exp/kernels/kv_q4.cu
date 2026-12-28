@@ -28,7 +28,20 @@ void check(const char* what) {
 // Fast Walsh-Hadamard Transform for N = 256: one warp per row, 8 values per lane in registers. Orthonormal (scale
 // 1/sqrt(256) = 1/16), so it is its own inverse. The butterflies are fwht256_regs, which the prompt attention
 // calls too when it rotates q and its output itself.
-__global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict__ dst, int64_t n_rows, float scale) {
+__device__ __forceinline__ float q4_ld_f32(const float* p, int64_t i) { return p[i]; }
+__device__ __forceinline__ float q4_ld_f32(const uint16_t* p, int64_t i) {
+    return __uint_as_float((uint32_t) p[i] << 16);
+}
+__device__ __forceinline__ void q4_st_el(float* p, int64_t i, float v) { p[i] = v; }
+__device__ __forceinline__ void q4_st_el(uint16_t* p, int64_t i, float v) {
+    const uint32_t u = __float_as_uint(v);
+    // Round-to-nearest-even FP32 -> BF16 (matches hardware cvt).
+    const uint32_t r = ((u >> 16) & 1u) + 0x7FFFu;
+    p[i] = (uint16_t) ((u + r) >> 16);
+}
+
+template <typename SrcT, typename DstT>
+__global__ void fwht256_kernel(const SrcT* __restrict__ src, DstT* __restrict__ dst, int64_t n_rows, float scale) {
     constexpr int warp_size = 32;
     constexpr int N = 256;
     constexpr int el_w = N / warp_size;   // 8
@@ -36,17 +49,17 @@ __global__ void fwht256_kernel(const float* __restrict__ src, float* __restrict_
     const int64_t r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
     if (r >= n_rows) return;
 
-    const float* row_src = src + r * N;
-    float* row_dst = dst + r * N;
+    const SrcT* row_src = src + r * N;
+    DstT* row_dst = dst + r * N;
 
     float reg[el_w];
     const int lane = threadIdx.x;
 
 #pragma unroll
-    for (int i = 0; i < el_w; ++i) reg[i] = row_src[i * warp_size + lane];
+    for (int i = 0; i < el_w; ++i) reg[i] = q4_ld_f32(row_src, i * warp_size + lane);
     fwht256_regs(reg, lane, scale);
 #pragma unroll
-    for (int i = 0; i < el_w; ++i) row_dst[i * warp_size + lane] = reg[i];
+    for (int i = 0; i < el_w; ++i) q4_st_el(row_dst, i * warp_size + lane, reg[i]);
 }
 
 // One 32-value group in one warp (lane = element), ggml's q4_0: d = (the value of largest |x|) / -8,
@@ -113,17 +126,17 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
-template <bool FP4>
+template <bool FP4, typename KT = float>
 __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                           const int32_t* __restrict__ table, int64_t pos0,
-                                          const float* __restrict__ K, const float* __restrict__ V,
+                                          const KT* __restrict__ K, const KT* __restrict__ V,
                                           int kv_heads, int head_dim, int page_size, int is_v_grid, KvHostPools host,
                                           KvHostPools stage) {
     const long long t = blockIdx.x;
     const long long pos = pos0 + t;
     const int h = blockIdx.y, b = blockIdx.z, th = threadIdx.x;
     const bool is_v = is_v_grid != 0;
-    const float x = (is_v ? V : K)[t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th];
+    const float x = q4_ld_f32(is_v ? V : K, t * (kv_heads * head_dim) + h * head_dim + b * QK4_0 + th);
     uint8_t byte;
     const uint16_t d = FP4 ? fp4_group(x, th, byte) : q4_group(x, th, byte);
     const long long page = (long long) table[pos / page_size];
@@ -201,9 +214,27 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     if (n_rows <= 0) return;
     const int rows_per_block = 4;
     const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
-    fwht256_kernel<<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+    fwht256_kernel<float, float><<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
         src, dst, n_rows, 1.0f / 16.0f);
     check("fwht256 launch");
+}
+
+void fwht256_bf16_cuda(const uint16_t* src, uint16_t* dst, int64_t n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    const int rows_per_block = 4;
+    const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+    fwht256_kernel<uint16_t, uint16_t><<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        src, dst, n_rows, 1.0f / 16.0f);
+    check("fwht256_bf16 launch");
+}
+
+void fwht256_bf16_to_f32_cuda(const uint16_t* src, float* dst, int64_t n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    const int rows_per_block = 4;
+    const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
+    fwht256_kernel<uint16_t, float><<<dim3((unsigned) num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
+        src, dst, n_rows, 1.0f / 16.0f);
+    check("fwht256_bf16_to_f32 launch");
 }
 
 void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
@@ -231,13 +262,36 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
     for (int is_v = 0; is_v < 2; ++is_v) {
         if (fp4)
-            kv_append_q4_batch_kernel<true><<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
-                                                                 (int) s.head_dim, (int) s.page_size, is_v, h, st);
+            kv_append_q4_batch_kernel<true, float><<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V,
+                                                                        (int) s.n_head_kv, (int) s.head_dim,
+                                                                        (int) s.page_size, is_v, h, st);
         else
-            kv_append_q4_batch_kernel<false><<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
-                                                                  (int) s.head_dim, (int) s.page_size, is_v, h, st);
+            kv_append_q4_batch_kernel<false, float><<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V,
+                                                                         (int) s.n_head_kv, (int) s.head_dim,
+                                                                         (int) s.page_size, is_v, h, st);
     }
     check("kv_append_q4 batch launch");
+}
+
+void kv_append_q4_bf16(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T,
+                       const uint16_t* K, const uint16_t* V, const QsaShapes& s, void* stream,
+                       const KvHostPools* host, const KvHostPools* stage, bool fp4) {
+    if (T <= 0) return;
+    need_256(s, "kv_append_q4_bf16");
+    const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0));
+    cudaStream_t cs = (cudaStream_t) stream;
+    const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
+    for (int is_v = 0; is_v < 2; ++is_v) {
+        if (fp4)
+            kv_append_q4_batch_kernel<true, uint16_t><<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V,
+                                                                           (int) s.n_head_kv, (int) s.head_dim,
+                                                                           (int) s.page_size, is_v, h, st);
+        else
+            kv_append_q4_batch_kernel<false, uint16_t><<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V,
+                                                                            (int) s.n_head_kv, (int) s.head_dim,
+                                                                            (int) s.page_size, is_v, h, st);
+    }
+    check("kv_append_q4_bf16 batch launch");
 }
 
 void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,
