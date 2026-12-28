@@ -539,22 +539,34 @@ __global__ void disk_prepare_kernel(KvStreamMap m, KvDiskDev d, int layer) {
 __device__ __forceinline__ void q4_split_to_disk(const uint8_t* src_q4, uint8_t* dst_codes, uint16_t* dst_scales,
                                                  int n_q4_blocks, int tid, int nthreads) {
     const auto* blks = reinterpret_cast<const block_q4_0*>(src_q4);
+    uint4* dst_vec = reinterpret_cast<uint4*>(dst_codes);
     for (int i = tid; i < n_q4_blocks; i += nthreads) {
         dst_scales[i] = blks[i].d;
-        uint8_t* dst = dst_codes + i * (QK4_0 / 2);
-#pragma unroll
-        for (int j = 0; j < QK4_0 / 2; ++j) dst[j] = blks[i].qs[j];
+        const uint16_t* qs16 = reinterpret_cast<const uint16_t*>(blks[i].qs);
+        const uint32_t w0 = (uint32_t) qs16[0] | ((uint32_t) qs16[1] << 16);
+        const uint32_t w1 = (uint32_t) qs16[2] | ((uint32_t) qs16[3] << 16);
+        const uint32_t w2 = (uint32_t) qs16[4] | ((uint32_t) qs16[5] << 16);
+        const uint32_t w3 = (uint32_t) qs16[6] | ((uint32_t) qs16[7] << 16);
+        dst_vec[i] = make_uint4(w0, w1, w2, w3);
     }
 }
 
 __device__ __forceinline__ void q4_combine_from_disk(const uint8_t* src_codes, const uint16_t* src_scales,
                                                      uint8_t* dst_q4, int n_q4_blocks, int tid, int nthreads) {
     auto* blks = reinterpret_cast<block_q4_0*>(dst_q4);
+    const uint4* src_vec = reinterpret_cast<const uint4*>(src_codes);
     for (int i = tid; i < n_q4_blocks; i += nthreads) {
         blks[i].d = src_scales[i];
-        const uint8_t* src = src_codes + i * (QK4_0 / 2);
-#pragma unroll
-        for (int j = 0; j < QK4_0 / 2; ++j) blks[i].qs[j] = src[j];
+        const uint4 v = src_vec[i];
+        uint16_t* qs16 = reinterpret_cast<uint16_t*>(blks[i].qs);
+        qs16[0] = (uint16_t) (v.x & 0xFFFFu);
+        qs16[1] = (uint16_t) (v.x >> 16);
+        qs16[2] = (uint16_t) (v.y & 0xFFFFu);
+        qs16[3] = (uint16_t) (v.y >> 16);
+        qs16[4] = (uint16_t) (v.z & 0xFFFFu);
+        qs16[5] = (uint16_t) (v.z >> 16);
+        qs16[6] = (uint16_t) (v.w & 0xFFFFu);
+        qs16[7] = (uint16_t) (v.w >> 16);
     }
 }
 
