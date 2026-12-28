@@ -12,7 +12,7 @@ Tempest (`rimuwu1/tempest`, branch `tempest/main`) fork policy, protected hot-pa
 - **`upstream/main` (`yassinsolim/caldera`):** `bde86b041fc8f2fafcd383c5c481438c35274101`
 - **`basalt/main` (`jesdga95/basalt`):** `413be71dd3a0b839f510836e5caa1222aa3782d6`
 - **`basalt/museglimmer-decode`:** `1fdd40b7ca6d1da0649002f146d527ed7f81284f`
-- **`tempest/main`:** `ee65bc0b2` + Batch 2D ports (working tree, uncommitted — build + benchmark gate pending)
+- **`tempest/main`:** `05e4b3139` (reverted Phase 1 pacing `b5e34b884` & Phase 2 throttling `edac3dbe2` per `>0.5%` A/B gate; kept `kv_arena::zero_stream()` safety fix `2bde70931`)
 
 ## Protected Hot-Path Files (Intentional Divergences)
 - RX 7600 (`gfx1102`) Windows HIP non-cooperative spinlock & doorbell hardening (`6afbcf6`):
@@ -58,7 +58,8 @@ Tempest (`rimuwu1/tempest`, branch `tempest/main`) fork policy, protected hot-pa
 | 2D | Basalt | `c217f6f` | Empty private expert tier (`homes.ram == 0`) charges 0 planned RAM | Adapted: basalt-only one-liner mapped onto Tempest's caldera-lineage `est_ram_bytes` expression |
 | 2D | Basalt | `f3891690` | `CUDA_BINARY_LOADER_THREAD_COUNT` set to min(physical cores, 8) for eager batched starts | `startup.cpp` include + `diagnostics.md` row resolved (kept Tempest's older doc rows); no-op on the HIP backend |
 | 3 | Basalt | `cc71e2c19` `4559fbb18` `f78caf811` `46a174a9c` `717ff1e55` `64de67005` @ `413be71d` | LoRA & control-vector subsystem (adapter core/loaders/kernels) | **STANDALONE_ONLY** per scope rule: wiring rides `session_runtime.hpp`/`slot_window.cpp`/`flags.toml`/qwen4exp-cvec-removal/museglimmer-`places.hpp` lineages absent in Tempest; core+loaders+kernels+2 tests ported with HIP guards; no engine call site → zero overhead |
-| Phase 1 | Basalt | `f198b0f73` (#3936) + `dab75a331` | Beside-decode concurrency: `beside_mail.hpp` (new) + `kv_arena` dedicated zero-stream; cost-aware pacing (`beside.hpp`, museglimmer hi/lo streams, `kSlice` 4→2, `beside_slice_cost`), `session_engine::read_beside` reworked to new `beside_need`/`beside_unpaced`/`beside_grant` API | Surgical partial port (HEAD lacks upstream `slot_read.cpp`/`session_request_read.cpp`/`plan_prompt_grid` least-chunk lineage — those hunks + `batch_plan_test` least-chunk block NOT taken; `latched_loan_return_error` added header-inline). Protected `6afbcf6` files untouched. `tempest.exe` (bin/) builds clean; `beside_loan_test` PASS, `beside_mail_test` PASS, `beside_pace_test` PASS (76 checks), `program_header_tests` (incl. `batch_plan_test`) PASS via ctest 4/4. Tempest commit `b5e34b884`. |
+| Phase 1 | Basalt | `f198b0f73` (#3936) + `dab75a331` | Beside-decode concurrency + cost-aware pacing (`b5e34b884`) | **REVERTED (`95fa2b0dc`)** on live `max-running: 8` A/B: `mixed4 -9.7%` (`TTFT +26.6%`), `mixed8 -6.8%` (`TTFT +15.4%`), `prefix4 -3.1%`. **Safety fix KEPT** as `2bde70931` (`kv_arena::zero_stream()` per-card non-blocking stream, no `cudaDeviceSynchronize()`). |
+| Phase 2 | Tempest | `edac3dbe2` | Dynamic `batch_plan.hpp` spec/MTP throttling by `running` count | **REVERTED (`05e4b3139`)** on live `max-running: 8` A/B (`P2SAFE` vs `dc3606ca3`): `pure1 -1.2%`, `pure4 -5.3%`, `pure8 -0.9%`, `mixed4 -6.9%`, `mixed8 -1.3%`. |
 
 ## Batch 2 Audit (2A/2B/2C) — 2026-12-28, upstream `bde86b04`
 Inspected all 11 candidate commits (`git show --stat`, `merge-base --is-ancestor` vs HEAD, `git apply --check`, 3-way `git cherry-pick -n` then abort). **No 2B/2C source files were modified; tree left clean except this doc.** Nothing was ALREADY_IN HEAD (every candidate applies-fresh or conflicts, none is a prior cherry-pick).
@@ -199,6 +200,8 @@ Audit-only dry run (`git cherry-pick -n`, then reverted; nothing left in the tre
 Nothing links `adapter_files`/`adapter_bank`, and no kernel call site exists, so a running engine allocates, launches and logs nothing for adapters (the `kernels` objects are pulled only on demand and nothing references the adapter symbols). The invariant upstream states — "an engine without adapters has no bank" — holds trivially until the wiring lands. Re-audit the full wiring only after the `session_runtime`/`slot_window`/`flags.toml` lineages and the qwen4exp cvec→adapters migration land in Tempest.
 
 ## Do-Not-Port Blocklist
+- **Basalt `dab75a331` (Phase 1 pacing / `kSlice 4->2`):** Regressed `max-running: 8` `mixed4` (`-9.7%`, TTFT `+26.6%`) and `mixed8` (`-6.8%`, TTFT `+15.4%`) on `gfx1201`. Reverted (`95fa2b0dc`); kept only `kv_arena::zero_stream()` safety fix (`2bde70931`).
+- **Tempest `edac3dbe2` (Phase 2 dynamic `batch_plan.hpp` throttling):** Regressed `max-running: 8` `pure4` (`-5.3%`), `mixed4` (`-6.9%`), `mixed8` (`-1.3%`) on `gfx1201`. Reverted (`05e4b3139`).
 - **Caldera `5a39e09`, `4966052`:** `-6.5%` Spec=32 regression.
 - **Caldera `d86a5ef`:** Wave32 INT8 WMMA MMQ prefill — `-32.3%` prefill regression on `gfx1201` (Batch 2A). Applies clean but blocklisted; no safe sub-hunk.
 - **Caldera `6651e24`:** Wave32 INT8 WMMA Q8_0 dense_sk/dense_tc decode — `code -5.8%` / `json30 -3.0%` regression on `gfx1201` (Batch 2A). Applies clean but blocklisted.
