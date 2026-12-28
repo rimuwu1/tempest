@@ -897,6 +897,42 @@ __device__ __forceinline__ void mma_m16n8k32_f32_e4m3(
     const wmma_v2i32 vb1 = {static_cast<int>(__shfl(b1, base, 32)), static_cast<int>(__shfl(b1, base + 1, 32))};
     acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(va1, vb1, acc);
     wmma_unpack_f32_m16n8(acc, d0, d1, d2, d3);
+#elif defined(BASALT_HIP_GFX11)
+    const int lane = static_cast<int>(__lane_id());
+    const int l_r = lane & 15;
+    const int base = (l_r & 7) * 4;
+    const int hi_row = l_r >> 3;
+    uint32_t au0[8], bu0[8], au1[8], bu1[8];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int src = base + s;
+        const uint32_t u0 = __shfl(a0, src, 32);
+        const uint32_t u1 = __shfl(a1, src, 32);
+        const uint32_t ua0 = hi_row ? u1 : u0;
+        const uint32_t vb0 = __shfl(b0, src, 32);
+        au0[2 * s + 0] = e4m3x2_to_f16x2_bits(ua0);
+        au0[2 * s + 1] = e4m3x2_to_f16x2_bits(ua0 >> 16);
+        bu0[2 * s + 0] = e4m3x2_to_f16x2_bits(vb0);
+        bu0[2 * s + 1] = e4m3x2_to_f16x2_bits(vb0 >> 16);
+
+        const uint32_t u2 = __shfl(a2, src, 32);
+        const uint32_t u3 = __shfl(a3, src, 32);
+        const uint32_t ua1 = hi_row ? u3 : u2;
+        const uint32_t vb1 = __shfl(b1, src, 32);
+        au1[2 * s + 0] = e4m3x2_to_f16x2_bits(ua1);
+        au1[2 * s + 1] = e4m3x2_to_f16x2_bits(ua1 >> 16);
+        bu1[2 * s + 0] = e4m3x2_to_f16x2_bits(vb1);
+        bu1[2 * s + 1] = e4m3x2_to_f16x2_bits(vb1 >> 16);
+    }
+    wmma_v16f16 va0, vb0, va1, vb1;
+    __builtin_memcpy(&va0, au0, 32);
+    __builtin_memcpy(&vb0, bu0, 32);
+    __builtin_memcpy(&va1, au1, 32);
+    __builtin_memcpy(&vb1, bu1, 32);
+    wmma_v8f32 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va0, vb0, acc);
+    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va1, vb1, acc);
+    wmma_unpack_f32_m16n8_gfx11(acc, d0, d1, d2, d3);
 #else
     const int lane = static_cast<int>(__lane_id());
     const int g = lane >> 2;
