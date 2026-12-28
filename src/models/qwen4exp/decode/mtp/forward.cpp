@@ -16,9 +16,13 @@ constexpr bool dec_draft_par() { return true; }
 // Every hyper-connection read of those graphs (and the MLP read's router) as the one-kernel read, whose bits are
 // fused_gr_read_multi's.
 bool dec_draft_hcf() {
+#if defined(BASALT_BACKEND_HIP)
+    return false;   // HIP's fused read covers the 2048-wide shape only (record.hpp)
+#else
     // the fused read is built for Flash-Next's widths
     static const bool on = basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
     return on;
+#endif
 }
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
