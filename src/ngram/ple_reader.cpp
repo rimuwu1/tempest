@@ -465,9 +465,9 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
-    impl_->max_inflight = max_inflight;
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * PAGE);
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
+    impl_->max_inflight = max_inflight;   // close() waits for this many free slots
     impl_->inflight.assign(max_inflight, Job{});
     for (uint32_t i = 0; i < nw; ++i) {
         auto& w = *impl_->workers[i];

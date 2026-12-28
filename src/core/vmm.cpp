@@ -160,6 +160,8 @@ bool release_range(uint8_t* va, uint64_t bytes) {
     return false;
 }
 
+// A caller may go on after a failed map (it frees memory and asks again, or refuses the request), and HIP keeps the last
+// error across later calls that succeed: it is cleared here, or the next kernel launch would read it as its own failure.
 unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     if (out_of_memory) *out_of_memory = false;
     const int dev = current_device();
@@ -169,6 +171,7 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         if (out_of_memory) *out_of_memory = (r == hipErrorOutOfMemory || r == hipErrorMemoryAllocation);
         basalt::log::warn("basalt memory", "hipMemCreate failed: %s (%d) for %llu B", hipGetErrorString(r), (int) r,
                           (unsigned long long) bytes);
+        (void) hipGetLastError();
         return 0;
     }
     if (const hipError_t r = hipMemMap(va, (size_t) bytes, 0, h, 0); r != hipSuccess) {
@@ -176,6 +179,7 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         basalt::log::warn("basalt memory", "hipMemMap failed: %s (%d) for %llu B", hipGetErrorString(r), (int) r,
                           (unsigned long long) bytes);
         (void) hipMemRelease(h);
+        (void) hipGetLastError();
         return 0;
     }
     if (const hipError_t r = set_rw_access(va, bytes, dev); r != hipSuccess) {
@@ -184,6 +188,7 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
                           (unsigned long long) bytes);
         (void) hipMemUnmap(va, (size_t) bytes);
         (void) hipMemRelease(h);
+        (void) hipGetLastError();
         return 0;
     }
     return reinterpret_cast<uintptr_t>(h);
@@ -228,6 +233,7 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     else basalt::log::warn("basalt memory", "hipMemSetAccess(handle) failed: %s (%d) for %llu B at %p",
                            hipGetErrorString(r), (int) r, (unsigned long long) bytes, (void*) va);
     (void) hipMemUnmap(va, (size_t) bytes);
+    (void) hipGetLastError();
     return false;
 }
 

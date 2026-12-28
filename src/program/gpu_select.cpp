@@ -356,15 +356,43 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
     return {};
 }
 
-std::vector<GpuCard> visible_gpus(bool& known) {
+namespace {
+// the variable that names the visible cards: HIP reads its own first
+const char* visible_variable() {
 #if defined(BASALT_BACKEND_HIP)
-    const NvmlCards nv = read_hip();
-    const char* env = std::getenv("HIP_VISIBLE_DEVICES");
-    if (env == nullptr) env = std::getenv("ROCR_VISIBLE_DEVICES");
+    const char* own = std::getenv("HIP_VISIBLE_DEVICES");
+    if (own != nullptr && *own != '\0') return "HIP_VISIBLE_DEVICES";
+    const char* rocr = std::getenv("ROCR_VISIBLE_DEVICES");
+    if (rocr != nullptr && *rocr != '\0') return "ROCR_VISIBLE_DEVICES";
+    return "HIP_VISIBLE_DEVICES";
+#else
+    return "CUDA_VISIBLE_DEVICES";
+#endif
+}
+
+// `cards` as that variable spells them
+std::string visible_list(const std::vector<GpuCard>& visible, const std::vector<int>& cards) {
+    std::string list;
+    for (int i : cards) {
+        if (!list.empty()) list += ',';
+        list += (i >= 0 && (size_t) i < visible.size()) ? visible[(size_t) i].token : std::to_string(i);
+    }
+    return list;
+}
+}  // namespace
+
+std::vector<GpuCard> visible_gpus(bool& known) {
+    const char* env = std::getenv(visible_variable());
+#if defined(BASALT_BACKEND_HIP)
+    NvmlCards nv = read_hip();   // the visible ones already, in the variable's order
+    known = nv.ok;
+    if (env != nullptr) {
+        const std::vector<std::string> given = split_commas(env);
+        for (size_t i = 0; i < nv.cards.size() && i < given.size(); ++i) nv.cards[i].token = given[i];
+    }
+    return nv.cards;
 #else
     const NvmlCards nv = read_nvml();
-    const char* env = std::getenv("CUDA_VISIBLE_DEVICES");
-#endif
     if (env == nullptr) {
         known = nv.ok;
         return nv.cards;
@@ -392,14 +420,11 @@ std::vector<GpuCard> visible_gpus(bool& known) {
         out.push_back(c);
     }
     return out;
+#endif
 }
 
 void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& cards) {
-    std::string list;
-    for (int i : cards) {
-        if (!list.empty()) list += ',';
-        list += (i >= 0 && (size_t) i < visible.size()) ? visible[(size_t) i].token : std::to_string(i);
-    }
+    const std::string list = visible_list(visible, cards);
 #if defined(BASALT_BACKEND_HIP)
     basalt::platform::set_env("HIP_VISIBLE_DEVICES", list);
 #else
@@ -407,6 +432,22 @@ void apply_gpus(const std::vector<GpuCard>& visible, const std::vector<int>& car
     basalt::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     basalt::platform::set_env("CUDA_VISIBLE_DEVICES", list);
 #endif
+}
+
+std::string check_fixed_view(const std::vector<GpuCard>& visible, const std::vector<int>& cards) {
+#if defined(BASALT_BACKEND_HIP)
+    for (size_t i = 0; i < cards.size(); ++i)
+        if (cards[i] != (int) i) {
+            std::string asked;
+            for (int c : cards) asked += (asked.empty() ? "" : ",") + std::to_string(c);
+            return "gpu " + asked + ": this process runs the first visible cards in order; start it with " + visible_variable() + "=" +
+                   visible_list(visible, cards) + " and gpu " + gpu_identity(cards.size());
+        }
+#else
+    (void) visible;
+    (void) cards;
+#endif
+    return {};
 }
 
 // a card named only by its index
