@@ -45,7 +45,22 @@ __device__ __forceinline__ float kv4_value(uint32_t code) {
 
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
-#if defined(BASALT_BACKEND_HIP)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    // Branchless RDNA4 decode (upstream 9c60aefbf): a code's fp16 pattern has a zero low byte;
+    // a byte shuffle looks up four high bytes at once and the signs go on beside them.
+    // The scale's bits read as an fp32 of exponent bias 127 are off by 2^120 (including zero exponent).
+    const float s = __uint_as_float((scale_code & 0x7fu) << 20) * 0x1p120f;
+    const __half2 s2 = __floats2half2_rn(s, s);
+    constexpr uint32_t kHi = 0x46444240u, kLo = 0x3e3c3800u;   // 2, 3, 4, 6 and 0, .5, 1, 1.5
+    const uint32_t even = __builtin_amdgcn_perm(kHi, kLo, codes & 0x07070707u) | ((codes << 4) & 0x80808080u);
+    const uint32_t odd = __builtin_amdgcn_perm(kHi, kLo, (codes >> 4) & 0x07070707u) | (codes & 0x80808080u);
+    const auto pair = [&](uint32_t sel) {   // {0, even byte e, 0, odd byte e}
+        const uint32_t h = __builtin_amdgcn_perm(odd, even, sel);
+        const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&h), s2);
+        return *reinterpret_cast<const uint32_t*>(&v);
+    };
+    return make_uint4(pair(0x040c000cu), pair(0x050c010cu), pair(0x060c020cu), pair(0x070c030cu));
+#elif defined(BASALT_BACKEND_HIP)
     const __half sc_h = __half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3));
     const __half2 sc2 = __halves2half2(sc_h, sc_h);
     const uint32_t lo_nib = codes & 0x07070707u;

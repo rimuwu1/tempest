@@ -65,8 +65,12 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    // the drafter's rings are not part of a checkpoint: a conversation that goes back in place keeps their rows below pos
+    // (restore_cells already reset a parked or swapped one's), an interrupted one starts them again
+    const bool was_stale = stale_;
     stale_ = false;
-    draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
+    if (was_stale) draft_reset(pos);
+    else if (ds_) note_rewind(*ds_, pos);
     return {};
 }
 

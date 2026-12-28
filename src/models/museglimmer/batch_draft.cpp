@@ -38,6 +38,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             return b;
         }
         act.push_back(i);
+        note_written(ds, pos[i] + B);   // the block's own keys go into the ring
     }
     if (act.empty()) return {};
     // the passes run on the first block's session's stream, after every other session's own work; the main scratch's

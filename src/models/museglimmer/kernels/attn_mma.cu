@@ -85,6 +85,12 @@ constexpr int kHipKLd = HD + 8;       // 136 halves, 16B-aligned
 constexpr int kHipVLd = kDecKeys + 8; // 24 halves, 16B-aligned
 constexpr size_t kHipSmemBytes = (size_t) (kDecKeys * kHipKLd + HD * kHipVLd) * 2; // 10,496 B
 
+// RDNA 4: a tile's values lie dim-major in 32-byte rows (kDecKeys=16 halves), XORed by the dim (upstream 431c6b41e).
+__device__ __forceinline__ int hip_v_at(int d, int g) {
+    const int c = d >> 3, e = d & 7;
+    return (e * 16 + c) * kDecKeys + ((g ^ ((e ^ (c >> 1)) & 1)) << 3);
+}
+
 template <int RG, int KF>
 __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(MmaArgs a, int rows) {
     using v8f32 = float __attribute__((ext_vector_type(8)));
@@ -233,11 +239,58 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
             for (int e = 0; e < 8; ++e) Vt[(size_t) (8 * c + e) * kHipVLd + j] = vh[e];
         };
         if constexpr (kThreads > kTotal) {
-            if (tid < kTotal) load_one(tid);
+            if (tid < kTotal) {
+                const int j = tid / per_row, c = tid - j * per_row;
+                const int key = tile * kDecKeys + j;
+                bool ok = key >= kmin && key <= r_hi;
+                if (ok && tree_row && key >= tree_row[0] && (key - tree_row[0]) >= (kTreeSlots - 1)) ok = false;
+                const int cell = ok ? (int) cell_of_r(key) : 0;
+                *reinterpret_cast<uint4*>(Kt + (size_t) j * kHipKLd + 8 * c) = decode8(cache.k, cache.cs, cell, c, ok);
+                const uint4 vv = decode8(cache.v, cache.vcs, cell, c, ok);
+                __half vh[8];
+                __builtin_memcpy(vh, &vv, 16);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                    Vt[hip_v_at(8 * c + e, j >> 3) + (j & 7)] = vh[e];
+#else
+                    Vt[(size_t) (8 * c + e) * kHipVLd + j] = vh[e];
+#endif
+                }
+            }
         } else {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            constexpr int kPart = kTotal / kThreads; // 8 for RG=1, 2 for RG=4, 1 for RG=8
+            const int c = tid & 15, j0 = (tid >> 4) * kPart;
+            uint4 vv[kPart];
+#pragma unroll
+            for (int u = 0; u < kPart; ++u) {
+                const int key = tile * kDecKeys + j0 + u;
+                bool ok = key >= kmin && key <= r_hi;
+                if (ok && tree_row && key >= tree_row[0] && (key - tree_row[0]) >= (kTreeSlots - 1)) ok = false;
+                const int cell = ok ? (int) cell_of_r(key) : 0;
+                *reinterpret_cast<uint4*>(Kt + (size_t) (j0 + u) * kHipKLd + 8 * c) = decode8(cache.k, cache.cs, cell, c, ok);
+                vv[u] = decode8(cache.v, cache.vcs, cell, c, ok);
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const auto dims = [&](int u) { return reinterpret_cast<const uint32_t*>(&vv[u])[e >> 1]; };
+                const uint32_t sel = (e & 1) ? 0x07060302u : 0x05040100u;
+                if constexpr (kPart == 1) {
+                    Vt[hip_v_at(8 * c + e, j0 >> 3) + (j0 & 7)] =
+                        __ushort_as_half((uint16_t) ((e & 1) ? dims(0) >> 16 : dims(0)));
+                } else {
+#pragma unroll
+                    for (int u = 0; u < kPart; u += 2)
+                        *reinterpret_cast<uint32_t*>(Vt + hip_v_at(8 * c + e, (j0 + u) >> 3) + ((j0 + u) & 7)) =
+                            __builtin_amdgcn_perm(dims(u + 1), dims(u), sel);
+                }
+            }
+#else
             constexpr int kItems = kTotal / kThreads; // 8 for RG=1, 2 for RG=4, 1 for RG=8
 #pragma unroll
             for (int u = 0; u < kItems; ++u) load_one(tid + u * kThreads);
+#endif
         }
     };
 
@@ -326,7 +379,7 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
         float sum = 0.f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float pv = (!active || s[i] == -INFINITY) ? 0.f : exp2f(s[i] - mn);
+            const float pv = (!active || s[i] == -INFINITY) ? 0.f : __builtin_amdgcn_exp2f(s[i] - mn);
             sum += pv;
             pf[i] = static_cast<_Float16>(__float2half_rn(pv));
         }
@@ -344,7 +397,11 @@ __global__ void __launch_bounds__(RG * 32, RG <= 4 ? 2 : 1) attn_mma_hip_kernel(
 #pragma unroll
         for (int dt = 0; dt < KS; ++dt) {
             const int d_row = dt * 16 + l_row;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            const uint4 vv = *reinterpret_cast<const uint4*>(Vt + hip_v_at(d_row, half));
+#else
             const uint4 vv = *reinterpret_cast<const uint4*>(Vt + (size_t) d_row * kHipVLd + half * 8);
+#endif
             vf16 vf_a;
             __builtin_memcpy(&vf_a, &vv, 16);
             o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf_a, pf, o[dt]);
