@@ -62,7 +62,8 @@ struct MmqPlan {
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
-constexpr int64_t FP4_MIN_TOKENS = 1024;
+// Lowered from 1024 to 64 to avoid MMQ NaN in 255..1023-token prompt chunks on gfx1100.
+constexpr int64_t FP4_MIN_TOKENS = 64;
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
 // chunk.
 constexpr int64_t kPeerSlowRows = 2559;

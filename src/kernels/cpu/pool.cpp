@@ -799,6 +799,11 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
 }
 
 int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
+    for (int e = 0; e < nb; ++e)
+        if (!jobs[e].blob) {
+            basalt::log::error("basalt", "expert pool: job %d of %d has no weights (its expert lies neither in RAM nor in the file)", e, nb);
+            std::abort();
+        }
     mjobs_ = jobs;
     nfmt_ = &f;
     bool any_exl3 = exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type) ||
