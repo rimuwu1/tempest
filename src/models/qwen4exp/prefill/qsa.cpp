@@ -341,6 +341,22 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!dense_proj(m.gemm, o_native, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
                     i8::Epilogue::StoreBF16))
         return false;
+    // Warm-seed the streamed layer's resident VRAM pool from m.stage on the prompt's final chunk so decode starts
+    // with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave (#4992).
+    if (staged && !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
+        st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr) {
+        const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
+        const int64_t b_append_lo = p0 / s.page_size;
+        const bool stage_full = (st.kv_disk == nullptr);
+        const uint64_t scratch_bytes = (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float);
+        if (!basalt::kernels::kv_stream_warm_seed(st.map, core::qsa_attn_pools(st), m.stage, core::qsa_kv_format(st),
+                                                  m.sel_ids, m.steps_dev, T, m.cap, b_append_lo, total_blocks,
+                                                  -1, stage_full, s, reinterpret_cast<uint32_t*>(m.sel_scores),
+                                                  scratch_bytes, m.cs)) {
+            err = "prefill: warm-seeding streamed KV pool";
+            return false;
+        }
+    }
     ++qsa_index;
     return true;
 }

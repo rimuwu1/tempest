@@ -147,6 +147,7 @@ struct Options : CommonOptions {
     int64_t prompt_cache_every = 16384;
     /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
     std::string kv_disk;
+    int kv_disk_stride = 1;
 };
 
 /// The verifier's window rows (Options::window_rows once decided).

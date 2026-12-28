@@ -324,9 +324,11 @@ private:
 
 /// Resolves KV block selections with CLOCK residency in VRAM; serves un-flushed recent blocks from the host circular
 /// ring and previously committed blocks from the disk backing store via DirectFile.
+/// When `stride > 1`, cold misses are only fetched every `stride`-th resolve epoch; intervening epochs stamp CLOCK
+/// hits and leave misses masked (`page_table[b] == -1`).
 void kv_stream_resolve_disk(KvStreamMap m, const QsaAttnPools& slots, const KvHostPools& host, const KvDiskDev& disk,
                             int layer, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
-                            const QsaShapes& s, void* stream);
+                            const QsaShapes& s, void* stream, int stride = 1);
 
 /// Packs `count` KV blocks from `stage[stage_off..stage_off+count)` into `disk.stage_codes` / `disk.stage_scales`.
 void kv_disk_pack_from_stage(const QsaAttnPools& stage, int64_t stage_off, int64_t count, const KvDiskDev& disk,

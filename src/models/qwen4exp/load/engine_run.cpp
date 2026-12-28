@@ -300,8 +300,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
+    basalt::core::qsa_set_kv_disk_stride(o.kv_disk_stride);
     struct KvDiskDirGuard {
-        ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
+        ~KvDiskDirGuard() {
+            basalt::core::qsa_set_kv_disk_dir("");
+            basalt::core::qsa_set_kv_disk_stride(1);
+        }
     } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);

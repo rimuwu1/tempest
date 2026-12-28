@@ -4,9 +4,7 @@
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "kv_stream_resolve.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 
 #include "basalt/gpu/runtime.hpp"
@@ -27,101 +25,15 @@ void check(const char* what) {
     }
 }
 
-constexpr int RT = 1024;   // the resolve block
-
-// The per-block byte runs of the (up to four) pool arrays: block b of array i is bytes [b * len, (b + 1) * len).
-struct Runs {
-    const uint8_t* src[4];
-    uint8_t* dst[4];
-    int len[4];
-    int n;
-};
-
-// The INT8 pools' runs: codes, then the fp16 scales (host and device callers).
-__host__ __device__ Runs runs_int8(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
-    const int rows = (int) (s.n_head_kv * s.page_size);
-    const int codes = rows * (int) s.head_dim, scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
-    Runs r{};
-    r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
-    r.src[1] = (const uint8_t*) host.v_q;     r.dst[1] = (uint8_t*) slots.v_q;     r.len[1] = codes;
-    r.src[2] = (const uint8_t*) host.k_scale; r.dst[2] = (uint8_t*) slots.k_scale; r.len[2] = scales;
-    r.src[3] = (const uint8_t*) host.v_scale; r.dst[3] = (uint8_t*) slots.v_scale; r.len[3] = scales;
-    r.n = 4;
-    return r;
-}
-
-// The K8V5 pools' runs: Q8_0 K blocks, then Q5_1 V blocks (host and device callers).
-__host__ __device__ Runs runs_k8v5(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
-    const int rows = (int) (s.n_head_kv * s.page_size);
-    Runs r{};
-    r.src[0] = (const uint8_t*) host.k_q80; r.dst[0] = (uint8_t*) slots.k_q80; r.len[0] = rows * (int) kv8_key_bytes((uint64_t) s.head_dim);
-    r.src[1] = (const uint8_t*) host.v_q51; r.dst[1] = (uint8_t*) slots.v_q51; r.len[1] = rows * (int) kv8_value_bytes((uint64_t) s.head_dim);
-    r.n = 2;
-    return r;
-}
-
-// The Q4_0 and NVFP4 pools' runs: packed K blocks, then packed V blocks (host and device callers).
-__host__ __device__ Runs runs_q4(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
-    // (kv_q4_bytes_per_head is host-only; the same size from the block layout)
-    const int bytes = (int) (s.n_head_kv * s.page_size) * (int) (s.head_dim / QK4_0) * (int) sizeof(block_q4_0);
-    Runs r{};
-    r.src[0] = (const uint8_t*) host.k_q4; r.dst[0] = (uint8_t*) slots.k_q4; r.len[0] = bytes;
-    r.src[1] = (const uint8_t*) host.v_q4; r.dst[1] = (uint8_t*) slots.v_q4; r.len[1] = bytes;
-    r.n = 2;
-    return r;
-}
-
-Runs runs_of(const QsaAttnPools& slots, const KvHostPools& host, int fmt, const QsaShapes& s) {
-    const int rows = (int) (s.n_head_kv * s.page_size);
-    Runs r{};
-    if (fmt == kKvK8V5) {
-        r = runs_k8v5(slots, host, s);
-    } else if (fmt == kKvQ4) {
-        r = runs_q4(slots, host, s);
-    } else if (fmt == kKvInt8) {
-        r = runs_int8(slots, host, s);
-    } else {
-        const int bytes = rows * (int) s.head_dim * 2;
-        r.src[0] = (const uint8_t*) host.k_pool; r.dst[0] = (uint8_t*) slots.k_pool; r.len[0] = bytes;
-        r.src[1] = (const uint8_t*) host.v_pool; r.dst[1] = (uint8_t*) slots.v_pool; r.len[1] = bytes;
-        r.n = 2;
-    }
-    return r;
-}
-
-// Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over the block.
-__device__ int block_scan(int v, int* warp_sums, int& total) {
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    int x = v;
-    for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
-        if (lane >= o) x += y;
-    }
-    if (lane == 31) warp_sums[w] = x;
-    __syncthreads();
-    if (w == 0) {
-        int t = warp_sums[lane];
-        for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, t, o);
-            if (lane >= o) t += y;
-        }
-        warp_sums[lane] = t;
-    }
-    __syncthreads();
-    total = warp_sums[31];
-    const int excl = x - v + (w > 0 ? warp_sums[w - 1] : 0);
-    __syncthreads();
-    return excl;
-}
-
 // One block's part of a map's resolve (RT threads): phase 1 over the ids `chunk`, `chunk + n_chunks`, ... (RT each) of
 // the rows [0, n_q) of `ids`; the last of the map's `n_blocks` blocks to finish runs phases 2 and 3 on the lists the
 // others filled. The miss list's order follows the order the threads find the misses, as it always has.
 __device__ void resolve_part(const KvStreamMap& m, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
-                             int n_q, int cap, int page_size, int chunk, int n_chunks, int n_blocks) {
+                             int n_q, int cap, int page_size, int chunk, int n_chunks, int n_blocks, int stride = 1) {
     __shared__ int s_lookups, s_cut, s_last;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;   // read before this block arrives: only the last block moves it
+    const bool skip_misses = (stride > 1) && ((epoch % stride) != 0);
     if (threadIdx.x == 0) s_lookups = 0;
     __syncthreads();
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
@@ -137,7 +49,7 @@ __device__ void resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
             if (sl >= 0) {
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
-            } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
+            } else if (!skip_misses && sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
                 const int idx = atomicAdd(&m.ctl[10], 1);
                 if (idx < (int) m.n_slots) m.miss_block[idx] = b;
                 else m.page_table[b] = -1;
@@ -209,11 +121,12 @@ __device__ void resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
 
 // Grid (chunks, queries): block (c, q) walks chunk c of query q's ids.
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
-                                                     const int32_t* __restrict__ steps, int cap, int page_size) {
+                                                     const int32_t* __restrict__ steps, int cap, int page_size,
+                                                     int stride) {
     pdl_launch_dependents();
     pdl_wait();
     resolve_part(m, ids + (long long) blockIdx.y * cap, steps + (long long) blockIdx.y * kStepCount, 1, cap, page_size,
-                 (int) blockIdx.x, (int) gridDim.x, (int) (gridDim.x * gridDim.y));
+                 (int) blockIdx.x, (int) gridDim.x, (int) (gridDim.x * gridDim.y), stride);
 }
 
 // Blocks blk, blk + nblk, ... of a copy: each copies one missed block's runs from the host copy into its slot, 16 B
@@ -314,7 +227,7 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
         std::exit(1);
     }
     launch_pdl(resolve_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) n_q), dim3(RT), 0, (cudaStream_t) stream,
-               m, ids, steps, (int) cap, (int) s.page_size);
+               m, ids, steps, (int) cap, (int) s.page_size, 1);
     check("resolve");
     launch_pdl(copy_kernel, dim3(96), dim3(128), 0, (cudaStream_t) stream, m, runs_of(slots, host, fmt, s));
     check("copy");
@@ -745,7 +658,7 @@ __global__ void disk_unpack_stage_kernel(QsaAttnPools stage, int64_t stage_off, 
 
 void kv_stream_resolve_disk(KvStreamMap m, const QsaAttnPools& slots, const KvHostPools& host, const KvDiskDev& disk,
                             int layer, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
-                            const QsaShapes& s, void* stream) {
+                            const QsaShapes& s, void* stream, int stride) {
     if (disk.doorbell == nullptr || m.ctl == nullptr || n_q <= 0 || cap <= 0) return;
     if (m.n_slots < RT) {
         basalt::log::error("basalt", "kv_stream_resolve_disk: %lld slots < %d resolve block", (long long) m.n_slots, RT);
@@ -759,7 +672,7 @@ void kv_stream_resolve_disk(KvStreamMap m, const QsaAttnPools& slots, const KvHo
     unsigned long long* abort_word = wait_abort_device_word();
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     launch_pdl(resolve_kernel, dim3((unsigned) ((cap + RT - 1) / RT), (unsigned) n_q), dim3(RT), 0, cs, m, ids,
-               steps, (int) cap, (int) s.page_size);
+               steps, (int) cap, (int) s.page_size, stride > 1 ? stride : 1);
     check("resolve disk");
     disk_prepare_kernel<<<1, 256, 0, cs>>>(m, disk, layer);
     check("disk prepare");

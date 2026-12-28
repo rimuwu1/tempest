@@ -426,16 +426,32 @@ Model::~Model() {
 }
 
 bool Model::vision_attach(int tokens, std::string& err) {
-    if (!encoder) {
+    if (!encoder || !mmproj) {
         err = o.arch + ": started without --vision";
         return false;
     }
-    const size_t need = encoder->arena_bytes(tokens);
-    if (enc_arena && enc_bytes >= need) return true;
+    if (enc_arena && enc_bytes >= encoder->arena_bytes(tokens)) return true;
     vision_detach();
-    if (cudaMalloc(&enc_arena, need) != cudaSuccess) {
+    if (o.mmproj.empty()) {
+        err = o.arch + ": --vision needs the pack's vision/mmproj section";
+        return false;
+    }
+    if (!mmproj->open(o.mmproj, err)) {
+        err = o.arch + ": vision: " + err;
+        return false;
+    }
+    if (!encoder->stage(*mmproj, false, err)) {
+        mmproj->release();
+        encoder->unstage();
+        err = o.arch + ": vision: " + err;
+        return false;
+    }
+    mmproj->release();
+    const size_t need = encoder->arena_bytes(tokens);
+    if (need == 0 || cudaMalloc(&enc_arena, need) != cudaSuccess) {
         cudaGetLastError();
         enc_arena = nullptr;
+        encoder->unstage();
         err = o.arch + ": no device memory for the image encoder (" + std::to_string((unsigned long long) (need >> 20)) + " MiB)";
         return false;
     }
@@ -448,8 +464,11 @@ bool Model::vision_attach(int tokens, std::string& err) {
 }
 
 void Model::vision_detach() {
+    if (encoder) {
+        if (enc_arena) encoder->detach();
+        encoder->unstage();
+    }
     if (!enc_arena) return;
-    if (encoder) encoder->detach();
     cudaFree(enc_arena);
     enc_arena = nullptr;
     enc_bytes = 0;
@@ -848,24 +867,25 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         m->gdn_index.push_back(here && k == Mixer::Gdn ? m->n_gdn++ : -1);
         m->attn_index.push_back(here && k == Mixer::Attention ? m->n_attn++ : -1);
     }
-    if (o.vision) {   // the projector stays in page-locked RAM; each request's pictures take it to the card
+    if (o.vision) {   // on-demand disk-backed vision: hold 0 B of idle pinned RAM between image requests
         m->mmproj = std::make_unique<vision::Mmproj>();
         m->encoder = std::make_unique<vision::CudaEncoder>();
         if (o.mmproj.empty()) {
             err = o.arch + ": --vision needs the pack's vision/mmproj section";
             return nullptr;
         }
-        if (!m->mmproj->open(o.mmproj, err) || !m->encoder->stage(*m->mmproj, true, err) || !m->encoder->create(err)) {
+        if (!m->mmproj->open(o.mmproj, err) || !m->encoder->create(err)) {
+            m->mmproj->release();
             err = o.arch + ": vision: " + err;
             return nullptr;
         }
         if (m->mmproj->hp().proj != g.n_embd) {
+            m->mmproj->release();
             err = o.arch + ": the vision projector's width differs from the model's";
             return nullptr;
         }
         m->mmproj->release();
-        basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in page-locked RAM, on the card per request",
-                          (double) m->encoder->weights_bytes() / 1073741824.0);
+        basalt::log::info("basalt dense", "image encoder: on-demand disk-backed (0 B idle pinned RAM)");
     }
     if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
                               !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {

@@ -305,6 +305,8 @@ void qsa_set_kv_resident(int64_t cells);
 int64_t qsa_kv_resident();
 void qsa_set_kv_disk_dir(const std::string& dir);
 const std::string& qsa_kv_disk_dir();
+void qsa_set_kv_disk_stride(int stride);
+int qsa_kv_disk_stride();
 basalt::kernels::QsaShapes qsa_shapes(const ModelGeometry& g);
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.

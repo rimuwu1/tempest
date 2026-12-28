@@ -451,6 +451,7 @@ namespace {
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
 std::string g_kv_disk_dir;
+int g_kv_disk_stride = 1;
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
 bool g_kv_lazy = false;
@@ -523,6 +524,8 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident() { return g_kv_resident; }
 void qsa_set_kv_disk_dir(const std::string& dir) { g_kv_disk_dir = dir; }
 const std::string& qsa_kv_disk_dir() { return g_kv_disk_dir; }
+void qsa_set_kv_disk_stride(int stride) { g_kv_disk_stride = stride > 0 ? stride : 1; }
+int qsa_kv_disk_stride() { return g_kv_disk_stride; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
@@ -1164,7 +1167,7 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
     if (st.kv_disk != nullptr) {
         basalt::kernels::kv_stream_resolve_disk(st.map, qsa_attn_pools(st), st.host,
                                                 st.kv_disk->dev_for_layer(st.kv_disk_layer), st.kv_disk_layer, ids,
-                                                steps, n_q, cap, qsa_shapes(g), stream);
+                                                steps, n_q, cap, qsa_shapes(g), stream, g_kv_disk_stride);
         return;
     }
     basalt::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,

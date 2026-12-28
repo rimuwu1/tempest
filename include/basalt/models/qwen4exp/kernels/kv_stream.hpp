@@ -103,6 +103,13 @@ struct KvStreamCounters {
 /// Synchronous read of the counters (debug and the end-of-request summary).
 KvStreamCounters kv_stream_counters(const KvStreamMap& m);
 
+/// Warm-seeds a streamed layer's resident VRAM pool (`slots` + `m`) directly from the prompt path's identity-layout
+/// VRAM staging pool (`stage`) at the end of prefill, before decode starts.
+bool kv_stream_warm_seed(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& stage, int fmt,
+                         const int32_t* ids, const int32_t* steps, int64_t n_rows, int64_t cap, int64_t b_append_lo,
+                         int64_t total_blocks, int64_t skip_block, bool stage_full, const QsaShapes& s,
+                         uint32_t* scratch, uint64_t scratch_bytes, void* stream);
+
 /// Bytes of one block (page) of K and V together.
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt);
 
