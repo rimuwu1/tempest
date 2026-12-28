@@ -308,7 +308,7 @@ pub fn view<'a>(
             "SERVER",
             column![
                 row![
-                    text_input("http://127.0.0.1:8080", url_input)
+                    text_input("http://127.0.0.1:11435", url_input)
                         .on_input(Message::UrlInputChanged)
                         .on_submit(Message::ApplyUrl)
                         .size(13)
