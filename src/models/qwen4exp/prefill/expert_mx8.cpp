@@ -34,11 +34,17 @@ void mx8_products(const Mx8Ptrs& p, const mxfp8::BlobTable& t, const int32_t* bo
     gu.blk_off = p.blk_off;
     gu.blocks = blocks;
     gu.ids = src;
+    gu.swiglu = true;
+#if defined(BASALT_BACKEND_HIP)
+    gu.dst_mx_act = p.ha;
+    gu.dst_mx_rows = rows_total;
+    mxfp8::run(gu, cs);
+#else
     gu.dst = p.hf;
     gu.ld_dst = FF;
-    gu.swiglu = true;
     mxfp8::run(gu, cs);
     mxfp8::quantize_range(p.hf, FF, FF, p.ha, rows_total, bounds, bounds + n, max_rows, cs);
+#endif
     mxfp8::Product dn;
     dn.blobs = p.blobs;
     dn.w_off = down_off;

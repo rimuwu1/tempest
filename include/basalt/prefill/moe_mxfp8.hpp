@@ -59,6 +59,8 @@ struct Product {
     const int32_t* dst_ids = nullptr;   ///< optional output scatter: row i writes dst[dst_ids[i] * ld_dst]
     float* dst = nullptr;               ///< FP32 output (when dst_f16 is null)
     uint16_t* dst_f16 = nullptr;        ///< optional FP16 output (replaces dst)
+    void* dst_mx_act = nullptr;         ///< with swiglu: optional MXFP8 output planes (act_bytes(dst_mx_rows, w_rows / 2)) in place of dst
+    int64_t dst_mx_rows = 0;            ///< rows in `dst_mx_act`
     int64_t ld_dst = 0;
     bool swiglu = false;                ///< fused gate/up + SwiGLU (w_rows = 2 * F, outputs F values per row)
     bool gelu = false;                  ///< with swiglu: the GELU (tanh form) gate, h = gelu(g) u (not with the softcaps)

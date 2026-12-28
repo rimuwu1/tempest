@@ -414,25 +414,56 @@ __global__ __launch_bounds__(128, 4) void moe_mxfp8_run_wmma_kernel(Product p) {
 #endif
         const int64_t oc0 = n0 + d_col;
         const int64_t oc1 = n0 + 16 + d_col;
+        if (p.dst_mx_act) {
+            auto* mx_codes = static_cast<uint8_t*>(p.dst_mx_act);
+            auto* mx_scales = mx_codes + scale_off(p.dst_mx_rows, out_cols);
+            const int64_t mx_nb = out_cols / 32;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 8; ++i) {
+                const float v0 = (oc0 < out_cols)
+                                     ? eval_mxfp8_swiglu(acc_g0[i], acc_u0[i], p.gelu, p.gate_softcap, p.up_softcap)
+                                     : 0.0f;
+                const float v1 = (oc1 < out_cols)
+                                     ? eval_mxfp8_swiglu(acc_g1[i], acc_u1[i], p.gelu, p.gate_softcap, p.up_softcap)
+                                     : 0.0f;
+                float amax = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
 #if defined(__gfx1200__) || defined(__gfx1201__)
-            const int lr = warp * 16 + d_r0 + i;
+                const int lr = warp * 16 + d_r0 + i;
 #else
-            const int lr = warp * 16 + d_half + 2 * i;
+                const int lr = warp * 16 + d_half + 2 * i;
 #endif
-            if (lr >= tile_rows) continue;
-            const int32_t row = row_base + lr;
-            const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[row] : (int64_t) row;
-            if (oc0 < out_cols) {
-                const float v0 = eval_mxfp8_swiglu(acc_g0[i], acc_u0[i], p.gelu, p.gate_softcap, p.up_softcap);
-                if (p.dst_f16) p.dst_f16[dr * p.ld_dst + oc0] = basalt::kernels::f16_from_f32(v0);
-                else p.dst[dr * p.ld_dst + oc0] = v0;
+                if (lr >= tile_rows) continue;
+                const int32_t row = row_base + lr;
+                const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[row] : (int64_t) row;
+                const uint8_t sc = f32_to_ue8m0(amax);
+                const float inv = (amax > 0.0f) ? (1.0f / ue8m0_to_f32(sc)) : 0.0f;
+                if (oc0 < out_cols) mx_codes[dr * out_cols + oc0] = f32_to_e4m3(v0 * inv);
+                if (oc1 < out_cols) mx_codes[dr * out_cols + oc1] = f32_to_e4m3(v1 * inv);
+                if (d_col == 0 && n0 < out_cols) mx_scales[dr * mx_nb + (n0 >> 5)] = sc;
             }
-            if (oc1 < out_cols) {
-                const float v1 = eval_mxfp8_swiglu(acc_g1[i], acc_u1[i], p.gelu, p.gate_softcap, p.up_softcap);
-                if (p.dst_f16) p.dst_f16[dr * p.ld_dst + oc1] = basalt::kernels::f16_from_f32(v1);
-                else p.dst[dr * p.ld_dst + oc1] = v1;
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                const int lr = warp * 16 + d_r0 + i;
+#else
+                const int lr = warp * 16 + d_half + 2 * i;
+#endif
+                if (lr >= tile_rows) continue;
+                const int32_t row = row_base + lr;
+                const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[row] : (int64_t) row;
+                if (oc0 < out_cols) {
+                    const float v0 = eval_mxfp8_swiglu(acc_g0[i], acc_u0[i], p.gelu, p.gate_softcap, p.up_softcap);
+                    if (p.dst_f16) p.dst_f16[dr * p.ld_dst + oc0] = basalt::kernels::f16_from_f32(v0);
+                    else p.dst[dr * p.ld_dst + oc0] = v0;
+                }
+                if (oc1 < out_cols) {
+                    const float v1 = eval_mxfp8_swiglu(acc_g1[i], acc_u1[i], p.gelu, p.gate_softcap, p.up_softcap);
+                    if (p.dst_f16) p.dst_f16[dr * p.ld_dst + oc1] = basalt::kernels::f16_from_f32(v1);
+                    else p.dst[dr * p.ld_dst + oc1] = v1;
+                }
             }
         }
     } else {
@@ -720,7 +751,48 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_kernel(Produc
 
     if constexpr (Swiglu) {
         const int64_t oc = n0 + wn * 16 + d_col;
-        if (oc < out_cols) {
+        if (p.dst_mx_act) {
+            float vs[2][8];
+            __syncthreads();
+            auto* s_amax = reinterpret_cast<float (*)[4]>(&sa[0][0]);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float v = (oc < out_cols)
+                                        ? eval_mxfp8_swiglu(acc[mi][0][i], acc[mi][1][i], p.gelu, p.gate_softcap, p.up_softcap)
+                                        : 0.0f;
+                    vs[mi][i] = v;
+                    float amax16 = fabsf(v);
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) amax16 = fmaxf(amax16, __shfl_xor_sync(0xffffffffu, amax16, off));
+                    const int lr = wm * 32 + mi * 16 + d_r0 + i;
+                    if (d_col == 0) s_amax[lr][wn] = amax16;
+                }
+            }
+            __syncthreads();
+            auto* mx_codes = static_cast<uint8_t*>(p.dst_mx_act);
+            auto* mx_scales = mx_codes + scale_off(p.dst_mx_rows, out_cols);
+            const int64_t mx_nb = out_cols / 32;
+            const int blk_half = wn >> 1;
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int lr = wm * 32 + mi * 16 + d_r0 + i;
+                    if (lr >= tile_rows) continue;
+                    const float amax = fmaxf(s_amax[lr][blk_half * 2], s_amax[lr][blk_half * 2 + 1]);
+                    const int32_t row = row_base + lr;
+                    const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[row] : (int64_t) row;
+                    const uint8_t sc = f32_to_ue8m0(amax);
+                    const float inv = (amax > 0.0f) ? (1.0f / ue8m0_to_f32(sc)) : 0.0f;
+                    if (oc < out_cols) mx_codes[dr * out_cols + oc] = f32_to_e4m3(vs[mi][i] * inv);
+                    if ((wn & 1) == 0 && d_col == 0 && (n0 + blk_half * 32) < out_cols) {
+                        mx_scales[dr * mx_nb + ((n0 + blk_half * 32) >> 5)] = sc;
+                    }
+                }
+            }
+        } else if (oc < out_cols) {
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
@@ -958,21 +1030,54 @@ __global__ __launch_bounds__(256, 2) void moe_mxfp8_run_wmma_gfx12_128_kernel(Pr
     }
 
     if constexpr (Swiglu) {
-#pragma unroll
-        for (int np = 0; np < 2; ++np) {
-            const int64_t oc = n0 + wn * 32 + np * 16 + d_col;
-            if (oc >= out_cols) continue;
+        if (p.dst_mx_act) {
+            const int64_t col_base = n0 + wn * 32;
+            const int64_t oc0 = col_base + d_col;
+            const int64_t oc1 = col_base + 16 + d_col;
+            auto* mx_codes = static_cast<uint8_t*>(p.dst_mx_act);
+            auto* mx_scales = mx_codes + scale_off(p.dst_mx_rows, out_cols);
+            const int64_t mx_nb = out_cols / 32;
 #pragma unroll
             for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
+                    const float v0 = (oc0 < out_cols)
+                                         ? eval_mxfp8_swiglu(acc[mi][0][i], acc[mi][1][i], p.gelu, p.gate_softcap, p.up_softcap)
+                                         : 0.0f;
+                    const float v1 = (oc1 < out_cols)
+                                         ? eval_mxfp8_swiglu(acc[mi][2][i], acc[mi][3][i], p.gelu, p.gate_softcap, p.up_softcap)
+                                         : 0.0f;
+                    float amax = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
                     const int lr = wm * 32 + mi * 16 + d_r0 + i;
                     if (lr >= tile_rows) continue;
                     const int32_t row = row_base + lr;
                     const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[row] : (int64_t) row;
-                    const float v = eval_mxfp8_swiglu(acc[mi][np * 2 + 0][i], acc[mi][np * 2 + 1][i], p.gelu, p.gate_softcap, p.up_softcap);
-                    if (p.dst_f16) p.dst_f16[dr * p.ld_dst + oc] = basalt::kernels::f16_from_f32(v);
-                    else p.dst[dr * p.ld_dst + oc] = v;
+                    const uint8_t sc = f32_to_ue8m0(amax);
+                    const float inv = (amax > 0.0f) ? (1.0f / ue8m0_to_f32(sc)) : 0.0f;
+                    if (oc0 < out_cols) mx_codes[dr * out_cols + oc0] = f32_to_e4m3(v0 * inv);
+                    if (oc1 < out_cols) mx_codes[dr * out_cols + oc1] = f32_to_e4m3(v1 * inv);
+                    if (d_col == 0 && col_base < out_cols) mx_scales[dr * mx_nb + (col_base >> 5)] = sc;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                const int64_t oc = n0 + wn * 32 + np * 16 + d_col;
+                if (oc >= out_cols) continue;
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int lr = wm * 32 + mi * 16 + d_r0 + i;
+                        if (lr >= tile_rows) continue;
+                        const int32_t row = row_base + lr;
+                        const int64_t dr = p.dst_ids ? (int64_t) p.dst_ids[row] : (int64_t) row;
+                        const float v = eval_mxfp8_swiglu(acc[mi][np * 2 + 0][i], acc[mi][np * 2 + 1][i], p.gelu, p.gate_softcap, p.up_softcap);
+                        if (p.dst_f16) p.dst_f16[dr * p.ld_dst + oc] = basalt::kernels::f16_from_f32(v);
+                        else p.dst[dr * p.ld_dst + oc] = v;
+                    }
                 }
             }
         }
@@ -1080,6 +1185,17 @@ __global__ void moe_mxfp8_run_kernel(Product p) {
                 mx_codes[dr * p.w_rows + o] = f32_to_e4m3(h * inv);
                 if (lane == 0) mx_scales[dr * mx_nb + (o >> 5)] = sc;
             }
+        } else if (p.swiglu && p.dst_mx_act) {
+            float amax = fabsf(out_val);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            const uint8_t sc = f32_to_ue8m0(amax);
+            const float s = ue8m0_to_f32(sc);
+            const float inv = (amax > 0.0f) ? (1.0f / s) : 0.0f;
+            auto* dmx_codes = static_cast<uint8_t*>(p.dst_mx_act);
+            auto* dmx_scales = dmx_codes + scale_off(p.dst_mx_rows, out_cols);
+            dmx_codes[dr * out_cols + o] = f32_to_e4m3(out_val * inv);
+            if (lane == 0) dmx_scales[dr * (out_cols / 32) + (o >> 5)] = sc;
         } else {
             if (p.dst_f16) p.dst_f16[dr * p.ld_dst + o] = basalt::kernels::f16_from_f32(out_val);
             else p.dst[dr * p.ld_dst + o] = out_val;

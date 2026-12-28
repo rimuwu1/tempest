@@ -161,9 +161,15 @@ void products(const mx::BlobTable& t, const Dev& d, const int32_t* bounds, int64
     const int64_t blocks = mx::max_blocks(max_rows, t.n);
     mx::Product gu;
     gu.blobs = d.blobs; gu.w_rows = 2 * F; gu.w_cols = H; gu.n = t.n; gu.act = xa; gu.act_rows = tokens;
-    gu.bounds = bounds; gu.blk_off = d.blk; gu.blocks = blocks; gu.ids = src; gu.dst = hf; gu.ld_dst = F; gu.swiglu = true;
-    mx::run(gu, nullptr);
-    mx::quantize_range(hf, F, F, ha, rows_total, bounds, bounds + t.n, max_rows, nullptr);
+    gu.bounds = bounds; gu.blk_off = d.blk; gu.blocks = blocks; gu.ids = src; gu.swiglu = true;
+    if (hf) {
+        gu.dst = hf; gu.ld_dst = F;
+        mx::run(gu, nullptr);
+        mx::quantize_range(hf, F, F, ha, rows_total, bounds, bounds + t.n, max_rows, nullptr);
+    } else {
+        gu.dst_mx_act = ha; gu.dst_mx_rows = rows_total;
+        mx::run(gu, nullptr);
+    }
     mx::Product dn;
     dn.blobs = d.blobs; dn.w_off = kGu; dn.w_rows = H; dn.w_cols = F; dn.n = t.n; dn.act = ha; dn.act_rows = rows_total;
     dn.bounds = bounds; dn.blk_off = d.blk; dn.blocks = blocks; dn.dst = dm; dn.ld_dst = H;
@@ -195,7 +201,11 @@ int bench() {
             mx::BlobTable t;
             t.n = mx::kTableMax;
             for (int i = 0; i < t.n; ++i) t.blob[i] = w + (size_t) (e0 + i) * kBlob;
+#if defined(BASALT_BACKEND_HIP)
+            products(t, d, db + e0, P, xa, T, ds, nullptr, ha, P, dm);
+#else
             products(t, d, db + e0, P, xa, T, ds, hf, ha, P, dm);
+#endif
         }
     };
     layer();
@@ -359,6 +369,64 @@ int main(int argc, char** argv) {
                 derr, dm_touched,
                 d_ok ? "ok" : "FAIL");
     fails += !d_ok;
+
+#if defined(BASALT_BACKEND_HIP)
+    // fused gate/up + SwiGLU -> MXFP8: matches FP32 H + quantize_range, and down matches double
+    {
+        void* dha_f;
+        float* ddm_f;
+        ck(cudaMalloc(&dha_f, mx::act_bytes(rows_total, F)), "ha_f");
+        ck(cudaMalloc(&ddm_f, (size_t) rows_total * H * 4), "dm_f");
+        ck(cudaMemset(dha_f, 0x5A, mx::act_bytes(rows_total, F)), "ha_f0");
+        ck(cudaMemset(ddm_f, 0x7F, (size_t) rows_total * H * 4), "dm_f0");
+        products(t, d, dbounds, rows, dxa, tokens, dsrc, nullptr, dha_f, rows_total, ddm_f);
+        ck(cudaDeviceSynchronize(), "fused run");
+        std::vector<uint8_t> ha_f(mx::act_bytes(rows_total, F));
+        std::vector<float> dm_f((size_t) rows_total * H);
+        ck(cudaMemcpy(ha_f.data(), dha_f, ha_f.size(), cudaMemcpyDeviceToHost), "ha_f");
+        ck(cudaMemcpy(dm_f.data(), ddm_f, dm_f.size() * 4, cudaMemcpyDeviceToHost), "dm_f");
+        int bad_f = 0, touched_f = 0;
+        for (int r = 0; r < rows_total; ++r) {
+            const bool in = r >= row0 && r < bounds[n];
+            for (int b = 0; b < F / 32; ++b) {
+                const uint8_t* code_f = &ha_f[(size_t) r * F + b * 32];
+                const uint8_t s_f = ha_f[soff(rows_total, F) + (size_t) r * (F / 32) + b];
+                if (in) {
+                    const uint8_t* code_r = &ha[(size_t) r * F + b * 32];
+                    const uint8_t s_r = ha[soff(rows_total, F) + (size_t) r * (F / 32) + b];
+                    bad_f += s_f != s_r || std::memcmp(code_f, code_r, 32) != 0;
+                } else {
+                    touched_f += s_f != 0x5A || code_f[0] != 0x5A || code_f[31] != 0x5A;
+                }
+            }
+        }
+        double derr_f = 0;
+        int dm_touched_f = 0;
+        for (int j = 0; j < n; ++j) {
+            const uint8_t* w = hw.data() + (size_t) j * (kBlob + gap) + (j % 2) * 16 + kGu;
+            for (int r = bounds[j]; r < bounds[j + 1]; r += 2)
+                for (int c = 0; c < H; c += 5) {
+                    double mag = 0.0;
+                    const double ref = dot(&ha_f[(size_t) r * F], &ha_f[soff(rows_total, F) + (size_t) r * (F / 32)],
+                                           w + (size_t) c * (F / 128) * 132, F, &mag);
+                    const double bound = ulp_adds * mag + 1e-30;
+                    derr_f = std::max(derr_f, std::fabs(ref - dm_f[(size_t) r * H + c]) / bound);
+                }
+        }
+        for (int r = 0; r < rows_total; ++r) {
+            if (r >= row0 && r < bounds[n]) continue;
+            uint32_t u;
+            std::memcpy(&u, &dm_f[(size_t) r * H], 4);
+            dm_touched_f += u != sentinel;
+        }
+        const bool ok_f = bad_f == 0 && touched_f == 0 && derr_f <= 1.0 && dm_touched_f == 0;
+        std::printf("  fused SwiGLU->MXFP8: %d blocks differ, %d outside written, down max err %.3f  %s\n",
+                    bad_f, touched_f + dm_touched_f, derr_f, ok_f ? "ok" : "FAIL");
+        fails += !ok_f;
+        cudaFree(ddm_f);
+        cudaFree(dha_f);
+    }
+#endif
 
     // the same experts in two batches (3 + 2): bitwise the same rows
     {
