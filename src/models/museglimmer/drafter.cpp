@@ -2,6 +2,7 @@
 // rows, their commit to the session's rings, and a block's drafts.
 #include "models/museglimmer/drafter.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/session_internal.hpp"
@@ -140,10 +141,15 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         return {};
     }
     n = std::min(ds.pending, max_n);
+    const float cut = core::diagnostics().draft_conf_cut;
+    int kept = 0;
     for (int i = 0; i < n; ++i) {
-        ids[i] = ds.ids_h[i];
-        conf[i] = ds.conf_h[i];
+        if (cut > 0.0f && i > 0 && ds.conf_h[i] < cut) break;
+        ids[kept] = ds.ids_h[i];
+        conf[kept] = ds.conf_h[i];
+        ++kept;
     }
+    n = kept;
     ds.pending = 0;
     return {};
 }

@@ -68,6 +68,8 @@ public:
             o.spec_given = true;
         } else if (a == "--draft-log") {
             core::diagnostics().draft_log = args.next("--draft-log");
+        } else if (a == "--draft-conf-cut") {
+            core::diagnostics().draft_conf_cut = (float) std::atof(args.next("--draft-conf-cut"));
         } else {
             return false;
         }
@@ -86,6 +88,11 @@ public:
             return 2;
         }
         if (!o.spec_given) o.spec = block;
+        const float cut = core::diagnostics().draft_conf_cut;
+        if (!(cut >= 0.0f && cut < 1.0f)) {
+            basalt::log::error("basalt museglimmer", "--draft-conf-cut %g: must be in [0, 1)", (double) cut);
+            return 2;
+        }
         if (o.spec >= 2 && block == 0) {
             basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;
