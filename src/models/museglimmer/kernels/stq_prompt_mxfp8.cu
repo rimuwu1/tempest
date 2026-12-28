@@ -9,6 +9,9 @@
 
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#if defined(BASALT_BACKEND_HIP)
+#include "basalt/gpu/gfx11_wmma.hpp"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -968,6 +971,168 @@ __global__ void __launch_bounds__(256) stq_mxfp8_gemm_gfx12_kernel(const MxGemmA
     }
 #endif
 }
+
+// The same product on RDNA 3, whose matrix units take FP16: 128 tokens x 128 rows a block, 64 of K a step, 8 waves of 32 tokens x
+// 64 rows. E4M3 is exact in FP16, so the codes are unpacked on their way into shared memory; the scales lie there as floats, a
+// lane's eight tokens side by side. Each 32 of K sums from zero and is scaled into the FP32 total, as in the shared kernel.
+union G11Lds {
+    struct {
+        uint4 a[128][8], w[128][8];
+        float as[2][128], ws[2][128];
+    } k;
+    struct {
+        float out[32][128];   // the epilogue's tokens, a quarter of the block at a time
+        float fw[2][128];
+    } e;
+};
+
+#if defined(BASALT_HIP_GFX11)
+using g11_v16h = _Float16 __attribute__((ext_vector_type(16)));
+using g11_v8f = float __attribute__((ext_vector_type(8)));
+using g11_v2h = _Float16 __attribute__((ext_vector_type(2)));
+
+// two E4M3 codes in the high bytes of x's halves: read as FP16 they are the value times 2^-8, subnormals too
+__device__ __forceinline__ uint32_t g11_pair(uint32_t x) {
+    const uint32_t u = (x & 0x80008000u) | ((x >> 1) & 0x3F803F80u);
+    g11_v2h p;
+    __builtin_memcpy(&p, &u, 4);
+    p = p * (_Float16) 256.0f;
+    uint32_t r;
+    __builtin_memcpy(&r, &p, 4);
+    return r;
+}
+__device__ __forceinline__ uint4 g11_codes8(uint32_t x, uint32_t y) {
+    return make_uint4(g11_pair(__builtin_amdgcn_perm(0u, x, 0x010C000Cu)), g11_pair(__builtin_amdgcn_perm(0u, x, 0x030C020Cu)),
+                      g11_pair(__builtin_amdgcn_perm(0u, y, 0x010C000Cu)), g11_pair(__builtin_amdgcn_perm(0u, y, 0x030C020Cu)));
+}
+__device__ __forceinline__ g11_v16h g11_row(const uint4* row, int ks, int r) {   // rows are swizzled by 8 against bank conflicts
+    const uint4 v[2] = {row[(2 * ks) ^ (r & 7)], row[(2 * ks + 1) ^ (r & 7)]};
+    g11_v16h f;
+    __builtin_memcpy(&f, v, 32);
+    return f;
+}
+#endif
+
+__global__ void __launch_bounds__(256) stq_mxfp8_gemm_gfx11_kernel(const MxGemmArgs a) {
+#if defined(BASALT_HIP_GFX11)
+    alignas(16) __shared__ G11Lds sm;
+
+    const int tid = (int) threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    const int wm = wave >> 1, wn = wave & 1;   // 32 tokens, 64 rows
+    const int l16 = lane & 15, half = lane >> 4;
+
+    const int n_tiles = a.strip_rows / 128;
+    const int pid = (int) (blockIdx.y * gridDim.x + blockIdx.x), n_m = (int) gridDim.y;
+    const int m = pid / n_m / n_tiles, block_n = pid / n_m % n_tiles, block_m = pid % n_m;
+    const int ks_n = a.K >> 5;
+    const size_t w_row0 = (size_t) m * (size_t) a.strip_rows + (size_t) block_n * 128;
+    const uint8_t* ac = a.a_codes + (size_t) m * (size_t) a.M * (size_t) a.K;
+    const uint8_t* asc = a.a_scales + (size_t) m * (size_t) a.M * (size_t) ks_n;
+
+    // a thread's part of a step: 16 of K of rows la and la + 64, and one row's two scales
+    const int la = tid >> 2, sub = tid & 3, lb = la + 64;
+    const int s0 = (2 * sub) ^ (la & 7), s1 = (2 * sub + 1) ^ (la & 7);   // lb & 7 is la & 7
+    const uint8_t* pa0 = ac + (size_t) min(block_m * 128 + la, a.M - 1) * (size_t) a.K + sub * 16;
+    const uint8_t* pa1 = ac + (size_t) min(block_m * 128 + lb, a.M - 1) * (size_t) a.K + sub * 16;
+    const uint8_t* pw0 = a.w_codes + (w_row0 + (size_t) la) * (size_t) a.K + sub * 16;
+    const uint8_t* pw1 = pw0 + (size_t) 64 * (size_t) a.K;
+    const int sr = tid & 127;
+    const bool of_w = tid >= 128;
+    const uint8_t* ps = of_w ? a.w_scales + (w_row0 + (size_t) sr) * (size_t) ks_n
+                             : asc + (size_t) min(block_m * 128 + sr, a.M - 1) * (size_t) ks_n;
+    const int sat = of_w ? sr : (sr & ~15) | ((sr & 1) << 3) | ((sr & 15) >> 1);   // a tile's even tokens, then its odd ones
+
+    g11_v8f acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    uint4 a0, a1, w0, w1;
+    uint32_t sc;
+    const auto load = [&](int k) {
+        a0 = *reinterpret_cast<const uint4*>(pa0 + k), a1 = *reinterpret_cast<const uint4*>(pa1 + k);
+        w0 = *reinterpret_cast<const uint4*>(pw0 + k), w1 = *reinterpret_cast<const uint4*>(pw1 + k);
+        sc = *reinterpret_cast<const uint16_t*>(ps + (k >> 5));
+    };
+    load(0);
+#pragma unroll 1
+    for (int k = 0; k < a.K; k += 64) {
+        sm.k.a[la][s0] = g11_codes8(a0.x, a0.y), sm.k.a[la][s1] = g11_codes8(a0.z, a0.w);
+        sm.k.a[lb][s0] = g11_codes8(a1.x, a1.y), sm.k.a[lb][s1] = g11_codes8(a1.z, a1.w);
+        sm.k.w[la][s0] = g11_codes8(w0.x, w0.y), sm.k.w[la][s1] = g11_codes8(w0.z, w0.w);
+        sm.k.w[lb][s0] = g11_codes8(w1.x, w1.y), sm.k.w[lb][s1] = g11_codes8(w1.z, w1.w);
+        float(*to)[128] = of_w ? sm.k.ws : sm.k.as;
+        to[0][sat] = ue8m0_to_f32(sc & 0xFFu);
+        to[1][sat] = ue8m0_to_f32((sc >> 8) & 0xFFu);
+        __syncthreads();
+        if (k + 64 < a.K) load(k + 64);   // the next step's loads run beside this one's products
+        const int ma = wm * 32 + l16, wr = wn * 64 + l16;
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            g11_v8f d[2][4];
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) d[i][j] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int ks = 2 * b; ks < 2 * b + 2; ++ks) {
+                const g11_v16h x0 = g11_row(sm.k.a[ma], ks, ma), x1 = g11_row(sm.k.a[ma + 16], ks, ma + 16);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const g11_v16h y = g11_row(sm.k.w[wr + j * 16], ks, wr + j * 16);
+                    d[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x0, y, d[0][j]);
+                    d[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x1, y, d[1][j]);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            float sb[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sb[j] = sm.k.ws[b][wr + j * 16];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float4* sp = reinterpret_cast<const float4*>(&sm.k.as[b][wm * 32 + i * 16 + 8 * half]);
+                const float4 p0 = sp[0], p1 = sp[1];
+                const float sa[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) acc[i][j][r] = fmaf(d[i][j][r], sa[r] * sb[j], acc[i][j][r]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // the output's Hadamard-128 and svh, 32 tokens at a time
+    const int grp = tid >> 7, i128 = tid & 127;
+    const uint16_t* svh_m = m == 0 ? a.svh0 : a.svh1;
+    const float sv = svh_m ? __half2float(__ushort_as_half(svh_m[a.row0 + block_n * 128 + i128])) : 1.0f;
+    float* om = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y;
+    const int col_out = block_n * 128 + i128;
+#pragma unroll 1
+    for (int q = 0; q < 4; ++q) {
+        if (wm == q) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) sm.e.out[i * 16 + 2 * r + half][wn * 64 + j * 16 + l16] = acc[i][j][r];
+        }
+        __syncthreads();
+        const int base_t = block_m * 128 + q * 32;
+        const int lim = min(32, max(0, a.M - base_t));
+        for (int it = 0; it < (lim + 1) >> 1; ++it) {
+            const int lt = 2 * it + grp;
+            float v = sm.e.out[lt][i128];
+            if (svh_m) v = fwht128(v, sm.e.fw[grp], i128) * sv;
+            if (base_t + lt < a.M) om[(size_t) (base_t + lt) * (size_t) a.ld_y + (size_t) col_out] = v;
+        }
+        __syncthreads();
+    }
+#endif
+}
 #endif
 
 void launch_mx_gemm(const uint8_t* a_codes, const uint8_t* a_scales, const uint8_t* w_codes, const uint8_t* w_scales,
@@ -987,6 +1152,11 @@ void launch_mx_gemm(const uint8_t* a_codes, const uint8_t* a_scales, const uint8
         const dim3 grd12((unsigned) (n_mat * (strip_rows / 128)), (unsigned) ((M + 127) / 128));
         bk::launch_pdl(stq_mxfp8_gemm_gfx12_kernel, grd12, dim3(256), 0, st, a);
         check_cuda_mx("stq_mxfp8_gemm_gfx12");
+        return;
+    }
+    if (basalt::gpu::has_gfx11_wmma()) {   // an RDNA 3 card
+        bk::launch_pdl(stq_mxfp8_gemm_gfx11_kernel, grd, blk, 0, st, a);
+        check_cuda_mx("stq_mxfp8_gemm_gfx11");
         return;
     }
 #endif
