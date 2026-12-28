@@ -28,11 +28,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const int B = dg.block, E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     std::vector<int> act;
+    for (int i = 0; i < count; ++i) ss[i]->ds_->clear_offer();
     for (int i = 0; i < count; ++i) {
         Session& x = *ss[i];
         DraftState& ds = *x.ds_;
-        ds.pending = 0;
-        ds.tree_ready = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
@@ -50,6 +49,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         if (cudaStreamSynchronize(ss[act[a]]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
     cudaStreamWaitEvent(s, sh.draft_done, 0);
     const int per = std::max(1, std::min(sh.R / B, kernels::kWindowSegsMax));
+    const bool tree = count == 1 && !m_.cut().split();
+    std::vector<int> offered;   // each block's drafts, in act's order
     for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
         const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
         spec::dflash2::Seg seg[kernels::kWindowSegsMax];
@@ -73,7 +74,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const int i = act[a0 + (size_t) k];
             kd[k] = (int) std::min<int64_t>({(int64_t) B - 1, (int64_t) ss[i]->max_window() - 1, m_.context() - pos[i] - 1});
             if (count > 1) kd[k] = std::min(kd[k], n[i]);
-            h0[k + 1] = h0[k] + (count == 1 && !m_.cut().split() ? B - 1 : kd[k]);
+            h0[k + 1] = h0[k] + (tree ? B - 1 : kd[k]);
         }
         // the head and the selector over the drafts' rows only: a lone block's rows 1 .. B - 1 in place, a pass's gathered
         const int Rh = h0[S];
@@ -114,7 +115,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             Session& x = *ss[act[a0 + (size_t) k]];
             DraftState& ds = *x.ds_;
             const int64_t row = h0[k];   // the block's first draft row among the head's rows
-            if (count == 1 && !m_.cut().split()) {
+            if (tree) {
                 // spec::dflash2::draft_path's two steps (the path's walk over the selector's dots of every candidate pair,
                 // all computed first), the candidates' best-first tree for a solo window (tree_window) walked beside the
                 // path on the tree's stream (a batch window takes the path)
@@ -137,8 +138,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
-            ds.pending = kd[k];
-            if (count == 1 && !m_.cut().split()) ds.tree_ready = true;
+            offered.push_back(kd[k]);
         }
     }
     cudaEventRecord(sh.draft_done, s);
@@ -146,6 +146,11 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a]]->stream_, sh.draft_done, 0);
     std::string err;
     if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
+    for (size_t a = 0; a < act.size(); ++a) {   // the offers stand once every launch is known good
+        DraftState& ds = *ss[act[a]]->ds_;
+        ds.pending = offered[a];
+        ds.tree_ready = tree;
+    }
     return {};
 }
 

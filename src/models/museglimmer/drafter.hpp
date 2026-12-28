@@ -101,6 +101,19 @@ struct DraftState {
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
+
+    void clear_offer() {
+        pending = 0;
+        tree_ready = false;
+        tree_offered = 0;
+    }
+
+    void rewind(int64_t pos) {
+        end = std::min(end, pos);
+        from = std::min(from, end);
+        clear_offer();
+    }
+
     cudaStream_t tree_stream = nullptr;   ///< the tree's walk beside the path's
     cudaEvent_t tree_go = nullptr, tree_done = nullptr;
     ~DraftState() {
@@ -213,6 +226,7 @@ inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStr
 inline void note_commit(DraftState& ds, int64_t pos, int n) {
     if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
     ds.end = pos + n;
+    ds.clear_offer();
 }
 
 // Whether a block can reach rows pos .. pos + n - 1 of a read that goes on to `stop` before anything drafts.
