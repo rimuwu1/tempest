@@ -152,7 +152,11 @@ struct ggml_cuda_mmq_config {
         type(type), nthreads(nthreads), occupancy(occupancy), I(I), J(J), sram_layout(sram_layout), K_vram(K_vram), stream_k(stream_k), fallback(fallback) {}
 
     constexpr __device__ int rows_per_warp() const {
+#if defined(__HIPCC__) && (defined(BASALT_HIP_GFX11) || defined(BASALT_HIP_GFX12))
+        return J >= 64 && J % 32 == 0 ? 32 : 16;   // the WMMA kernels take J in steps of rows_per_warp
+#else
         return J >= 48 && J % 16 == 0 ? 32 : 16;
+#endif
     }
 };
 
@@ -292,6 +296,14 @@ template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
     switch (type) {
         case GGML_TYPE_Q2_0:
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_q2_0<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_q2_0<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
@@ -310,6 +322,14 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_Q5_0:
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_q5_0<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_q5_0<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
@@ -355,6 +375,14 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_IQ2_XXS:
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_iq2_xxs<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_iq2_xxs<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
@@ -370,26 +398,66 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_IQ3_XXS:
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_IQ3_S:
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_IQ4_XS:
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_iq4_xs<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_iq4_xs<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_IQ4_NL:
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_iq4_nl<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_iq4_nl<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_MXFP4:   // one float scale per 32 values: the IQ4_NL tile layout and dot
+#if defined(BASALT_MMQ_HIP_WMMA)
+            if constexpr (J % ((ggml_cuda_mmq_get_rows_per_warp(type, J, fallback) / 16) * 16) == 0) {
+                return ggml_cuda_mmq_util_funcs(
+                    ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_wmma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                    ggml_cuda_mmq_write_back_wmma<type, J, fallback>);
+            }
+#endif
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
