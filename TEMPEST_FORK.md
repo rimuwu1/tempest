@@ -7,12 +7,42 @@ Tempest (`rimuwu1/tempest`, branch `tempest/main`) fork policy, protected hot-pa
 - **No wholesale merges:** Never `git merge origin/main` or `basalt/main`. Surgical commit-scoped ports only.
 - **Per-batch gates:** Record baseline before each batch; preserve all RX 7600 spinlock/doorbell fixes and `BASALT_BACKEND_HIP` / Wave32 guards; build clean, pass unit/parity tests, and revert + blocklist any individual commit that regresses `gfx1201` by `> 0.5%`.
 
+## Upstream & Basalt Sync Triage Gate (4-Bucket Policy)
+Before cherry-picking or porting ANY commit from `upstream/main` or `basalt/main`, inspect `git show --stat --oneline <sha>` and classify it into exactly one tier:
+
+1. **Tier 0 — Auto-Skip (Do Not Port):**
+   - Any commit on the `TEMPEST_FORK.md` blocklist.
+   - Upstream metadata/noise: `docs/community/runs/*`, `release:` version bumps.
+   - Unreviewed UI/branding clashes in `launcher/` or `serve/web/` (Tempest owns the cyan UI reskin and launcher).
+
+2. **Tier 1 — Free Merge (Low-Drift Maintenance):**
+   - **Strict criteria (ALL must hold):**
+     1. **100% path-disjoint** from Tempest hot paths and shared core: touches **0 files** in `src/core/`, `include/basalt/core/`, `src/kernels/`, `src/dense/`, `src/models/qwen4exp/`, `src/models/museglimmer/`, `serve/service.py`, `serve/web/`, or `launcher/`.
+     2. Applies cleanly with 0 merge conflicts (`git cherry-pick`).
+   - **Required gate:** Clean `tempest.exe` build + `iq_multi_parity.exe` (0 failures). No full A/B benchmark required.
+
+3. **Tier 2A — Shared Core & Active-Model Hot-Path Audit:**
+   - Any commit touching `src/core/`, `include/basalt/core/`, `src/kernels/`, `src/dense/`, `src/models/qwen4exp/`, `src/models/museglimmer/`, or `serve/service.py`.
+   - **Required gate:**
+     1. Manual diff audit against protected hot paths (`6afbcf6` Windows HIP guards, `ea88fb3` `museglimmer` `prep_stq_kernel`, `2ce91d5` ADLX, `--kv-disk` / `StrideKV` / `q4_0` BF16 prefill).
+     2. Clean build + `iq_multi_parity.exe` + `gfx1201` before/after A/B benchmark (`17 * 23` -> `391`, both calibration markers `ORION-7392-LYRA` and `VEGA-5193-CYGNUS`).
+     3. Immediately revert and add to `TEMPEST_FORK.md` blocklist if `gfx1201` throughput regresses > 0.5% or parity/markers fail.
+
+4. **Tier 2B — CUDA Kernel -> RDNA4/HIP Translation:**
+   - Any commit touching CUDA-specific kernel files (`include/basalt/kernels/ptx_*.cuh`, `src/kernels/cuda/*`, or `#ifdef __CUDA_ARCH__` fast paths).
+   - **Required workflow:**
+     1. First verify the CUDA diff is cleanly `#ifdef __CUDA_ARCH__`-guarded and cherry-pick it if zero-conflict (maintains Basalt parity for CUDA builds and reduces future merge drift).
+     2. Next, evaluate whether an equivalent RDNA4 (`gfx1201`) HIP/intrinsic optimization exists (e.g., `gfx12` prefetch/temporal cache hints, LDS-spread stores, WMMA/perm intrinsics, BF16 vector ops).
+     3. If a `gfx1201` equivalent is viable, implement it as a separate Tempest commit and run the full Tier 2A A/B benchmark gate (`> 0.5%` regression = revert).
+
+### Reporting Rule
+For every sync run, output a compact 4-column triage table (`SHA | Tier | Files / Reason | Disposition`) before applying commits so no commit is ever merged blindly.
 ## Last Audited Hashes
 - **Date:** 2026-12-29
-- **`upstream/main` (`yassinsolim/caldera`):** `918086b3e`
-- **`basalt/main` (`jesdga95/basalt`):** `18fa5d9d3`
+- **`upstream/main` (`yassinsolim/caldera`):** `1a12bded6`
+- **`basalt/main` (`jesdga95/basalt`):** `f3f0a0d9d`
 - **`basalt/museglimmer-decode`:** `1fdd40b7ca6d1da0649002f146d527ed7f81284f`
-- **`tempest/main`:** `cdcd324d1` (Batch A: `kv_stream_warm_seed.cu` `#4992`, `StrideKV` `--kv-disk-stride`, on-demand disk-backed vision)
+- **`tempest/main`:** `b72bd3a24` (Batches G–J + follow-up delta sync; prior `fb77de616`)
 
 ## Protected Hot-Path Files (Intentional Divergences)
 - RX 7600 (`gfx1102`) Windows HIP non-cooperative spinlock & doorbell hardening (`6afbcf6`):
@@ -213,6 +243,8 @@ Nothing links `adapter_files`/`adapter_bank`, and no kernel call site exists, so
 - **Caldera `5a39e09`, `4966052`:** `-6.5%` Spec=32 regression.
 - **Caldera `d86a5ef`:** Wave32 INT8 WMMA MMQ prefill — `-32.3%` prefill regression on `gfx1201` (Batch 2A). Applies clean but blocklisted; no safe sub-hunk.
 - **Caldera `6651e24`:** Wave32 INT8 WMMA Q8_0 dense_sk/dense_tc decode — `code -5.8%` / `json30 -3.0%` regression on `gfx1201` (Batch 2A). Applies clean but blocklisted.
+- **Tempest Batch H (`q4_0` scalar `decode8_q4` in `qsa_prompt_attn_union_bf16`):** Regressed prefill `-3.0%` at `36,721` tok (`2,148.4 → 2,083.3 t/s`) and `-4.5%` at `240,177` tok (`2,488.9 → 2,376.7 t/s`), missed `ORION-7392-LYRA` on `36K spec=0`, and collapsed `240K` output to `'!!!!'`. Reverted cleanly; any retry must use pipelined `uint4` raw Q4_0 staging + fused `fwht256`/gate/`RowQ` epilogue.
+- **Basalt `305cce563` `gfx1201` equivalent (`__builtin_nontemporal_load` in `src/kernels/cuda/expert_tile.cuh::cp_async8`):** Regressed Qwen4 prefill `-5.2%` (`817` tok: `782.4 → 742.0`), `-5.9%` (`4,721` tok: `1,763.1 → 1,658.3`), and `-4.3%` (`36,721` tok: `2,148.4 → 2,055.7`) because RDNA4 L2/MALL reuses hot expert weight tiles across adjacent token tiles. Reverted cleanly.
 - **Caldera `6a4b452`:** RDNA4 decode VGPR-split/gr_stream16/q8_gemv pipelining — known-regression family and conflicts with HEAD `dense_sk.cu`/`fused_gr_body.inc` (Batch 2B tail).
 - **Caldera diffusion/TTS/ASR (`f199846`, `4078452`, `32d6ccb`, `30f3ed3`):** early CPU-matmul scaffolding, unwired `/v1/images/generations`.
 - **Non-target archs/models:** `gfx1030`, `gfx1151`, `mistral5`, `deepseek41`, `hy4flash`, `nemotron_h`, `gemma4`, `llama_qwen3`, 2-card peer split.
@@ -235,3 +267,18 @@ Nothing links `adapter_files`/`adapter_bank`, and no kernel call site exists, so
 | E (`--draft-conf-cut`) | `969053ddb` | **PORTED / PUSHED** | Opt-in `AdaFlash` linear draft tail cutoff (`0.0` default, exit `2` on invalid); tree mode (`conf=2.0`) unaffected (`185.0–185.2` dec) |
 | E (`8d0f5a86a`, `a19a65b07`) | — | DEFERRED | Conflicted in `stq_prompt_mxfp8.cu` / `stq_dense_ws.cu`; separate STQ microbenchmark PR |
 | F (`k8v5` / `KVQSA`) | — | DEFERRED | `Muse-Glimmer` already ships `nvfp4` (`0.56 B/elem` < `k8v5` `0.91 B/elem`); separate branch with KLD harness if pursued |
+
+## Batches G–J & Follow-Up Delta Sync (2026-12-29)
+Baseline: `fb77de616` (`upstream/main` `918086b3e`, `basalt/main` `18fa5d9d3`). Audited remotes: `upstream/main` `1a12bded6`, `basalt/main` `f3f0a0d9d`.
+
+| Batch | Commit(s) | Status | Result / Reason |
+| --- | --- | --- | --- |
+| G (ports + `#5204`) | `4252d6e52` | **PORTED / PUSHED** | Clean cherry-picks `189eb02f7`, `56db62367`, `9b80228bd`, `730821a34`, `504ecbf25` + adapted `c73c7bd7a` (`#5204`: `u_gu`→`mlp_`, `dact_`→`qp_at`). `iq_multi_parity.exe`: `0 failures`. Glimmer `ctx=65536`: `510.3 / 185.9` coding (`228/585`), `1,457.6 / 135.4` 16K (`206/730`), `391` + 2/2 PASS. Glimmer `ctx=131072`: requirement `2,282 → 2,252 MiB` (`-30 MiB`; still refused — only `2,104 MiB` free under desktop VRAM). Skipped conflicted `basalt/main` commits: `08a31a032`, `b5d84a548`, `ccda73a01`, `9d37de7a9` |
+| G (`4761e13f3`) | `1b70ea33f` | **PORTED / PUSHED** | CPU `0.6` prefill share on HIP (`q4_0 --kv-disk`, Ryzen 5 7500F): `817` tok `697.6 → 782.4` pp (`+12.2%`), `4,721` tok `1,746.7 → 1,763.1` pp (`+0.9%`) / `170.2 → 176.5` dec (`+3.7%`), `36,721` tok `2,147.4 → 2,148.4` pp (`+0.05%`), `391` + 2/2 PASS |
+| H (`q4_0` union) | — | **REVERTED / BLOCKLISTED** | Scalar `decode8_q4` ungated union + `split_d_kernel` `kSharedKV`: `36K` pp `2,148.4 → 2,083.3` (`-3.0%`), `240K` pp `2,488.9 → 2,376.7` (`-4.5%`), `36K spec=0` `ORION`→`EUREKA`, `240K` collapsed to `'!!!!'` |
+| I-1 (`8d0f5a86a`) | `1659bf1a9` | **PORTED / PUSHED** | RDNA4 `128×128×64` 18 KiB bank-swizzled STQ prompt GEMM (`stq_prompt_mxfp8.cu`, gated `M > 64`): Glimmer 16K pp `1,457.6 → 1,681.4 t/s` (`+15.4%`), `391` + 2/2 PASS |
+| I-2 (`a19a65b07`) | `0f39aff9b` | **PORTED / PUSHED** | Branchless `RawWord` prefetch + merged `sm.apack` preserving `AHEAD` loop: Glimmer coding `499.9 / 185.0` (`228/585`), 16K `1,686.1 / 134.7` (`206/729`, `+15.7%` pp vs G), `391` + 2/2 PASS |
+| I-3 (`--draft-conf-cut`) | `2d3ab19e9` | **PORTED / PUSHED** | Wired opt-in cutoff into `DraftTree::edge_p[32]` (`drafter.cpp`, default `0.0`): `0.0` `184.2/134.9`, `0.15` `177.0/124.9` (`-3.9%/-7.4%`), `0.25` `176.6/128.8` (`-4.1%/-4.5%`), `0.40` `171.0/117.1` (`-7.2%/-13.2%`). Keep `0.0` default |
+| J (`StrideKV` sweep) | (verify only) | **VERIFIED** | `q4_0 --kv-disk --kv-resident 20480` @ `256K` (`spec=8`): `36K` (`1,170.05 MiB`) `s=1` `2,079.9 / 136.0` (2/2), `s=2` `2,091.1 / 140.8` (`ORION`→`EUREKA`), `s=4` `2,066.4 / 147.7` (2/2). Filled `240,177` tok (`1,269.39 MiB`): `s=1` `2,457.3 / 102.2` (`60.3%`, 2/2), `s=2` `2,456.1 / 123.1` (`+20.5%`, `64.2%`, 2/2), `s=4` `2,387.6 / 121.6` (`+19.0%`, `60.0%`, 2/2) |
+| Delta Sync (Tier 1) | `b72bd3a24` | **PORTED / PUSHED** | Clean cherry-picks `40214788d` (`src/models/mistral5/session_internal.hpp`) and `48820aea0` (`docs/changelog/0.3.3.md`) only (`+4/-1`). *Note: `b72bd3a24`'s commit message erroneously mentions `334d275f0`/`de798d814`, which failed `git apply --3way` (`exit=1`) and are **not** present in the commit.* Skipped conflicted Tier 1/2A: `5f76331ab`, `c5f370314`, `5af0a2f77`, `3213d0a60`, `1d2ec6b4b`, `334d275f0`, `de798d814`, `18c4c5c94` |
+| Delta Sync (Tier 2B) | `305cce563` | **REVERTED / BLOCKLISTED** | Upstream CUDA `ptx_async.cuh`/`expert_tile.cuh` conflicted; `gfx1201` `__builtin_nontemporal_load` translation in `expert_tile.cuh::cp_async8` regressed prefill `-5.2%` (`817`), `-5.9%` (`4,721`), `-4.3%` (`36,721`). Reverted and rebuilt `bin/tempest.exe` cleanly |
