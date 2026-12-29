@@ -63,7 +63,9 @@ pub struct ModelDefaults {
     pub extra_args: Vec<String>,
 }
 
-fn default_pass_budget() -> bool { true }
+fn default_pass_budget() -> bool {
+    true
+}
 
 impl Default for ModelDefaults {
     fn default() -> Self {
@@ -131,7 +133,10 @@ pub fn default_model_defaults() -> BTreeMap<String, ModelDefaults> {
             vision: "dynamic".into(),
             spec: 16,
             pass_budget: false,
-            env: BTreeMap::from([("BASALT_DXGI_BUDGET".into(), "0".into()), ("BASALT_KRATER_MOE".into(), "0".into())]),
+            env: BTreeMap::from([
+                ("BASALT_DXGI_BUDGET".into(), "0".into()),
+                ("BASALT_KRATER_MOE".into(), "0".into()),
+            ]),
             extra_args: Vec::new(),
         },
     );
@@ -152,10 +157,13 @@ impl Default for TempestSettings {
 
 impl TempestSettings {
     pub fn defaults_for(&self, model_id: &str, fallback_spec: u32) -> ModelDefaults {
-        self.model_defaults.get(model_id).cloned().unwrap_or(ModelDefaults {
-            spec: fallback_spec,
-            ..ModelDefaults::default()
-        })
+        self.model_defaults
+            .get(model_id)
+            .cloned()
+            .unwrap_or(ModelDefaults {
+                spec: fallback_spec,
+                ..ModelDefaults::default()
+            })
     }
 
     pub fn idle_label(&self) -> String {
@@ -322,13 +330,42 @@ mod tests {
     fn default_model_defaults_match_ps1_contracts() {
         let m = default_model_defaults();
         let q = &m["qwen4-35b-a3b"];
-        assert_eq!((q.ctx.as_str(), q.kv.as_str(), q.budget.as_str(), q.vision.as_str(), q.spec, q.pass_budget), ("256K", "nvfp4", "10", "dynamic", 8, true));
-        assert_eq!(q.env.get("BASALT_KRATER_MOE").map(String::as_str), Some("1"));
+        assert_eq!(
+            (
+                q.ctx.as_str(),
+                q.kv.as_str(),
+                q.budget.as_str(),
+                q.vision.as_str(),
+                q.spec,
+                q.pass_budget
+            ),
+            ("256K", "nvfp4", "10", "dynamic", 8, true)
+        );
+        assert_eq!(
+            q.env.get("BASALT_KRATER_MOE").map(String::as_str),
+            Some("1")
+        );
         assert!(q.extra_args.is_empty());
         let g = &m["muse-glimmer-1.5-30b"];
-        assert_eq!((g.ctx.as_str(), g.kv.as_str(), g.budget.as_str(), g.vision.as_str(), g.spec, g.pass_budget), ("256K", "nvfp4", "10", "dynamic", 16, false));
-        assert_eq!(g.env.get("BASALT_DXGI_BUDGET").map(String::as_str), Some("0"));
-        assert_eq!(g.env.get("BASALT_KRATER_MOE").map(String::as_str), Some("0"));
+        assert_eq!(
+            (
+                g.ctx.as_str(),
+                g.kv.as_str(),
+                g.budget.as_str(),
+                g.vision.as_str(),
+                g.spec,
+                g.pass_budget
+            ),
+            ("256K", "nvfp4", "10", "dynamic", 16, false)
+        );
+        assert_eq!(
+            g.env.get("BASALT_DXGI_BUDGET").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            g.env.get("BASALT_KRATER_MOE").map(String::as_str),
+            Some("0")
+        );
         assert!(g.extra_args.is_empty());
     }
 

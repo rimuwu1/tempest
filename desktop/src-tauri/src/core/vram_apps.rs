@@ -38,8 +38,18 @@ pub struct CloseResult {
 }
 
 const CRITICAL_NAMES: &[&str] = &[
-    "csrss", "wininit", "winlogon", "system", "lsass", "services",
-    "smss", "tempest", "basalt", "strata", "strata-glimmer", "llama-server",
+    "csrss",
+    "wininit",
+    "winlogon",
+    "system",
+    "lsass",
+    "services",
+    "smss",
+    "tempest",
+    "basalt",
+    "strata",
+    "strata-glimmer",
+    "llama-server",
 ];
 
 const ADMIN_RESTARTABLE_NAMES: &[&str] = &["dwm", "amdrsserv", "explorer", "radeonsoftware"];
@@ -57,7 +67,10 @@ pub fn classify_process(name: &str) -> ProcTier {
 
 pub fn admin_reset_command(proc_item: &VramProcess) -> String {
     if proc_item.name.eq_ignore_ascii_case("explorer") {
-        format!("Stop-Process -Id {} -Force; Start-Process explorer", proc_item.pid)
+        format!(
+            "Stop-Process -Id {} -Force; Start-Process explorer",
+            proc_item.pid
+        )
     } else {
         format!("Stop-Process -Id {} -Force", proc_item.pid)
     }

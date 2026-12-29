@@ -42,7 +42,12 @@ fn atomic_write_with_backup(path: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn patch_opencode_json(raw: &str, model_id: &str, context_len: u64, base_url: &str) -> Result<(String, String), String> {
+pub fn patch_opencode_json(
+    raw: &str,
+    model_id: &str,
+    context_len: u64,
+    base_url: &str,
+) -> Result<(String, String), String> {
     let mut doc: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid JSON: {e}"))?;
     let mut touched = Vec::new();
 
@@ -60,7 +65,9 @@ pub fn patch_opencode_json(raw: &str, model_id: &str, context_len: u64, base_url
                             .or_insert_with(|| Value::Object(serde_json::Map::new()));
                         if let Some(lo) = limit.as_object_mut() {
                             lo.insert("context".into(), Value::Number(context_len.into()));
-                            touched.push(format!("{root_key}.local.models.{model_id}.limit.context={context_len}"));
+                            touched.push(format!(
+                                "{root_key}.local.models.{model_id}.limit.context={context_len}"
+                            ));
                         }
                     }
                 }
@@ -75,7 +82,12 @@ pub fn patch_opencode_json(raw: &str, model_id: &str, context_len: u64, base_url
     Ok((out, touched.join(", ")))
 }
 
-pub fn patch_pi_models_json(raw: &str, model_id: &str, context_len: u64, base_url: &str) -> Result<(String, String), String> {
+pub fn patch_pi_models_json(
+    raw: &str,
+    model_id: &str,
+    context_len: u64,
+    base_url: &str,
+) -> Result<(String, String), String> {
     let mut doc: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid JSON: {e}"))?;
     let mut touched = Vec::new();
 
@@ -84,7 +96,12 @@ pub fn patch_pi_models_json(raw: &str, model_id: &str, context_len: u64, base_ur
             let is_local_url = pval
                 .get("baseUrl")
                 .and_then(|v| v.as_str())
-                .map(|s| s.contains("127.0.0.1:11434") || s.contains("localhost:11434") || s.contains("127.0.0.1:11435") || s.contains("localhost:11435"))
+                .map(|s| {
+                    s.contains("127.0.0.1:11434")
+                        || s.contains("localhost:11434")
+                        || s.contains("127.0.0.1:11435")
+                        || s.contains("localhost:11435")
+                })
                 .unwrap_or(false);
             if !is_local_url && pname != "local" && pname != "tempest" && pname != "rustingstrata" {
                 continue;
@@ -97,7 +114,9 @@ pub fn patch_pi_models_json(raw: &str, model_id: &str, context_len: u64, base_ur
                     if m.get("id").and_then(|v| v.as_str()) == Some(model_id) {
                         if let Some(mo) = m.as_object_mut() {
                             mo.insert("contextWindow".into(), Value::Number(context_len.into()));
-                            touched.push(format!("providers.{pname}.{model_id}.contextWindow={context_len}"));
+                            touched.push(format!(
+                                "providers.{pname}.{model_id}.contextWindow={context_len}"
+                            ));
                         }
                     }
                 }
@@ -203,11 +222,22 @@ mod tests {
                 "other": { "keep": true }
             }
         }"#;
-        let (out, _msg) = patch_opencode_json(sample, "qwen4-35b-a3b", 262144, "http://127.0.0.1:11434/v1").unwrap();
+        let (out, _msg) =
+            patch_opencode_json(sample, "qwen4-35b-a3b", 262144, "http://127.0.0.1:11434/v1")
+                .unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["providers"]["local"]["models"]["qwen4-35b-a3b"]["limit"]["context"], 262144);
-        assert_eq!(v["providers"]["local"]["models"]["qwen4-35b-a3b"]["limit"]["output"], 8192);
-        assert_eq!(v["providers"]["local"]["settings"]["baseURL"], "http://127.0.0.1:11434/v1");
+        assert_eq!(
+            v["providers"]["local"]["models"]["qwen4-35b-a3b"]["limit"]["context"],
+            262144
+        );
+        assert_eq!(
+            v["providers"]["local"]["models"]["qwen4-35b-a3b"]["limit"]["output"],
+            8192
+        );
+        assert_eq!(
+            v["providers"]["local"]["settings"]["baseURL"],
+            "http://127.0.0.1:11434/v1"
+        );
         assert_eq!(v["providers"]["other"]["keep"], true);
     }
 
@@ -224,9 +254,21 @@ mod tests {
                 }
             }
         }"#;
-        let (out, _msg) = patch_pi_models_json(sample, "muse-glimmer-1.5-30b", 262144, "http://127.0.0.1:11434/v1").unwrap();
+        let (out, _msg) = patch_pi_models_json(
+            sample,
+            "muse-glimmer-1.5-30b",
+            262144,
+            "http://127.0.0.1:11434/v1",
+        )
+        .unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["providers"]["rustingstrata"]["models"][1]["contextWindow"], 262144);
-        assert_eq!(v["providers"]["rustingstrata"]["models"][0]["contextWindow"], 131072);
+        assert_eq!(
+            v["providers"]["rustingstrata"]["models"][1]["contextWindow"],
+            262144
+        );
+        assert_eq!(
+            v["providers"]["rustingstrata"]["models"][0]["contextWindow"],
+            131072
+        );
     }
 }

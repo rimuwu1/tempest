@@ -264,7 +264,12 @@ mod win32 {
         }
     }
 
-    unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult {
+    unsafe extern "system" fn wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: Wparam,
+        lparam: Lparam,
+    ) -> Lresult {
         match msg {
             WM_TRAYICON => {
                 let ev = (lparam & 0xFFFF) as u32;
@@ -348,6 +353,7 @@ mod win32 {
             }
 
             // Load embedded icon ID 1 (`assets/tempest.rc`), falling back to default app icon.
+            #[allow(clippy::manual_dangling_ptr)]
             let mut hicon = LoadIconW(hinst, 1usize as *const u16);
             if hicon.is_null() {
                 hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16);

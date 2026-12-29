@@ -204,7 +204,8 @@ pub fn parse_metrics_value(v: &Value) -> TelemetrySnapshot {
     }
 
     if snap.expert_hit_pct.is_none() && snap.expert_total > 0 {
-        let pct = (snap.expert_slots.min(snap.expert_total) as f64 / snap.expert_total as f64) * 100.0;
+        let pct =
+            (snap.expert_slots.min(snap.expert_total) as f64 / snap.expert_total as f64) * 100.0;
         snap.expert_hit_pct = Some(pct);
     }
 
@@ -217,7 +218,10 @@ pub fn parse_metrics_value(v: &Value) -> TelemetrySnapshot {
                 } else {
                     s["state"].as_str().unwrap_or("idle").into()
                 },
-                context_used: s["n_past"].as_u64().or_else(|| s["tokens"].as_u64()).unwrap_or(0),
+                context_used: s["n_past"]
+                    .as_u64()
+                    .or_else(|| s["tokens"].as_u64())
+                    .unwrap_or(0),
                 context_max: snap.max_context,
                 tok_s: s["tok_s"].as_f64().unwrap_or(0.0),
             });

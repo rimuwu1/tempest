@@ -85,7 +85,11 @@ pub fn scan_installed_models(dirs_to_scan: &[PathBuf]) -> Vec<InstalledModel> {
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             if ext != "basalt" && ext != "caldera" && ext != "gguf" {
                 continue;
             }
@@ -95,11 +99,29 @@ pub fn scan_installed_models(dirs_to_scan: &[PathBuf]) -> Vec<InstalledModel> {
             let file_name = entry.file_name().to_string_lossy().to_string();
             let lower = file_name.to_ascii_lowercase();
             let (id, display_name, cfg_name, port, default_spec) = if lower.contains("qwen4") {
-                ("qwen4-35b-a3b", "Swift-Qwen4-35B-A3B NVFP4", Some("swift-nvfp4.json"), 11435, 8)
+                (
+                    "qwen4-35b-a3b",
+                    "Swift-Qwen4-35B-A3B NVFP4",
+                    Some("swift-nvfp4.json"),
+                    11435,
+                    8,
+                )
             } else if lower.contains("glimmer") && lower.contains("unbound") {
-                ("muse-glimmer-1.5-30b", "Muse-Glimmer 1.5 30B (Unbound STQ-3.00)", Some("glimmer-unbound-stq30.json"), 11436, 16)
+                (
+                    "muse-glimmer-1.5-30b",
+                    "Muse-Glimmer 1.5 30B (Unbound STQ-3.00)",
+                    Some("glimmer-unbound-stq30.json"),
+                    11436,
+                    16,
+                )
             } else if lower.contains("glimmer") {
-                ("muse-glimmer-1.5-30b", "Muse-Glimmer 1.5 30B (Base STQ-3.00)", Some("glimmer-stq30.json"), 11436, 16)
+                (
+                    "muse-glimmer-1.5-30b",
+                    "Muse-Glimmer 1.5 30B (Base STQ-3.00)",
+                    Some("glimmer-stq30.json"),
+                    11436,
+                    16,
+                )
             } else {
                 ("local-model", file_name.as_str(), None, 11435, 8)
             };
@@ -143,7 +165,7 @@ mod tests {
         std::fs::write(dir.join("Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera"), b"y").unwrap();
         std::fs::write(dir.join("ignore.txt"), b"z").unwrap();
 
-        let found = scan_installed_models(&[dir.clone()]);
+        let found = scan_installed_models(std::slice::from_ref(&dir));
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(found.len(), 2);

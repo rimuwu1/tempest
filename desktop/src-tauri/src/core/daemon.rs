@@ -206,7 +206,10 @@ impl DaemonHandle {
                 g.phase = DaemonPhase::Ready;
                 g.last_activity = Instant::now();
                 if g.child.is_none() {
-                    g.last_event = format!("Attached to running {} on :{}", g.recipe.model_name, target_port);
+                    g.last_event = format!(
+                        "Attached to running {} on :{}",
+                        g.recipe.model_name, target_port
+                    );
                 }
             }
             return Ok(());
@@ -243,16 +246,21 @@ impl DaemonHandle {
 
             // One GPU holds one engine: stop any competing or stale engine on EITHER port
             // before spawning so two 30B+ models never coexist and spill to SSD.
-            let any_port_busy = port_in_use(target_port)
-                || port_in_use(QWEN_PORT)
-                || port_in_use(GLIMMER_PORT);
+            let any_port_busy =
+                port_in_use(target_port) || port_in_use(QWEN_PORT) || port_in_use(GLIMMER_PORT);
             if any_port_busy {
                 if let Ok(mut g) = self.inner.lock() {
-                    g.last_event = format!("Stopping previous/stale engine before waking {}…", r.model_name);
+                    g.last_event = format!(
+                        "Stopping previous/stale engine before waking {}…",
+                        r.model_name
+                    );
                 }
                 win_proc::stop_engine_processes();
                 for _ in 0..20 {
-                    if !port_in_use(QWEN_PORT) && !port_in_use(GLIMMER_PORT) && !port_in_use(target_port) {
+                    if !port_in_use(QWEN_PORT)
+                        && !port_in_use(GLIMMER_PORT)
+                        && !port_in_use(target_port)
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -303,15 +311,14 @@ impl DaemonHandle {
                         );
                         g.recipe.clone()
                     };
-                    let spill_note = tokio::task::spawn_blocking(move || check_vram_spill(&recipe_for_spill))
-                        .await
-                        .ok()
-                        .flatten();
+                    let spill_note =
+                        tokio::task::spawn_blocking(move || check_vram_spill(&recipe_for_spill))
+                            .await
+                            .ok()
+                            .flatten();
                     if let Ok(mut g) = self.inner.lock() {
                         if g.phase == DaemonPhase::Ready {
-                            let suffix = spill_note
-                                .map(|s| format!(" · {s}"))
-                                .unwrap_or_default();
+                            let suffix = spill_note.map(|s| format!(" · {s}")).unwrap_or_default();
                             g.last_event = format!(
                                 "{} ready on :{}{}",
                                 g.recipe.model_name, target_port, suffix
@@ -513,13 +520,22 @@ fn maybe_write_ctx_override_config(base_cfg: &str, ctx_tokens: u64) -> String {
 fn format_headroom_note(free_ram_gib: f64, other_vram_mib: f64, budget_gib: f64) -> String {
     let mut warns = Vec::new();
     if other_vram_mib >= 3072.0 {
-        warns.push(format!("VRAM tight: {:.1} GiB used by other apps", other_vram_mib / 1024.0));
+        warns.push(format!(
+            "VRAM tight: {:.1} GiB used by other apps",
+            other_vram_mib / 1024.0
+        ));
     }
     if free_ram_gib < budget_gib + 3.5 {
-        warns.push(format!("RAM tight: {free_ram_gib:.1} GiB free (want ~{:.1} GiB)", budget_gib + 3.5));
+        warns.push(format!(
+            "RAM tight: {free_ram_gib:.1} GiB free (want ~{:.1} GiB)",
+            budget_gib + 3.5
+        ));
     }
     if warns.is_empty() {
-        format!("headroom OK: {free_ram_gib:.1} GiB RAM free, {:.1} GiB other VRAM", other_vram_mib / 1024.0)
+        format!(
+            "headroom OK: {free_ram_gib:.1} GiB RAM free, {:.1} GiB other VRAM",
+            other_vram_mib / 1024.0
+        )
     } else {
         warns.join(" · ")
     }
@@ -531,9 +547,15 @@ fn format_spill_note(model_id: &str, over_mib: f64, eng_shared_mib: f64) -> Opti
     // Only warn on actual WDDM dedicated VRAM overcommit across the adapter.
     // MoE models (like Qwen4 35B) intentionally place 8-12+ GiB of experts in system RAM.
     if over_mib >= warn_over {
-        Some(format!("VRAM SPILL ~{:.2} GiB overcommitted (close GPU apps)", over_mib / 1024.0))
+        Some(format!(
+            "VRAM SPILL ~{:.2} GiB overcommitted (close GPU apps)",
+            over_mib / 1024.0
+        ))
     } else if eng_shared_mib > 0.0 {
-        Some(format!("VRAM OK (~{:.2} GiB in RAM tier)", eng_shared_mib / 1024.0))
+        Some(format!(
+            "VRAM OK (~{:.2} GiB in RAM tier)",
+            eng_shared_mib / 1024.0
+        ))
     } else {
         None
     }
@@ -573,7 +595,11 @@ fn build_serve_args(recipe: &LaunchRecipe, port: u16, effective_cfg: Option<&str
         "503".into(),
     ]);
     if recipe.vision_mode != "off" {
-        let vis = if recipe.vision_mode == "cpu" { "cpu" } else { "dynamic" };
+        let vis = if recipe.vision_mode == "cpu" {
+            "cpu"
+        } else {
+            "dynamic"
+        };
         args.extend(["--vision".into(), vis.into(), "--media-cache".into()]);
     }
     args.extend([
@@ -584,15 +610,24 @@ fn build_serve_args(recipe: &LaunchRecipe, port: u16, effective_cfg: Option<&str
         recipe.spec_tokens.to_string(),
     ]);
     if recipe.pass_budget && !recipe.budget_gib.trim().is_empty() {
-        args.extend(["--resident-budget-gib".into(), recipe.budget_gib.trim().into()]);
+        args.extend([
+            "--resident-budget-gib".into(),
+            recipe.budget_gib.trim().into(),
+        ]);
     }
     args.extend(recipe.extra_args.iter().cloned());
     args
 }
 
 fn resolve_backend_env(recipe: &LaunchRecipe) -> Vec<(String, String)> {
-    if recipe.backend_style == "llamacpp" { return Vec::new(); }
-    recipe.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    if recipe.backend_style == "llamacpp" {
+        return Vec::new();
+    }
+    recipe
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 fn check_memory_headroom(recipe: &LaunchRecipe) -> Option<String> {
@@ -792,7 +827,14 @@ fn dedupe_models_for_api(catalog: &[LaunchRecipe]) -> Vec<serde_json::Value> {
     out
 }
 
-pub fn apply_cli_overrides(recipe: &mut LaunchRecipe, ctx: Option<&str>, kv: Option<&str>, budget: Option<&str>, vision: Option<&str>, spec: Option<u32>) {
+pub fn apply_cli_overrides(
+    recipe: &mut LaunchRecipe,
+    ctx: Option<&str>,
+    kv: Option<&str>,
+    budget: Option<&str>,
+    vision: Option<&str>,
+    spec: Option<u32>,
+) {
     if let Some(c) = ctx {
         let t = c.trim().to_ascii_uppercase();
         if let Some(num) = t.strip_suffix('K') {
@@ -830,7 +872,10 @@ pub fn notify_existing_instance(cli: &crate::settings::CliArgs) -> bool {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    if stream.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").is_err() {
+    if stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
         return false;
     }
     let mut resp = String::new();
@@ -870,7 +915,11 @@ fn should_wake_for_request(method: &str, path: &str) -> bool {
     let clean = path.split('?').next().unwrap_or(path);
     matches!(
         clean,
-        "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/chat/completions"
+        "/v1/chat/completions"
+            | "/v1/completions"
+            | "/v1/responses"
+            | "/v1/messages"
+            | "/chat/completions"
     )
 }
 
@@ -879,7 +928,11 @@ fn extract_json_model(body: &[u8]) -> Option<String> {
     val.get("model")?.as_str().map(|s| s.to_string())
 }
 
-fn find_recipe_for_model(catalog: &[LaunchRecipe], fallback: &LaunchRecipe, model: Option<&str>) -> LaunchRecipe {
+fn find_recipe_for_model(
+    catalog: &[LaunchRecipe],
+    fallback: &LaunchRecipe,
+    model: Option<&str>,
+) -> LaunchRecipe {
     if let Some(m) = model {
         let lower = m.to_ascii_lowercase();
         if let Some(hit) = catalog.iter().find(|r| {
@@ -910,20 +963,28 @@ fn parse_request_line_and_length(head: &str) -> (String, String, usize) {
     (method, path, content_length)
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> io::Result<(Vec<u8>, Vec<u8>, String, String)> {
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> io::Result<(Vec<u8>, Vec<u8>, String, String)> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "client closed"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "client closed",
+            ));
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
         if buf.len() > 64 * 1024 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "headers too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "headers too large",
+            ));
         }
     };
     let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
@@ -940,7 +1001,12 @@ async fn read_http_request(stream: &mut TcpStream) -> io::Result<(Vec<u8>, Vec<u
     Ok((head, body, method, path))
 }
 
-async fn send_json_response(stream: &mut TcpStream, status: u16, reason: &str, value: serde_json::Value) {
+async fn send_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    value: serde_json::Value,
+) {
     let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
     let resp = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -964,7 +1030,8 @@ async fn run_proxy_loop(handle: DaemonHandle) {
         Err(e) => {
             if let Ok(mut g) = handle.inner.lock() {
                 g.proxy_bound = false;
-                g.last_event = format!("Port {PUBLIC_PROXY_PORT} already in use ({e}) — monitoring directly");
+                g.last_event =
+                    format!("Port {PUBLIC_PROXY_PORT} already in use ({e}) — monitoring directly");
             }
             return;
         }
@@ -1028,7 +1095,13 @@ async fn run_proxy_loop(handle: DaemonHandle) {
                 if let Ok(mut g) = h.inner.lock() {
                     g.show_requested = true;
                 }
-                send_json_response(&mut client_stream, 200, "OK", serde_json::json!({ "ok": true })).await;
+                send_json_response(
+                    &mut client_stream,
+                    200,
+                    "OK",
+                    serde_json::json!({ "ok": true }),
+                )
+                .await;
                 return;
             }
 
@@ -1050,7 +1123,8 @@ async fn run_proxy_loop(handle: DaemonHandle) {
                 );
                 let need_switch = {
                     let g = h.inner.lock().unwrap();
-                    g.phase == DaemonPhase::Ready && g.recipe.backend_port != target_recipe.backend_port
+                    g.phase == DaemonPhase::Ready
+                        && g.recipe.backend_port != target_recipe.backend_port
                 };
                 if need_switch {
                     h.unload_now("switching model").await;
@@ -1060,7 +1134,13 @@ async fn run_proxy_loop(handle: DaemonHandle) {
                 tokio::spawn(async move {
                     let _ = h_bg.ensure_ready().await;
                 });
-                send_json_response(&mut client_stream, 200, "OK", serde_json::json!({ "ok": true })).await;
+                send_json_response(
+                    &mut client_stream,
+                    200,
+                    "OK",
+                    serde_json::json!({ "ok": true }),
+                )
+                .await;
                 return;
             }
 
@@ -1208,9 +1288,24 @@ mod tests {
 
     #[test]
     fn dedupes_models_list_by_id() {
-        let g1 = LaunchRecipe { model_id: "muse-glimmer-1.5-30b".into(), model_name: "Base".into(), backend_port: GLIMMER_PORT, ..Default::default() };
-        let g2 = LaunchRecipe { model_id: "muse-glimmer-1.5-30b".into(), model_name: "Unbound".into(), backend_port: GLIMMER_PORT, ..Default::default() };
-        let q = LaunchRecipe { model_id: "qwen4-35b-a3b".into(), model_name: "Qwen".into(), backend_port: QWEN_PORT, ..Default::default() };
+        let g1 = LaunchRecipe {
+            model_id: "muse-glimmer-1.5-30b".into(),
+            model_name: "Base".into(),
+            backend_port: GLIMMER_PORT,
+            ..Default::default()
+        };
+        let g2 = LaunchRecipe {
+            model_id: "muse-glimmer-1.5-30b".into(),
+            model_name: "Unbound".into(),
+            backend_port: GLIMMER_PORT,
+            ..Default::default()
+        };
+        let q = LaunchRecipe {
+            model_id: "qwen4-35b-a3b".into(),
+            model_name: "Qwen".into(),
+            backend_port: QWEN_PORT,
+            ..Default::default()
+        };
         let list = dedupe_models_for_api(&[g1, g2, q]);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["id"], "muse-glimmer-1.5-30b");
@@ -1220,7 +1315,14 @@ mod tests {
     #[test]
     fn applies_cli_overrides_to_recipe() {
         let mut r = LaunchRecipe::default();
-        apply_cli_overrides(&mut r, Some("128K"), Some("int8"), Some("8"), Some("cpu"), Some(32));
+        apply_cli_overrides(
+            &mut r,
+            Some("128K"),
+            Some("int8"),
+            Some("8"),
+            Some("cpu"),
+            Some(32),
+        );
         assert_eq!(r.ctx_tokens, 131_072);
         assert_eq!(r.kv_format, "int8");
         assert_eq!(r.budget_gib, "8");
@@ -1253,11 +1355,25 @@ mod tests {
 
     #[test]
     fn routes_requested_model_to_matching_recipe() {
-        let qwen = LaunchRecipe { model_id: "qwen4-35b-a3b".into(), backend_port: QWEN_PORT, ..Default::default() };
-        let glimmer = LaunchRecipe { model_id: "muse-glimmer-1.5-30b".into(), backend_port: GLIMMER_PORT, ..Default::default() };
+        let qwen = LaunchRecipe {
+            model_id: "qwen4-35b-a3b".into(),
+            backend_port: QWEN_PORT,
+            ..Default::default()
+        };
+        let glimmer = LaunchRecipe {
+            model_id: "muse-glimmer-1.5-30b".into(),
+            backend_port: GLIMMER_PORT,
+            ..Default::default()
+        };
         let catalog = vec![qwen.clone(), glimmer.clone()];
-        assert_eq!(find_recipe_for_model(&catalog, &qwen, Some("muse-glimmer-1.5-30b")).backend_port, GLIMMER_PORT);
-        assert_eq!(find_recipe_for_model(&catalog, &qwen, None).backend_port, QWEN_PORT);
+        assert_eq!(
+            find_recipe_for_model(&catalog, &qwen, Some("muse-glimmer-1.5-30b")).backend_port,
+            GLIMMER_PORT
+        );
+        assert_eq!(
+            find_recipe_for_model(&catalog, &qwen, None).backend_port,
+            QWEN_PORT
+        );
     }
 
     #[test]
@@ -1267,7 +1383,10 @@ mod tests {
             HealthState::Loading("planning".into())
         );
         assert_eq!(
-            parse_health_response(200, Some(&serde_json::json!({"loaded": false, "message": "loading"}))),
+            parse_health_response(
+                200,
+                Some(&serde_json::json!({"loaded": false, "message": "loading"}))
+            ),
             HealthState::Loading("loading".into())
         );
         assert_eq!(
@@ -1285,7 +1404,10 @@ mod tests {
             extract_last_error_line(log).as_deref(),
             Some("--max-context 262144 needs 3437 MiB, 1842 MiB available; lower --max-context")
         );
-        assert_eq!(extract_last_error_line("[server] ready\n[server] stopped\n"), None);
+        assert_eq!(
+            extract_last_error_line("[server] ready\n[server] stopped\n"),
+            None
+        );
     }
 
     #[test]
@@ -1293,13 +1415,19 @@ mod tests {
         let qwen = LaunchRecipe::default();
         let qargs = build_serve_args(&qwen, QWEN_PORT, Some(r"C:\cfg\qwen.json"));
         assert_eq!(qargs[0], "serve");
-        assert!(qargs.windows(2).any(|w| w == ["--config", r"C:\cfg\qwen.json"]));
+        assert!(qargs
+            .windows(2)
+            .any(|w| w == ["--config", r"C:\cfg\qwen.json"]));
         assert!(qargs.windows(2).any(|w| w == ["--port", "11435"]));
         assert!(qargs.windows(2).any(|w| w == ["--health-loading", "503"]));
         assert!(qargs.windows(2).any(|w| w == ["--kv", "nvfp4"]));
         assert!(qargs.windows(2).any(|w| w == ["--vision", "dynamic"]));
-        assert!(qargs.windows(2).any(|w| w == ["--resident-budget-gib", "10"]));
-        assert!(!qargs.iter().any(|a| a == "--kv-format" || a == "--cpu-vision" || a == "--ctx"));
+        assert!(qargs
+            .windows(2)
+            .any(|w| w == ["--resident-budget-gib", "10"]));
+        assert!(!qargs
+            .iter()
+            .any(|a| a == "--kv-format" || a == "--cpu-vision" || a == "--ctx"));
 
         let glimmer = LaunchRecipe {
             model_id: "muse-glimmer-1.5-30b".into(),
@@ -1316,27 +1444,43 @@ mod tests {
 
     #[test]
     fn build_serve_args_respects_pass_budget_regardless_of_model() {
-        let mut non_glimmer_no_budget = LaunchRecipe::default();
-        non_glimmer_no_budget.pass_budget = false;
-        assert!(!build_serve_args(&non_glimmer_no_budget, QWEN_PORT, None).iter().any(|a| a == "--resident-budget-gib"));
-        let mut glimmer_with_budget = LaunchRecipe { model_id: "muse-glimmer-1.5-30b".into(), backend_port: GLIMMER_PORT, spec_tokens: 16, ..Default::default() };
-        glimmer_with_budget.pass_budget = true;
-        assert!(build_serve_args(&glimmer_with_budget, GLIMMER_PORT, None).windows(2).any(|w| w == ["--resident-budget-gib", "10"]));
+        let non_glimmer_no_budget = LaunchRecipe {
+            pass_budget: false,
+            ..Default::default()
+        };
+        assert!(!build_serve_args(&non_glimmer_no_budget, QWEN_PORT, None)
+            .iter()
+            .any(|a| a == "--resident-budget-gib"));
+        let glimmer_with_budget = LaunchRecipe {
+            model_id: "muse-glimmer-1.5-30b".into(),
+            backend_port: GLIMMER_PORT,
+            spec_tokens: 16,
+            pass_budget: true,
+            ..Default::default()
+        };
+        assert!(build_serve_args(&glimmer_with_budget, GLIMMER_PORT, None)
+            .windows(2)
+            .any(|w| w == ["--resident-budget-gib", "10"]));
     }
 
     #[test]
     fn build_serve_args_appends_extra_args_in_order() {
-        let mut r = LaunchRecipe::default();
-        r.extra_args = vec!["--foo".into(), "bar".into(), "--baz".into()];
+        let r = LaunchRecipe {
+            extra_args: vec!["--foo".into(), "bar".into(), "--baz".into()],
+            ..Default::default()
+        };
         let args = build_serve_args(&r, QWEN_PORT, None);
-        assert_eq!(&args[args.len()-3..], &["--foo", "bar", "--baz"]);
+        assert_eq!(&args[args.len() - 3..], &["--foo", "bar", "--baz"]);
     }
 
     #[test]
     fn resolve_backend_env_returns_recipe_env_for_non_llamacpp_only() {
         let mut r = LaunchRecipe::default();
         r.env.insert("BASALT_KRATER_MOE".into(), "1".into());
-        assert_eq!(resolve_backend_env(&r), vec![("BASALT_KRATER_MOE".to_string(), "1".to_string())]);
+        assert_eq!(
+            resolve_backend_env(&r),
+            vec![("BASALT_KRATER_MOE".to_string(), "1".to_string())]
+        );
         r.backend_style = "llamacpp".into();
         assert!(resolve_backend_env(&r).is_empty());
     }
@@ -1357,9 +1501,17 @@ mod tests {
         assert!(tight.contains("VRAM tight"));
         assert!(tight.contains("RAM tight"));
 
-        assert!(format_spill_note("qwen4-35b-a3b", 0.0, 13_300.0).unwrap().starts_with("VRAM OK"));
-        assert!(format_spill_note("muse-glimmer-1.5-30b", 0.0, 3550.0).unwrap().starts_with("VRAM OK"));
-        assert!(format_spill_note("muse-glimmer-1.5-30b", 800.0, 3500.0).unwrap().starts_with("VRAM SPILL"));
-        assert!(format_spill_note("qwen4-35b-a3b", 1200.0, 13_000.0).unwrap().starts_with("VRAM SPILL"));
+        assert!(format_spill_note("qwen4-35b-a3b", 0.0, 13_300.0)
+            .unwrap()
+            .starts_with("VRAM OK"));
+        assert!(format_spill_note("muse-glimmer-1.5-30b", 0.0, 3550.0)
+            .unwrap()
+            .starts_with("VRAM OK"));
+        assert!(format_spill_note("muse-glimmer-1.5-30b", 800.0, 3500.0)
+            .unwrap()
+            .starts_with("VRAM SPILL"));
+        assert!(format_spill_note("qwen4-35b-a3b", 1200.0, 13_000.0)
+            .unwrap()
+            .starts_with("VRAM SPILL"));
     }
 }

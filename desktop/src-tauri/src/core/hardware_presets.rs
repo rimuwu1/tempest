@@ -265,7 +265,11 @@ mod tests {
     fn all_presets_use_auto_kv_and_no_manual_vram_reserve() {
         for p in preset_table() {
             assert_eq!(p.kv_disk, "auto", "preset {} must use kv_disk=auto", p.id);
-            assert_eq!(p.kv_resident, "auto", "preset {} must use kv_resident=auto", p.id);
+            assert_eq!(
+                p.kv_resident, "auto",
+                "preset {} must use kv_resident=auto",
+                p.id
+            );
             assert!(
                 !p.notes.contains("--vram-reserve-mib"),
                 "preset {} must not hardcode --vram-reserve-mib",

@@ -1,3 +1,5 @@
+#![allow(dead_code, unused_imports)]
+
 pub mod backends;
 pub mod config_sync;
 pub mod daemon;

@@ -39,7 +39,11 @@ pub fn append_entry(entry: &ApiLogEntry) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(line) = serde_json::to_string(entry) {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+        {
             let _ = writeln!(f, "{line}");
         }
     }
@@ -65,10 +69,26 @@ pub fn summarize(entries: &[ApiLogEntry]) -> UsageSummary {
     }
     let tp: u64 = entries.iter().map(|e| e.prompt_tokens).sum();
     let tc: u64 = entries.iter().map(|e| e.completion_tokens).sum();
-    let pp_vals: Vec<f64> = entries.iter().map(|e| e.prompt_tps).filter(|v| *v > 0.0).collect();
-    let tg_vals: Vec<f64> = entries.iter().map(|e| e.decode_tps).filter(|v| *v > 0.0).collect();
-    let avg_pp = if pp_vals.is_empty() { 0.0 } else { pp_vals.iter().sum::<f64>() / pp_vals.len() as f64 };
-    let avg_tg = if tg_vals.is_empty() { 0.0 } else { tg_vals.iter().sum::<f64>() / tg_vals.len() as f64 };
+    let pp_vals: Vec<f64> = entries
+        .iter()
+        .map(|e| e.prompt_tps)
+        .filter(|v| *v > 0.0)
+        .collect();
+    let tg_vals: Vec<f64> = entries
+        .iter()
+        .map(|e| e.decode_tps)
+        .filter(|v| *v > 0.0)
+        .collect();
+    let avg_pp = if pp_vals.is_empty() {
+        0.0
+    } else {
+        pp_vals.iter().sum::<f64>() / pp_vals.len() as f64
+    };
+    let avg_tg = if tg_vals.is_empty() {
+        0.0
+    } else {
+        tg_vals.iter().sum::<f64>() / tg_vals.len() as f64
+    };
     UsageSummary {
         requests: n,
         total_prompt_tokens: tp,
