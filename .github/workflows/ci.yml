@@ -32,6 +32,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -40,6 +42,10 @@ jobs:
           node-version: "22"
       - name: Run repository lint guards
         run: python scripts/ci_guards.py
+      - name: Lint Python scripts
+        run: |
+          pip install --quiet ruff
+          ruff check scripts/
       - name: Check JS syntax
         run: node --check desktop/ui/app.js
       - name: Check CSS contrast ratios
