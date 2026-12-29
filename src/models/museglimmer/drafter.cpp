@@ -126,11 +126,39 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         ds.clear_offer();
         return {model::Status::Error, "museglimmer: the drafter failed"};
     }
+    const float cut = core::diagnostics().draft_conf_cut;
     if (ds.tree_ready) {
-        // a solo window: the whole tree (a row costs a window about 1% of a plain step's time, less than a node far down
-        // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify
-        // reports the kept path's length, as deep as the tree goes
-        const bk::DraftTree& tr = *ds.tree_h;
+        // a solo window: optional AdaFlash edge-confidence pruning of DraftTree::edge_p (always keeping root & node 1)
+        bk::DraftTree& tr = *ds.tree_h;
+        if (cut > 0.0f && tr.n_nodes > 2) {
+            bk::DraftTree pruned{};
+            int remap[32];
+            for (int i = 0; i < 32; ++i) remap[i] = -1;
+            pruned.tokens[0] = tr.tokens[0];
+            pruned.parent[0] = -1;
+            pruned.depth[0] = 0;
+            pruned.mask[0] = 1u;
+            pruned.edge_p[0] = 1.0f;
+            remap[0] = 0;
+            int out_n = 1;
+            const int lim = std::min(tr.n_nodes, max_n + 1);
+            for (int i = 1; i < lim && out_n < 32; ++i) {
+                const int p_old = tr.parent[i];
+                if (p_old < 0 || p_old >= i) continue;
+                const int p_new = remap[p_old];
+                if (p_new < 0) continue;
+                if (i > 1 && tr.edge_p[i] < cut) continue;
+                const int k = out_n++;
+                remap[i] = k;
+                pruned.tokens[k] = tr.tokens[i];
+                pruned.parent[k] = p_new;
+                pruned.depth[k] = pruned.depth[p_new] + 1;
+                pruned.mask[k] = pruned.mask[p_new] | (1u << k);
+                pruned.edge_p[k] = tr.edge_p[i];
+            }
+            pruned.n_nodes = out_n;
+            tr = pruned;
+        }
         n = std::min({tr.n_nodes, max_n + 1, ds.pending + 1}) - 1;
         for (int i = 0; i < n; ++i) {
             ids[i] = tr.tokens[i + 1];
@@ -141,7 +169,6 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         return {};
     }
     n = std::min(ds.pending, max_n);
-    const float cut = core::diagnostics().draft_conf_cut;
     int kept = 0;
     for (int i = 0; i < n; ++i) {
         if (cut > 0.0f && i > 0 && ds.conf_h[i] < cut) break;
