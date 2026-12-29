@@ -75,9 +75,21 @@ async function refresh() {
     $("close-select").value = ca === "minimize" ? "Minimize" : ca === "quit" ? "Quit" : "Ask";
     $("startup-toggle").checked = Boolean(state.settings.start_with_windows);
     $("attach-model-toggle").checked = state.settings.attach_model_to_app !== false;
+    const pp = $("proxy-port");
+    if (pp) pp.value = String(state.settings.proxy_port ?? 11434);
     if (Array.isArray(state.settings.model_dirs)) {
       $("model-dirs").value = state.settings.model_dirs.join("\n");
     }
+  }
+  const ppNote = $("proxy-port-note");
+  if (ppNote) {
+    const envPort = state.tempest_port_env;
+    const paseoPort = state.paseo_port;
+    const parts = [];
+    if (envPort) parts.push(`TEMPEST_PORT=${envPort} overrides`);
+    else parts.push("Restart to apply");
+    if (paseoPort) parts.push(`Paseo :${paseoPort}`);
+    ppNote.textContent = parts.join(" · ");
   }
   if (state.models) {
     renderModels(state.models, false);
@@ -660,14 +672,21 @@ $("save-settings").onclick = async () => {
     } else {
       idleSecs = +$("idle-settings").value;
     }
+    const rawPort = $("proxy-port")?.value?.trim() ?? "";
+    const portNum = Number(rawPort);
+    if (!rawPort || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      $("settings-msg").textContent = "Invalid proxy port: enter a whole number 1-65535";
+      return;
+    }
     await invoke("save_settings", {
       close_action: $("close-select").value,
       idle_timeout_secs: idleSecs,
       start_with_windows: $("startup-toggle").checked,
       attach_model_to_app: $("attach-model-toggle").checked,
+      proxy_port: portNum,
       model_dirs: $("model-dirs").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
     });
-    $("settings-msg").textContent = "Saved";
+    $("settings-msg").textContent = "Saved (restart Tempest if port changed)";
     await refresh();
   } catch (err) {
     $("settings-msg").textContent = `Failed: ${err}`;

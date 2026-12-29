@@ -193,6 +193,10 @@
           </select>
           <input id="idle-custom-settings" type="number" min="0" max="1440" placeholder="Minutes (0 = Off)" hidden>
         </label>
+        <label>Proxy port
+          <input id="proxy-port" type="number" min="1" max="65535" placeholder="11434">
+          <span id="proxy-port-note" class="mono" style="font-size:11px;color:var(--fg-3)"></span>
+        </label>
         <label class="row"><input id="startup-toggle" type="checkbox"> Start with Windows</label>
         <label class="row"><input id="attach-model-toggle" type="checkbox"> Close local model with Tempest (even on force-kill)</label>
         <label class="full">Model Directories (one per line)

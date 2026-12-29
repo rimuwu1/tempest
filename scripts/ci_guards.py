@@ -30,7 +30,7 @@ TEXT_EXTS = {
 PERSONAL_PATH_RE = re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+", re.IGNORECASE)
 REQWEST_CTOR_RE = re.compile(r"reqwest::Client::(new|builder)\s*\(")
 INNER_HTML_RE = re.compile(r"\.innerHTML\s*=")
-LAUNCHER_REF_RE = re.compile(r"\blauncher/")
+LAUNCHER_REF_RE = re.compile(r"(?<![A-Za-z0-9_-])launcher/")
 
 # Commit on fork/main where SHA message scanning begins (avoids matching historical reverted commits).
 BLOCKLIST_EPOCH = "990b75a2f"

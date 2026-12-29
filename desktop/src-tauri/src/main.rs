@@ -349,7 +349,9 @@ fn get_state(state: State<'_, AppState>) -> serde_json::Value {
         "settings": *settings,
         "models": *models,
         "selected_model_idx": idx,
-        "defaults": sel.map(|m| settings.defaults_for(&m.id, m.default_spec))
+        "defaults": sel.map(|m| settings.defaults_for(&m.id, m.default_spec)),
+        "paseo_port": paseo_mgr::resolve_port(),
+        "tempest_port_env": std::env::var("TEMPEST_PORT").ok().filter(|v| !v.trim().is_empty())
     })
 }
 
@@ -388,9 +390,15 @@ fn save_settings(
     start_with_windows: Option<bool>,
     attach_model_to_app: Option<bool>,
     topbar_collapsed: Option<bool>,
+    proxy_port: Option<u16>,
 ) -> Result<(), String> {
     if let Some(enabled) = start_with_windows {
         apply_start_with_windows(enabled)?;
+    }
+    if let Some(p) = proxy_port {
+        if p == 0 {
+            return Err("Invalid proxy port '0' (expected 1..=65535)".into());
+        }
     }
     let mut s = state.settings.lock().unwrap();
     if let Some(t) = theme {
@@ -419,6 +427,9 @@ fn save_settings(
     }
     if let Some(collapsed) = topbar_collapsed {
         s.topbar_collapsed = collapsed;
+    }
+    if let Some(p) = proxy_port {
+        s.proxy_port = p;
     }
     settings::save_settings(&s)?;
     Ok(())
