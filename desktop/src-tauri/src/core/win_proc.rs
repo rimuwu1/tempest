@@ -53,7 +53,7 @@ pub fn stop_engine_processes() {
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When Tempest exits, crashes, or is
 /// force-killed via Task Manager, Windows automatically terminates the child.
 #[cfg(windows)]
-pub fn attach_child_to_kill_job(child: &tokio::process::Child) -> Result<(), String> {
+fn attach_raw_handle_to_kill_job(raw_proc: *mut std::ffi::c_void) -> Result<(), String> {
     use std::ffi::c_void;
     use std::sync::Mutex;
 
@@ -142,9 +142,6 @@ pub fn attach_child_to_kill_job(child: &tokio::process::Child) -> Result<(), Str
             job
         }
     };
-    let raw_proc = child
-        .raw_handle()
-        .ok_or_else(|| "Child process handle unavailable for Job Object".to_string())?;
     let ok = unsafe { AssignProcessToJobObject(job, raw_proc) };
     if ok == 0 {
         return Err(format!(
@@ -155,7 +152,26 @@ pub fn attach_child_to_kill_job(child: &tokio::process::Child) -> Result<(), Str
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn attach_child_to_kill_job(child: &tokio::process::Child) -> Result<(), String> {
+    let raw_proc = child
+        .raw_handle()
+        .ok_or_else(|| "Child process handle unavailable for Job Object".to_string())?;
+    attach_raw_handle_to_kill_job(raw_proc)
+}
+
+#[cfg(windows)]
+pub fn attach_std_child_to_kill_job(child: &std::process::Child) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    attach_raw_handle_to_kill_job(child.as_raw_handle())
+}
+
 #[cfg(not(windows))]
 pub fn attach_child_to_kill_job(_child: &tokio::process::Child) -> Result<(), String> {
+    Err("Kill-on-close job attach is only supported on Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn attach_std_child_to_kill_job(_child: &std::process::Child) -> Result<(), String> {
     Err("Kill-on-close job attach is only supported on Windows".into())
 }

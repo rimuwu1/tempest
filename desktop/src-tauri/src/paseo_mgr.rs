@@ -1,6 +1,69 @@
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 pub const DEFAULT_PASEO_PORT: u16 = 6767;
+
+static PASEO_OWNED: AtomicBool = AtomicBool::new(false);
+static PASEO_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+pub fn is_owned() -> bool {
+    PASEO_OWNED.load(Ordering::SeqCst)
+}
+
+/// Merge Windows User, Machine, and current process PATH entries, preserving
+/// order (User first so newly installed user CLIs win) and deduplicating.
+pub fn merge_path_entries(user_path: &str, machine_path: &str, current_path: &str) -> String {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in [user_path, machine_path, current_path] {
+        for part in raw.split(sep) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out.join(&sep.to_string())
+}
+
+fn refreshed_launch_path() -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
+    #[cfg(not(windows))]
+    {
+        current
+    }
+    #[cfg(windows)]
+    {
+        let script = "[Environment]::GetEnvironmentVariable('Path','User'); [Environment]::GetEnvironmentVariable('Path','Machine')";
+        match crate::win_proc::hidden_cmd("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut lines = text.lines();
+                let user = lines.next().unwrap_or("");
+                let machine = lines.next().unwrap_or("");
+                merge_path_entries(user, machine, &current)
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                eprintln!("Tempest Paseo: failed to refresh registry PATH: {err}");
+                current
+            }
+            Err(e) => {
+                eprintln!("Tempest Paseo: failed to run PowerShell for PATH refresh: {e}");
+                current
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PaseoStatus {
@@ -99,13 +162,15 @@ pub fn build_start_spec(binary: &str, _port: u16) -> (String, Vec<String>, Vec<(
 pub fn start_paseo() -> Result<PaseoStatus, String> {
     let port = resolve_port();
     if is_port_open(port) {
+        // Externally running daemon: do NOT claim ownership so Quit won't kill it.
         return Ok(build_status(detect_paseo_binary(&["paseo"]), true, port));
     }
+    let launch_path = refreshed_launch_path();
     let binary = detect_paseo_binary(&["paseo"])
         .ok_or_else(|| "Install Paseo first: npm install -g @getpaseo/cli".to_string())?;
     for (cfg_prog, cfg_args) in build_config_commands(&binary, port) {
         let mut cfg_cmd = crate::win_proc::hidden_cmd(&cfg_prog);
-        cfg_cmd.args(&cfg_args);
+        cfg_cmd.args(&cfg_args).env("PATH", &launch_path);
         let out = cfg_cmd
             .output()
             .map_err(|e| format!("Failed to configure Paseo: {e}"))?;
@@ -122,7 +187,7 @@ pub fn start_paseo() -> Result<PaseoStatus, String> {
         .map(std::process::Stdio::from)
         .unwrap_or_else(|_| std::process::Stdio::null());
     let mut cmd = crate::win_proc::hidden_cmd(&prog);
-    cmd.args(&args);
+    cmd.args(&args).env("PATH", &launch_path);
     for (k, v) in &env {
         cmd.env(k, v);
     }
@@ -132,8 +197,20 @@ pub fn start_paseo() -> Result<PaseoStatus, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start Paseo: {e}"))?;
+    #[cfg(windows)]
+    if let Err(e) = crate::win_proc::attach_std_child_to_kill_job(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "Failed to attach Paseo process to Tempest job object: {e}"
+        ));
+    }
     for _ in 0..32 {
         if is_port_open(port) {
+            PASEO_OWNED.store(true, Ordering::SeqCst);
+            if let Ok(mut g) = PASEO_CHILD.lock() {
+                *g = Some(child);
+            }
             return Ok(build_status(Some(binary), true, port));
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -147,6 +224,8 @@ pub fn start_paseo() -> Result<PaseoStatus, String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    let _ = child.kill();
+    let _ = child.wait();
     Err(format!(
         "Paseo did not bind 127.0.0.1:{port} within 8s (see {})",
         err_path.display()
@@ -162,6 +241,7 @@ fn is_port_open(port: u16) -> bool {
 }
 
 pub fn stop_paseo() -> Result<String, String> {
+    let was_owned = PASEO_OWNED.swap(false, Ordering::SeqCst);
     #[cfg(windows)]
     let mut cmd = crate::win_proc::hidden_cmd("cmd");
     #[cfg(not(windows))]
@@ -173,10 +253,27 @@ pub fn stop_paseo() -> Result<String, String> {
     let out = cmd
         .output()
         .map_err(|e| format!("Failed to stop Paseo: {e}"))?;
+    if let Ok(mut g) = PASEO_CHILD.lock() {
+        if let Some(mut child) = g.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
     if out.status.success() {
         Ok("Paseo stopped".into())
+    } else if was_owned {
+        Ok("Paseo process terminated".into())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Stops Paseo on app quit only when this Tempest instance started it.
+pub fn stop_if_owned() {
+    if is_owned() {
+        if let Err(e) = stop_paseo() {
+            eprintln!("Tempest Paseo: stop_if_owned failed: {e}");
+        }
     }
 }
 
@@ -211,6 +308,26 @@ mod tests {
     #[test]
     fn default_port_is_6767() {
         assert_eq!(DEFAULT_PASEO_PORT, 6767);
+    }
+    #[test]
+    fn merge_path_entries_puts_user_first_and_dedupes() {
+        #[cfg(windows)]
+        {
+            let merged = merge_path_entries(
+                r"C:\Tools\agy\bin;C:\Windows\System32\",
+                r"C:\Windows\System32;C:\Program Files\nodejs",
+                r"C:\Windows\System32;C:\Custom\bin",
+            );
+            assert_eq!(
+                merged,
+                r"C:\Tools\agy\bin;C:\Windows\System32\;C:\Program Files\nodejs;C:\Custom\bin"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let merged = merge_path_entries("/home/u/.local/bin:/usr/bin", "/usr/bin", "/opt/bin");
+            assert_eq!(merged, "/home/u/.local/bin:/usr/bin:/opt/bin");
+        }
     }
     #[test]
     fn build_start_spec_uses_daemon_run_without_removed_listen_flag() {
