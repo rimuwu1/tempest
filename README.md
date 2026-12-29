@@ -34,6 +34,7 @@ All live numbers below were measured on **1× AMD Radeon RX 9070 XT (`gfx1201`, 
 
 | Model & Config | Filled Tokens | Context | Prefill | Decode | Backing / VRAM | Checks |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen4` `nvfp4` pure VRAM** (`spec=8`, no `--kv-disk`) | **`251,561`** | `256K` | **`6,917 t/s`** (`36.4s` wall) | **`189.1 t/s`** (`92%`) | `1.8 GiB` VRAM (`0.0%` SSD) | `391` + 2/2 PASS |
 | **`Qwen4` `q4_0 --kv-disk --kv-resident 20480`** (`spec=0`) | `36,721` | `256K` | **`4,433.4 t/s`** | `102.7 t/s` | `1,170.05 MiB` NVMe | `391` + 2/2 PASS |
 | **`Qwen4` `q4_0 --kv-disk --kv-resident 20480`** (`spec=8`) | `36,721` | `256K` | **`4,719.6 t/s`** | `122.0 t/s` (`58.2%`) | `1,170.05 MiB` NVMe | `391` + 2/2 PASS |
 | **`Qwen4` `q4_0 --kv-disk --kv-resident 20480`** (`spec=8`) | **`240,177`** | `256K` | **`6,130.7 t/s`** (`41.74s` wall) | **`103.5 t/s`** (`63.3%`) | `1,269.39 MiB` NVMe | `391` + 2/2 PASS |
@@ -97,7 +98,12 @@ cmake --build build --target basalt basalt-bench basalt-device -j
 ### Recommended Daily-Driver Commands
 
 ```powershell
-# Qwen4-35B-A3B: 256K-512K filled context with automatic NVMe KV spill
+# Qwen4-35B-A3B: 256K pure-VRAM daily driver (faster prefill, higher KV precision, 0 NVMe wear)
+.\bin\tempest.exe serve --model Swift-Qwen4-35B-A3B-NVFP4.basalt `
+  --kv nvfp4 --max-context 262144 `
+  --resident-budget-gib 8 --spec 8 --max-running 1
+
+# Qwen4-35B-A3B: 512K extended context with automatic NVMe KV offload
 .\bin\tempest.exe serve --model Swift-Qwen4-35B-A3B-NVFP4.basalt `
   --kv q4_0 --kv-disk auto --kv-resident auto --max-context 524288 `
   --resident-budget-gib 8 --spec 8 --max-running 1

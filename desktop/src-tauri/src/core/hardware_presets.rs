@@ -40,7 +40,7 @@ pub fn preset_table() -> Vec<GpuPreset> {
             vram_gib: 16,
             ram_gib: 32,
             recommended_ctx: 262_144,
-            kv_format: "q4_0".into(),
+            kv_format: "nvfp4".into(),
             kv_disk: "auto".into(),
             kv_resident: "auto".into(),
             resident_budget_gib: 10,
@@ -48,7 +48,7 @@ pub fn preset_table() -> Vec<GpuPreset> {
             spec_glimmer: 16,
             vision_mode: "dynamic".into(),
             recommended_model: "Swift-Qwen4-35B-A3B-NVFP4.basalt".into(),
-            notes: "First-class Tempest target. Uses --kv-disk auto / --kv-resident auto and automatic Muse-Glimmer reserve.".into(),
+            notes: "First-class Tempest target. Pure-VRAM nvfp4 at 256K (6,917 t/s pp); switch to q4_0 + --kv-disk auto for 512K.".into(),
         },
         GpuPreset {
             id: "rdna4-16g-16g".into(),
@@ -259,6 +259,15 @@ mod tests {
         assert_eq!(p.id, "rdna4-12g-32g");
         assert_eq!(p.kv_disk, "auto");
         assert_eq!(p.kv_resident, "auto");
+    }
+
+    #[test]
+    fn rdna4_16g_32g_defaults_to_nvfp4_at_256k() {
+        let p = match_preset("AMD Radeon RX 9070 XT", 16, 32);
+        assert_eq!(p.id, "rdna4-16g-32g");
+        assert_eq!(p.recommended_ctx, 262_144);
+        assert_eq!(p.kv_format, "nvfp4");
+        assert_eq!(p.spec_qwen, 8);
     }
 
     #[test]
