@@ -31,9 +31,9 @@ All live numbers below were measured on **1× AMD Radeon RX 9070 XT (`gfx1201`, 
 
 | Model & Pack | Workload | Prefill | Decode | Draft Accept |
 | --- | --- | :---: | :---: | :---: |
-| **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Verbatim JSON (`reasoning_effort=none`) / `STRUCT_200` / `45`-row JSON | `1,568.7 t/s` | **`686.9 t/s`** peak (`662.0` warm) · **`666.0`** `STRUCT_200` · **`514.6`** `45`-row | `95.9%` (`3,750/3,909`) · `95.4%` · `91.7%` |
+| **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Verbatim JSON (`reasoning_effort=none`) / `STRUCT_200` / `45`-row JSON | `1,568.7 t/s` | **`686.9 t/s`** avg (**`772.7`** peak burst) · **`666.0`** `STRUCT_200` · **`514.6`** `45`-row | `95.9%` (`3,750/3,909`) · `95.4%` · `91.7%` |
 | **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Code (`LRU+TTL`, `320` tok) | `505.3 t/s` | **`274.7 t/s`** | `297/480` (`61.9%`) |
-| **`Swift-Qwen4-35B-A3B-NVFP4`** (`nvfp4`, `budget=8–10 GiB`, `256K`) | Verbatim JSON (`spec=32`, `MOE=0`) / `json30` / Code / Prose | `3,120.8` (`4.6K`) · **`5,919.4`** (`49.4K`) · **`6,918.5`** (`35K`) | **`660.8`** warm (`626.0` cold, `0.0 GiB` SSD) · **`620.7`** (`r_2630`) · **`484.5`** `json30` · **`235.7`** code · **`163.0`** prose | `94.8–95.1%` (`99.7%` VRAM) |
+| **`Swift-Qwen4-35B-A3B-NVFP4`** (`nvfp4`, `budget=8–10 GiB`, `256K`) | Verbatim JSON (`spec=32`, `MOE=0`) / `json30` / Code / Prose | `3,120.8` (`4.6K`) · **`5,919.4`** (`49.4K`) · **`6,918.5`** (`35K`) | **`660.8`** avg (**`723.0`** peak burst, `0.0 GiB` SSD) · **`620.7`** (`r_2630`) · **`484.5`** `json30` · **`235.7`** code · **`163.0`** prose | `94.8–95.1%` (`99.7%` VRAM) |
 
 ### 2. Daily-Driver Filled Context (`17 * 23 -> 391` + 2/2 Exact Calibration Markers)
 
