@@ -5,6 +5,9 @@
 
 #define BASALT_GPU_INCLUDE_BLAS
 #include "basalt/gpu/runtime.hpp"
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+#include <hipblas/hipblas.h>
+#endif
 #if !defined(BASALT_BACKEND_HIP)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -134,6 +137,8 @@ struct CudaEncoder::Impl {
     cublasLtHandle_t blas = nullptr;
     void* blas_ws = nullptr;
     size_t blas_ws_bytes = 0;
+    hipblasHandle_t fallback_blas = nullptr;
+    bool use_fallback_blas = false;
 #else
     cublasHandle_t blas = nullptr;
 #endif
@@ -182,6 +187,7 @@ struct CudaEncoder::Impl {
         release_image();
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
         if (blas) cublasLtDestroy(blas);
+        if (fallback_blas) (void) hipblasDestroy(fallback_blas);
 #else
         if (blas) cublasDestroy(blas);
 #endif
@@ -230,7 +236,33 @@ struct CudaEncoder::Impl {
     }
 
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    bool gemm_hipblas(cudaDataType_t dt, const void* X, const void* W, float* Y, int M, int N, int K) {
+        if (!fallback_blas) {
+            if (hipblasCreate(&fallback_blas) != HIPBLAS_STATUS_SUCCESS) {
+                fail("hipblasCreate failed");
+                return false;
+            }
+        }
+        if (hipblasSetStream(fallback_blas, reinterpret_cast<hipStream_t>(stream)) != HIPBLAS_STATUS_SUCCESS) {
+            fail("hipblasSetStream failed");
+            return false;
+        }
+        const float one = 1.f, zero = 0.f;
+        const hipDataType hdt = (dt == CUDA_R_16BF) ? HIP_R_16BF : HIP_R_32F;
+        const hipblasStatus_t hst = hipblasGemmEx(
+            fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
+            &one, W, hdt, K, X, hdt, K, &zero, Y, HIP_R_32F, N,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+        if (hst != HIPBLAS_STATUS_SUCCESS) {
+            fail("hipblasGemmEx failed");
+            return false;
+        }
+        return true;
+    }
     bool gemm_lt(cudaDataType_t dt, const void* X, const void* W, float* Y, int M, int N, int K) {
+        if (use_fallback_blas) {
+            return gemm_hipblas(dt, X, W, Y, M, N, K);
+        }
         const float one = 1.f, zero = 0.f;
         const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
         cublasLtMatmulDesc_t op = nullptr;
@@ -246,15 +278,17 @@ struct CudaEncoder::Impl {
         CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &blas_ws_bytes, sizeof blas_ws_bytes));
         cublasLtMatmulHeuristicResult_t res{};
         int got = 0;
-        CB(cublasLtMatmulAlgoGetHeuristic(blas, op, a, b, c, c, pref, 1, &res, &got));
-        if (got == 0 || res.state != CUBLAS_STATUS_SUCCESS) {
+        const cublasStatus_t hq = cublasLtMatmulAlgoGetHeuristic(blas, op, a, b, c, c, pref, 1, &res, &got);
+        if (hq != CUBLAS_STATUS_SUCCESS || got == 0 || res.state != CUBLAS_STATUS_SUCCESS) {
             cublasLtMatmulPreferenceDestroy(pref);
             cublasLtMatrixLayoutDestroy(c);
             cublasLtMatrixLayoutDestroy(b);
             cublasLtMatrixLayoutDestroy(a);
             cublasLtMatmulDescDestroy(op);
-            fail("hipblasLtMatmulAlgoGetHeuristic found no algo");
-            return false;
+            // Architectures without shipped hipBLASLt Tensile libraries (e.g. RDNA 2 / gfx1030)
+            // fall back cleanly to hipBLAS / rocBLAS.
+            use_fallback_blas = true;
+            return gemm_hipblas(dt, X, W, Y, M, N, K);
         }
         const cublasStatus_t st = cublasLtMatmul(blas, op, &one, W, a, X, b, &zero, Y, c, Y, c, &res.algo, blas_ws, blas_ws_bytes, stream);
         cublasLtMatmulPreferenceDestroy(pref);
