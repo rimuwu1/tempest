@@ -26,9 +26,9 @@ All live numbers below were measured on **1× AMD Radeon RX 9070 XT (`gfx1201`, 
 
 | Model & Pack | Workload | Prefill | Decode | Draft Accept |
 | --- | --- | :---: | :---: | :---: |
-| **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Repeated verbatim JSON (`45` rows, `2,048` tok) | `1,498.9 t/s` | **`514.6 t/s`** | `1,963/2,140` (`91.7%`) |
+| **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Repeated verbatim JSON (`45` rows, `2,048` tok) / `STRUCT_200` greedy (`4,096` tok) | `1,498.9 t/s` | **`514.6 t/s`** JSON · **`666.0 t/s`** peak | `91.7%` (`1,963/2,140`) · `95.4%` (`dl=45.51`) |
 | **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Code (`LRU+TTL`, `320` tok) | `505.3 t/s` | **`274.7 t/s`** | `297/480` (`61.9%`) |
-| **`Swift-Qwen4-35B-A3B-NVFP4`** (`nvfp4`, `budget=8 GiB`, `256K`) | Structured / Prose / Code (`spec=8`, `chunk_attn`) | `3,507 t/s` (`pp16K`) · **`5,919.4 t/s`** (`49.4K` med) | **`296.7`** struct · **`160.6`** code · **`155.5`** prose | `96.2%` struct |
+| **`Swift-Qwen4-35B-A3B-NVFP4`** (`nvfp4`, `budget=8–10 GiB`, `256K`) | Structured / Prose / Code (`spec=8` daily · `spec=32` peak) | `3,507 t/s` (`pp16K`) · **`5,919.4 t/s`** (`49.4K` med) · **`6,918.5 t/s`** (`35K`) | **`620.7`** structured JSON (`r_2630`, `tempest-demo.gif`) · **`484.5`** `json30` · **`235.7`** code · **`163.0`** prose | `95%` (`620.7`, `99.2%` VRAM) · `96.2%` struct |
 
 ### 2. Daily-Driver Filled Context (`17 * 23 -> 391` + 2/2 Exact Calibration Markers)
 
@@ -65,6 +65,15 @@ Tempest ships formula-driven `os_wddm_headroom_mib` (`768 MiB` Windows / `256 Mi
 | **24 GB+** (RX 7900 XTX / dual GPU / Linux) | Formula-verified | `256 MiB` Linux · Glimmer `1024 MiB` | Stays **100% VRAM** with zero disk overhead (`24G Linux int8 256K`: `disk=0, usable=20.07 GiB`) |
 
 ## Tempest Desktop App
+
+<p align="center">
+  <img src="docs/img/desktop-console-light.png" alt="Tempest Desktop live Console (Light, pill mode)" width="49%">
+  <img src="docs/img/desktop-agents-dark.png" alt="Tempest Desktop Agents tab with integrated Paseo UI (Dark, pill mode)" width="49%">
+</p>
+<p align="center">
+  <img src="docs/img/desktop-models-dark.png" alt="Tempest Desktop Models and Hardware Presets (Dark, pill mode)" width="49%">
+  <img src="docs/img/desktop-settings-dark.png" alt="Tempest Desktop Settings with expanded floating pill (Dark)" width="49%">
+</p>
 
 The Tauri v2 desktop app ([`desktop/`](desktop/), with WebView2 GPU acceleration disabled by default via `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--disable-gpu` for **~0 MiB dedicated VRAM**) bundles all shared Rust core modules under `desktop/src-tauri/src/core/` and provides:
 
