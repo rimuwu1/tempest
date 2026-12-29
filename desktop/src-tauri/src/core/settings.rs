@@ -99,7 +99,12 @@ fn default_idle_mins() -> u64 {
 }
 
 fn default_model_dirs() -> Vec<String> {
-    vec![r"C:\Users\joash\Documents\llm\caldera-models".into()]
+    vec![dirs::document_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("tempest")
+        .join("models")
+        .to_string_lossy()
+        .to_string()]
 }
 
 pub fn default_model_defaults() -> BTreeMap<String, ModelDefaults> {

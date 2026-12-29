@@ -113,6 +113,16 @@ cmake --build build --target basalt basalt-bench basalt-device -j
 
 Launch the Tauri v2 desktop app from `desktop/src-tauri/` (`cargo run --release`). See [docs/building.md](docs/building.md), [docs/running.md](docs/running.md), and [TEMPEST_FORK.md](TEMPEST_FORK.md) for full CLI flags, tests, and fork policy.
 
+## Recommended Models & Packs
+
+Tempest supports both **`.basalt`** and **`.caldera`** packs (`BASALTMF` v2 container format) seamlessly:
+
+| Hardware Tier | Recommended Pack | Notes |
+| --- | --- | --- |
+| **16 GB VRAM + 32 GB RAM** | `Swift-Qwen4-35B-A3B-NVFP4.basalt` | Fastest daily driver for coding, specs, and audits (`256K`–`512K` with `--kv-disk auto`). |
+| **8–12 GB VRAM or 16 GB RAM** | `STQ-3.000bpw` / `UD-IQ4_XS` / `UD-IQ3_XXS` | Compact packs (`.caldera` or `.basalt`) that fit tighter VRAM/RAM budgets without heavy spill. |
+| **16 GB+ VRAM (dense / vision)** | `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt` | Strong reasoning + dynamic GPU vision (`256K`–`512K` lazy VMM, auto reserve). |
+
 ## Supported GPUs
 
 | Family | Targets | Tested Hardware | Status |

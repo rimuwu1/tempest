@@ -86,7 +86,7 @@ pub fn scan_installed_models(dirs_to_scan: &[PathBuf]) -> Vec<InstalledModel> {
         for entry in entries.flatten() {
             let p = entry.path();
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-            if ext != "basalt" && ext != "gguf" {
+            if ext != "basalt" && ext != "caldera" && ext != "gguf" {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -124,5 +124,31 @@ pub fn scan_installed_models(dirs_to_scan: &[PathBuf]) -> Vec<InstalledModel> {
 }
 
 pub fn default_model_dirs() -> Vec<PathBuf> {
-    vec![PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models")]
+    vec![dirs::document_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("tempest")
+        .join("models")]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_basalt_and_caldera_extensions() {
+        let dir = std::env::temp_dir().join(format!("tempest_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Swift-Qwen4-35B-A3B-NVFP4.basalt"), b"x").unwrap();
+        std::fs::write(dir.join("Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera"), b"y").unwrap();
+        std::fs::write(dir.join("ignore.txt"), b"z").unwrap();
+
+        let found = scan_installed_models(&[dir.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(found.len(), 2);
+        let names: Vec<&str> = found.iter().map(|m| m.file_name.as_str()).collect();
+        assert!(names.contains(&"Swift-Qwen4-35B-A3B-NVFP4.basalt"));
+        assert!(names.contains(&"Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera"));
+    }
 }

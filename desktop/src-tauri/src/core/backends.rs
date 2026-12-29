@@ -26,7 +26,7 @@ pub fn default_backends() -> Vec<BackendSpec> {
         BackendSpec {
             id: "tempest".into(),
             name: "Tempest (default fork)".into(),
-            executable: r"C:\Users\joash\Documents\llm\caldera-tempest\bin\tempest.exe".into(),
+            executable: "tempest.exe".into(),
             default_port: 11435,
             style: "basalt".into(),
             notes: "Windows-first RX 9070 XT gfx1201 Basalt port with DXGI VRAM budget clamp, fused multi-token router, and cyan Tempest console UI.".into(),
@@ -66,7 +66,7 @@ pub fn default_backends() -> Vec<BackendSpec> {
         BackendSpec {
             id: "strata".into(),
             name: "Strata".into(),
-            executable: r"C:\Users\joash\Documents\llm\strata-v0238\build-hip-win\strata.exe".into(),
+            executable: "strata.exe".into(),
             default_port: 11436,
             style: "strata".into(),
             notes: "Optional Strata backend for GGUF IQ quants.".into(),

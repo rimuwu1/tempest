@@ -44,7 +44,7 @@ pub struct LaunchRecipe {
 impl Default for LaunchRecipe {
     fn default() -> Self {
         Self {
-            backend_exe: r"C:\Users\joash\Documents\llm\caldera-tempest\bin\tempest.exe".into(),
+            backend_exe: "tempest.exe".into(),
             backend_style: "basalt".into(),
             model_id: "qwen4-35b-a3b".into(),
             model_name: "Swift-Qwen4-35B-A3B NVFP4".into(),
@@ -460,7 +460,7 @@ fn extract_last_error_line(content: &str) -> Option<String> {
 }
 
 fn read_last_error_line() -> Option<String> {
-    let log_dir = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models\logs");
+    let log_dir = crate::settings::tempest_log_dir();
     for name in ["server.out", "server.err"] {
         let path = log_dir.join(name);
         if let Ok(content) = std::fs::read_to_string(&path) {
@@ -496,7 +496,7 @@ fn maybe_write_ctx_override_config(base_cfg: &str, ctx_tokens: u64) -> String {
     let Some(json) = rewrite_ctx_in_json(&raw, ctx_tokens) else {
         return base_cfg.to_string();
     };
-    let log_dir = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models\logs");
+    let log_dir = crate::settings::tempest_log_dir();
     let _ = std::fs::create_dir_all(&log_dir);
     let stem = std::path::Path::new(base_cfg)
         .file_stem()
@@ -690,9 +690,11 @@ fn rocm_path_prefix(backend_exe: &str) -> Option<String> {
         }
     }
     if candidates.is_empty() {
-        let fallback = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\.rocm-win");
-        if fallback.is_dir() {
-            candidates.push(fallback);
+        if let Some(env_rocm) = std::env::var_os("ROCM_PATH") {
+            let p = std::path::PathBuf::from(env_rocm);
+            if p.is_dir() {
+                candidates.push(p);
+            }
         }
     }
     let rocm_root = candidates.into_iter().next()?;
@@ -757,7 +759,7 @@ fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
         .map(|cfg| maybe_write_ctx_override_config(cfg, recipe.ctx_tokens));
     cmd.args(build_serve_args(recipe, port, effective_cfg.as_deref()));
 
-    let log_dir = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models\logs");
+    let log_dir = crate::settings::tempest_log_dir();
     let _ = std::fs::create_dir_all(&log_dir);
     let stdout_cfg = std::fs::File::create(log_dir.join("server.out"))
         .map(std::process::Stdio::from)
