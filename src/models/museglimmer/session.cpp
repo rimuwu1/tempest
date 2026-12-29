@@ -183,18 +183,24 @@ bool Session::init(std::string& err) {
                 c.cap = m_.context();
                 auto add_global = [&](bool is_v) -> void* {
                     void* ptr = nullptr;
-                    if (cow_active_) {
+                    if (cow_active_ || m_.lazy_kv_vmm()) {
                         std::string cow_err;
                         ptr = pooled.add_cow(cb, m_.context(), cow_err, 1);
                         if (ptr) {
-                            core::ElasticArray* ea = pooled.array(next_arr);
-                            cow_arrays_.push_back({card, l, is_v, next_arr, cb, ea ? ea->step() : 0});
+                            if (cow_active_) {
+                                core::ElasticArray* ea = pooled.array(next_arr);
+                                cow_arrays_.push_back({card, l, is_v, next_arr, cb, ea ? ea->step() : 0});
+                            }
                             ++next_arr;
                             return ptr;
                         }
-                        basalt::log::warn("basalt museglimmer", "CoW VMM add_cow failed (%s); falling back to private extent", cow_err.c_str());
-                        cow_active_ = false;
-                        cow_arrays_.clear();
+                        if (cow_active_) {
+                            basalt::log::warn("basalt museglimmer", "CoW VMM add_cow failed (%s); falling back to private extent", cow_err.c_str());
+                            cow_active_ = false;
+                            cow_arrays_.clear();
+                        } else {
+                            basalt::log::warn("basalt museglimmer", "lazy KV VMM add_cow failed (%s); falling back to flat allocation", cow_err.c_str());
+                        }
                     }
                     ptr = pooled.add(cb, m_.context(), err);
                     if (ptr) ++next_arr;

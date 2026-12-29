@@ -7,6 +7,9 @@
 // `vram-reserve-mib` row of docs/configuration/index.md; tests/models/vram_reserve_test.cpp keeps the two equal.
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
+
 namespace basalt::models {
 
 struct VramReserveDefault {
@@ -79,5 +82,64 @@ inline constexpr VramReserveDefault kQwen35Reserve = {
 inline constexpr const VramReserveDefault* kVramReserveDefaults[] = {
     &kQwen4expReserve, &kQwen4A3bReserve, &kGemma4Reserve, &kInkling2Reserve, &kMuseglimmerReserve, &kHy4flashReserve,
     &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kMistral5Reserve, &kQwen35Reserve};
+
+/// OS-aware VRAM headroom below physical card size so KV spills before the compositor/driver silently pages over PCIe.
+/// Windows WDDM starts silent paging ~768 MiB below physical VRAM; Linux drivers allow tighter ~256 MiB headroom.
+constexpr int os_wddm_headroom_mib(bool is_windows) { return is_windows ? 768 : 256; }
+
+/// Dynamic default reserve for Muse-Glimmer: keeps 1024 MiB on >= 24 GiB GPUs, scales down on <= 16 GiB cards when
+/// ctx >= 128K so 256K-512K fits cleanly without manual --vram-reserve-mib overrides. Explicit flags always override.
+constexpr int auto_museglimmer_reserve_mib(uint64_t total_vram_bytes, int64_t context, bool is_windows) {
+    constexpr uint64_t kGiB = 1ull << 30;
+    (void) is_windows;
+    if (total_vram_bytes == 0 || total_vram_bytes >= 20 * kGiB) return kMuseglimmerReserve.mib;
+    if (context >= 524288) return total_vram_bytes <= 12 * kGiB ? 256 : 384;
+    if (context >= 131072) return total_vram_bytes <= 12 * kGiB ? 384 : 512;
+    return kMuseglimmerReserve.mib;
+}
+
+/// Formula-driven decision for `--kv-disk auto` and `--kv-resident auto`.
+struct KvAutoPlan {
+    bool use_disk = false;          ///< true when full KV does not fit in usable VRAM
+    int64_t resident_cells = 0;     ///< 0 when 100% resident in VRAM, else page-aligned VRAM resident cells
+    uint64_t usable_vram_bytes = 0; ///< live free VRAM minus OS headroom and model reserve
+    uint64_t full_kv_bytes = 0;     ///< total KV cache bytes for all attention layers at max_context
+    int max_spec_tokens = 8;        ///< recommended spec cap (8 normally; reduced only if resident < 20480)
+};
+
+/// Compute whether KV fits 100% in VRAM or should automatically spill to `--kv-disk` with clamped `--kv-resident`.
+/// Works cleanly across 8 GB (4096-8192 cells), 12 GB (8192-16384 cells), 16 GB (>= 20480 cells), and 24 GB+ GPUs.
+inline KvAutoPlan compute_auto_kv_plan(uint64_t total_vram_bytes, uint64_t free_vram_bytes, uint64_t fixed_vram_bytes,
+                                       uint64_t kv_bytes_per_cell, int64_t max_context, int64_t page_size,
+                                       int reserve_mib, bool is_windows, bool force_disk = false) {
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kGiB = 1ull << 30;
+    KvAutoPlan out;
+    const uint64_t os_head = (uint64_t) os_wddm_headroom_mib(is_windows) * kMiB;
+    const uint64_t keep = fixed_vram_bytes + os_head + (uint64_t) std::max(reserve_mib, 0) * kMiB;
+    out.usable_vram_bytes = free_vram_bytes > keep ? free_vram_bytes - keep : 0;
+    out.full_kv_bytes = (max_context > 0 && kv_bytes_per_cell > 0) ? (uint64_t) max_context * kv_bytes_per_cell : 0;
+    if (!force_disk && out.full_kv_bytes <= out.usable_vram_bytes) {
+        out.use_disk = false;
+        out.resident_cells = 0;
+        return out;
+    }
+    out.use_disk = true;
+    const int64_t pg = std::max<int64_t>(page_size, 1);
+    const int64_t raw_cells = kv_bytes_per_cell > 0 ? (int64_t) (out.usable_vram_bytes / kv_bytes_per_cell) : 0;
+    int64_t min_cells = 20480;
+    int64_t max_cells = max_context > pg ? ((max_context - pg) / pg) * pg : pg;
+    if (total_vram_bytes > 0 && total_vram_bytes <= 9 * kGiB) {
+        min_cells = 4096;
+        max_cells = std::min<int64_t>(max_cells, 8192);
+    } else if (total_vram_bytes > 0 && total_vram_bytes <= 13 * kGiB) {
+        min_cells = 8192;
+        max_cells = std::min<int64_t>(max_cells, 16384);
+    }
+    const int64_t snapped = (raw_cells / pg) * pg;
+    out.resident_cells = std::clamp(snapped, std::min(min_cells, max_cells), max_cells);
+    if (out.resident_cells < 20480) out.max_spec_tokens = 4;
+    return out;
+}
 
 }  // namespace basalt::models

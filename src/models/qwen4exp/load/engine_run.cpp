@@ -6,11 +6,16 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/kv_k8v5.cuh"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include <filesystem>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -350,6 +355,53 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             select_shape(g0);
         } catch (const std::exception& e) {
             return fatal_start_error(o.model + ": " + e.what());
+        }
+        // Resolve --kv-disk auto / --kv-resident auto against live VRAM & OS headroom.
+        if ((o.kv_disk == "auto" || o.kv_resident == -1) && g0.n_qsa_layers() > 0) {
+            size_t free_b = 0, total_b = 0;
+            basalt::core::gpu_mem_info(&free_b, &total_b);
+            const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g0);
+            uint64_t cell_b = 0;
+            if (o.kv == "q4_0" || o.kv == "nvfp4") cell_b = basalt::kernels::kv_q4_bytes_per_cell(sh);
+            else if (o.kv == "k8v5") cell_b = (uint64_t) sh.n_head_kv * (basalt::kernels::kv8_key_bytes((uint64_t) sh.head_dim) + basalt::kernels::kv8_value_bytes((uint64_t) sh.head_dim));
+            else if (o.kv == "int8") cell_b = basalt::kernels::kv_q8_bytes_per_cell(sh);
+            else cell_b = (uint64_t) sh.n_head_kv * (uint64_t) sh.head_dim * 2 * 2;
+            const uint64_t total_cell_b = (uint64_t) g0.n_qsa_layers() * cell_b;
+            const uint64_t fixed_est = 3ull << 30;   // conservative dense+head+scratch allowance before expert cache
+            const bool force_disk = (o.kv_disk != "auto" && !o.kv_disk.empty());
+            const basalt::models::KvAutoPlan kp = basalt::models::compute_auto_kv_plan(
+                (uint64_t) total_b, (uint64_t) free_b, fixed_est, total_cell_b,
+                o.max_context, (int64_t) sh.page_size, o.vram_reserve_mib, basalt::platform::is_windows(), force_disk);
+            if (!kp.use_disk) {
+                if (o.kv_disk == "auto") o.kv_disk.clear();
+                o.kv_resident = 0;
+                basalt::log::info("basalt generate", "kv auto: full KV (%.2f GiB) fits in %.2f GiB usable VRAM (staying 100%% VRAM)",
+                                  (double) kp.full_kv_bytes / 1073741824.0, (double) kp.usable_vram_bytes / 1073741824.0);
+            } else {
+                if (o.kv_disk == "auto") {
+                    const std::filesystem::path mp(o.model);
+                    o.kv_disk = (mp.parent_path() / ".kv_disk").string();
+                    if (o.kv != "int8" && o.kv != "k8v5" && o.kv != "q4_0") {
+                        basalt::log::info("basalt generate", "kv auto: switching --kv %s -> q4_0 for --kv-disk auto", o.kv.c_str());
+                        o.kv = "q4_0";
+                        basalt::core::qsa_set_kv_int8(false);
+                        basalt::core::qsa_set_kv_q4(true);
+                        basalt::core::qsa_set_kv_fp4(false);
+                        basalt::core::qsa_set_kv_hybrid(false);
+                        basalt::core::qsa_set_kv_k8v5(false);
+                    }
+                    o.conversation_cache_slots = 0;
+                    o.conversation_cache_mib = 0;
+                    o.conversation_cache_disk_mib = 0;
+                }
+                o.kv_resident = kp.resident_cells;
+                if (o.spec > kp.max_spec_tokens) o.spec = kp.max_spec_tokens;
+                basalt::log::info("basalt generate", "kv auto: enabling --kv-disk %s with --kv-resident %lld (full KV %.2f GiB > usable %.2f GiB)",
+                                  o.kv_disk.c_str(), (long long) o.kv_resident,
+                                  (double) kp.full_kv_bytes / 1073741824.0, (double) kp.usable_vram_bytes / 1073741824.0);
+            }
+            basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
+            basalt::core::qsa_set_kv_resident(o.kv_resident);
         }
         if (g0.dense()) {   // no experts: an empty layout, and none of the checks and the report below
             basalt::kernels::cpu::expert_layout_none(g0.n_layers);

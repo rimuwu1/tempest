@@ -134,11 +134,11 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
 }
 
 std::optional<int> validate_kv_streaming(const Options& o) {
-    if (o.kv_resident < 0) {
-        basalt::log::error("basalt generate", "--kv-resident must be >= 0");
+    if (o.kv_resident < -1) {
+        basalt::log::error("basalt generate", "--kv-resident must be >= 0 or 'auto'");
         return 2;
     }
-    if (o.kv == "k8v4" && o.kv_resident > 0) {
+    if (o.kv == "k8v4" && o.kv_resident != 0) {
         basalt::log::error("basalt generate", "--kv %s does not support --kv-resident streaming (yet)", o.kv.c_str());
         return 2;
     }
@@ -148,9 +148,16 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk_stride < 1) return "--kv-disk-stride must be >= 1";
     if (o.kv_disk.empty()) return nullptr;
+    if (o.kv_disk == "auto") {
+        if (split_mode || o.diag_gpu_same) return "--kv-disk auto does not support --gpu-mode split";
+        if (o.gpus.mode == basalt::program::GpuMode::Peer && o.gpus.cards.size() > 1)
+            return "--kv-disk auto does not support multi-GPU --gpu-mode peer";
+        return nullptr;
+    }
     if (o.kv != "int8" && o.kv != "k8v5" && o.kv != "q4_0")
         return "--kv-disk requires --kv int8, k8v5, or q4_0";
-    if (o.kv_resident <= 0) return "--kv-disk requires an explicit positive --kv-resident value (minimum 20480)";
+    if (o.kv_resident == -1) return nullptr;   // resolved against live VRAM after geometry load
+    if (o.kv_resident <= 0) return "--kv-disk requires an explicit positive --kv-resident value (minimum 20480) or 'auto'";
     if (o.kv_resident < basalt::core::qsa_kv_resident_min())
         return "--kv-disk requires --kv-resident >= 20480";
     if (o.max_context <= std::max(o.kv_resident, basalt::core::qsa_kv_resident_min()))

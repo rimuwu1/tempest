@@ -20,6 +20,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 
@@ -460,8 +461,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (cut_.split()) return split_fit(want, vision_extra);
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
+    const int auto_def_reserve =
+        models::auto_museglimmer_reserve_mib(total_b, want, basalt::platform::is_windows());
     const program::VramReserve reserve =
-        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, auto_def_reserve, 0);
     program::log_vram_reserve("basalt museglimmer", reserve);
     const uint64_t spare = (uint64_t) reserve.mib * kMiB;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
@@ -486,6 +489,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     {
         const char* env_cow = std::getenv("BASALT_KV_COW");
         const bool opt_off = env_cow && env_cow[0] == '0';
+        const char* env_lazy = std::getenv("BASALT_KV_LAZY_VMM");
+        const bool lazy_off = env_lazy && env_lazy[0] == '0';
+        lazy_kv_vmm_ = !lazy_off && core::vmm::cow_supported();
         cow_enabled_ = (n_sess > 1) && !opt_off && core::vmm::cow_supported();
         if (cow_enabled_) {
             uint64_t h = core::conversation_store_hash_file(path, 0xC0F1EEDB12345678ull);
@@ -495,6 +501,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             cow_identity_ = core::conversation_store_hash(&gran_cow, sizeof gran_cow, h);
             basalt::log::info("basalt museglimmer", "CoW shared-prefix VMM: enabled (gran=%llu MiB, sessions=%llu)",
                               (unsigned long long) (gran_cow >> 20), (unsigned long long) n_sess);
+        } else if (lazy_kv_vmm_) {
+            const uint64_t gran_cow = core::vmm::cow_granularity();
+            basalt::log::info("basalt museglimmer", "lazy global KV VMM: enabled (gran=%llu MiB)",
+                              (unsigned long long) (gran_cow >> 20));
         }
     }
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV",
@@ -623,8 +633,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     if (req.draft) c.weights += drafter_card_bytes(pack);
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
+    const int auto_def_reserve =
+        models::auto_museglimmer_reserve_mib(c.total, want, basalt::platform::is_windows());
     const program::VramReserve reserve =
-        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, auto_def_reserve, 0);
     const bool drafter = req.draft && g.draft.layers > 0;
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);

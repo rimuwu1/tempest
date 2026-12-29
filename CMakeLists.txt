@@ -3418,6 +3418,10 @@ if(BUILD_TESTING)
     target_link_libraries(qsa_union_q4_parity_test PRIVATE model_qwen4exp_prompt_attn model_qwen4exp_kernels ${_gpu_runtime_target})
     basalt_gpu_test(NAME qsa_union_q4_parity_test COMMAND qsa_union_q4_parity_test)
 
+    add_executable(vram_auto_plan_test tests/models/vram_auto_plan_test.cpp)
+    target_include_directories(vram_auto_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    basalt_cpu_test(NAME vram_auto_plan_test COMMAND vram_auto_plan_test)
+
     add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
     target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})

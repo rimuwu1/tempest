@@ -1,10 +1,13 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -374,21 +377,28 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 a.stage_k = tmp_;
                 a.stage_v = mlp_;
                 a.stage_bytes = dead_bytes;
-            } else if (need_cells <= 262144u) {
+            } else if (need_cells <= 1048576u) {
                 const size_t rounded = ((need_cells + 32767u) & ~(size_t) 32767u);
-                const size_t target_bytes = std::min<size_t>(rounded, 262144u) * cell_bytes;
+                const size_t target_bytes = std::min<size_t>(rounded, 1048576u) * cell_bytes;
                 if (target_bytes > stage_bytes_) {
-                    cudaStreamSynchronize(st);
-                    if (stage_k_) { cudaFree(stage_k_); stage_k_ = nullptr; }
-                    if (stage_v_) { cudaFree(stage_v_); stage_v_ = nullptr; }
-                    stage_bytes_ = 0;
-                    if (cudaMalloc(&stage_k_, target_bytes) == cudaSuccess &&
-                        cudaMalloc(&stage_v_, target_bytes) == cudaSuccess) {
-                        stage_bytes_ = target_bytes;
-                    } else {
-                        (void) cudaGetLastError();
+                    size_t free_b = 0, total_b = 0;
+                    const uint64_t os_head = (uint64_t) models::os_wddm_headroom_mib(basalt::platform::is_windows()) << 20;
+                    const uint64_t extra_need = (uint64_t) (target_bytes - stage_bytes_) * 2ull;
+                    const bool mem_ok = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
+                                        free_b > os_head + extra_need;
+                    if (mem_ok) {
+                        cudaStreamSynchronize(st);
                         if (stage_k_) { cudaFree(stage_k_); stage_k_ = nullptr; }
                         if (stage_v_) { cudaFree(stage_v_); stage_v_ = nullptr; }
+                        stage_bytes_ = 0;
+                        if (cudaMalloc(&stage_k_, target_bytes) == cudaSuccess &&
+                            cudaMalloc(&stage_v_, target_bytes) == cudaSuccess) {
+                            stage_bytes_ = target_bytes;
+                        } else {
+                            (void) cudaGetLastError();
+                            if (stage_k_) { cudaFree(stage_k_); stage_k_ = nullptr; }
+                            if (stage_v_) { cudaFree(stage_v_); stage_v_ = nullptr; }
+                        }
                     }
                 }
                 if (stage_k_ && stage_v_ && need_bytes <= stage_bytes_) {
