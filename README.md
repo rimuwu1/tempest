@@ -10,6 +10,11 @@
   <img src="docs/img/tempest-glimmer-showcase.png" alt="Tempest Muse-Glimmer-1.5-30B RX 9070 XT performance showcase" width="840">
 </p>
 
+<p align="center">
+  <img src="docs/img/tempest-qwen-demo.gif" alt="Tempest live Qwen4-35B-A3B 660.8 tok/s console recording" width="49%">
+  <img src="docs/img/tempest-glimmer-demo.gif" alt="Tempest live Muse-Glimmer-1.5-30B 686.9 tok/s console recording" width="49%">
+</p>
+
 ## Why Tempest? (Relationship to Caldera & Basalt)
 
 Tempest keeps the upstream engine chassis intact and focuses specifically on consumer desktop AMD hardware:
@@ -26,9 +31,9 @@ All live numbers below were measured on **1× AMD Radeon RX 9070 XT (`gfx1201`, 
 
 | Model & Pack | Workload | Prefill | Decode | Draft Accept |
 | --- | --- | :---: | :---: | :---: |
-| **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Repeated verbatim JSON (`45` rows, `2,048` tok) / `STRUCT_200` greedy (`4,096` tok) | `1,498.9 t/s` | **`514.6 t/s`** JSON · **`666.0 t/s`** peak | `91.7%` (`1,963/2,140`) · `95.4%` (`dl=45.51`) |
+| **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Verbatim JSON (`reasoning_effort=none`) / `STRUCT_200` / `45`-row JSON | `1,568.7 t/s` | **`686.9 t/s`** peak (`662.0` warm) · **`666.0`** `STRUCT_200` · **`514.6`** `45`-row | `95.9%` (`3,750/3,909`) · `95.4%` · `91.7%` |
 | **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Code (`LRU+TTL`, `320` tok) | `505.3 t/s` | **`274.7 t/s`** | `297/480` (`61.9%`) |
-| **`Swift-Qwen4-35B-A3B-NVFP4`** (`nvfp4`, `budget=8–10 GiB`, `256K`) | Structured / Prose / Code (`spec=8` daily · `spec=32` peak) | `3,507 t/s` (`pp16K`) · **`5,919.4 t/s`** (`49.4K` med) · **`6,918.5 t/s`** (`35K`) | **`620.7`** structured JSON (`r_2630`, `tempest-demo.gif`) · **`484.5`** `json30` · **`235.7`** code · **`163.0`** prose | `95%` (`620.7`, `99.2%` VRAM) · `96.2%` struct |
+| **`Swift-Qwen4-35B-A3B-NVFP4`** (`nvfp4`, `budget=8–10 GiB`, `256K`) | Verbatim JSON (`spec=32`, `MOE=0`) / `json30` / Code / Prose | `3,120.8` (`4.6K`) · **`5,919.4`** (`49.4K`) · **`6,918.5`** (`35K`) | **`660.8`** warm (`626.0` cold, `0.0 GiB` SSD) · **`620.7`** (`r_2630`) · **`484.5`** `json30` · **`235.7`** code · **`163.0`** prose | `94.8–95.1%` (`99.7%` VRAM) |
 
 ### 2. Daily-Driver Filled Context (`17 * 23 -> 391` + 2/2 Exact Calibration Markers)
 
