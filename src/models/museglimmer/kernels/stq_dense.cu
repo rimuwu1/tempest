@@ -142,7 +142,7 @@ __global__ void __launch_bounds__(kHad) stq_dense_in_kernel(const void* x, bool 
 
 template<class Policy>
 __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, int warp, int lane,
-                                         float (*part)[kDecodeWarps][8][16], uint32_t (*wsmem)[2][256]
+                                         float (*part)[kDecodeWarps][8][16], uint32_t (*wsmem)[kDecodeStages][256]
 #if defined(BASALT_HIP_GFX12)
                                          , uint32_t (*apack)[2][32][4]
 #endif
@@ -157,15 +157,6 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
-    auto issue_half = [&](int stage, int hidx) {
-        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
-        uint4* dst4 = (uint4*) wsmem[warp][stage];
-        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
-        if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
-        }
-        cp_async_commit();
-    };
 #if defined(BASALT_HIP_GFX12)
     bk::pdl_wait();
     const int l_r = lane & 15, l_h = lane >> 4;
@@ -178,40 +169,34 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
     float rh0[8] = {};
     float rh1[8] = {};
 
-    auto load_half_regs = [&](int hidx, uint4& p0, uint4& p1) {
-        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
-        if (lane < n) p0 = src4[lane];
-        if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) p1 = src4[lane + 32];
-        }
+    // A half's 4 tiles are n 16-byte words: each lane carries two (past the last one, the last again), so the loads of the
+    // next half run beside this half's products without a branch.
+    const int q0 = min(lane, n - 1), q1 = min(lane + 32, n - 1);
+    auto half_word = [&](int hidx, int q) {
+        return reinterpret_cast<const RawWord*>(pair_tiles + (size_t) (4 * hidx) * (size_t) n)[q];
     };
-    auto store_half_smem = [&](int stage, const uint4& p0, const uint4& p1) {
-        uint4* dst4 = (uint4*) wsmem[warp][stage];
-        if (lane < n) dst4[lane] = p0;
-        if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) dst4[lane + 32] = p1;
-        }
+    auto store_half = [&](const RawWord& p0, const RawWord& p1) {
+        RawWord* dst = reinterpret_cast<RawWord*>(wsmem[warp][0]);
+        dst[q0] = p0;
+        if constexpr (!Policy::kStatic || Policy::kN > 32) dst[q1] = p1;
     };
 
     if (b0 < b1) {
-        uint4 p0{}, p1{};
-        load_half_regs(2 * b0, p0, p1);
-        int stage = 0;
+        RawWord p0 = half_word(2 * b0, q0), p1 = half_word(2 * b0, q1);
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
             basalt::gpu::wmma_v8f32 dh0 = {0, 0, 0, 0, 0, 0, 0, 0};
             basalt::gpu::wmma_v8f32 dh1 = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll 1
             for (int half = 0; half < 2; ++half) {
-                store_half_smem(stage, p0, p1);
-                const bool has_next = (half == 0) || (b + 1 < b1);
-                uint4 np0{}, np1{};
-                if (has_next) load_half_regs(2 * b + half + 1, np0, np1);
+                store_half(p0, p1);
+                const int next = min(2 * b + half + 1, 2 * b1 - 1);
+                p0 = half_word(next, q0), p1 = half_word(next, q1);
                 const uint4* xh_h = xh + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
                 uint4 h[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) h[i] = __ldg(xh_h + i * kt_stride);
-                const uint32_t* cur = wsmem[warp][stage];
+                const uint32_t* cur = wsmem[warp][0];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const uint32_t* t0 = cur + i * n;
@@ -228,9 +213,6 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
                     wmma_accum_gfx12(dh0, va0, h[i]);
                     wmma_accum_gfx12(dh1, va1, h[i]);
                 }
-                p0 = np0;
-                p1 = np1;
-                stage ^= 1;
             }
             const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
             fold_wmma_gfx12(rh0, rh1, dh0, dh1, __ldg(inv_b + t_act));
@@ -246,6 +228,15 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
         }
     }
 #else
+    auto issue_half = [&](int stage, int hidx) {
+        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
+        uint4* dst4 = (uint4*) wsmem[warp][stage];
+        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if constexpr (!Policy::kStatic || Policy::kN > 32) {
+            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+        }
+        cp_async_commit();
+    };
     if (b0 < b1) issue_half(0, 2 * b0);
     bk::pdl_wait();
 
@@ -329,7 +320,7 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, in
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_t8_kernel(DenseRowsArgs a) {
     __shared__ float part[2][kDecodeWarps][8][16];        // 4 KiB
-    alignas(16) __shared__ uint32_t wsmem[kDecodeWarps][2][256];   // 8 KiB
+    alignas(16) __shared__ uint32_t wsmem[kDecodeWarps][kDecodeStages][256];   // 8 KiB (RDNA 4: 4 KiB)
 #if defined(BASALT_HIP_GFX12)
     alignas(16) __shared__ uint32_t apack[kDecodeWarps][2][32][4];  // 4 KiB
     t8_stage<Policy>(a, blockIdx.x, threadIdx.x >> 5, threadIdx.x & 31, part, wsmem, apack);

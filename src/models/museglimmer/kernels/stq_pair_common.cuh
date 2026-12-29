@@ -316,6 +316,8 @@ __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, 
 }
 
 #if defined(BASALT_HIP_GFX12)
+using RawWord = uint32_t __attribute__((ext_vector_type(4)));   // 16 trellis bytes in registers
+
 __device__ __forceinline__ basalt::gpu::wmma_v8f16 wmma_pack_a_gfx12(const uint32_t (&af)[4]) {
     return basalt::gpu::wmma_pack_a_m16k16_f16(af[0], af[1], af[2], af[3]);
 }

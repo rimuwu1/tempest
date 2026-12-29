@@ -13,6 +13,12 @@
 namespace basalt::models::museglimmer::stq_detail {
 
 constexpr int kDecodeWarps = 4;
+// the trellis halves a warp stages: one on RDNA 4, whose next half waits in registers
+#if defined(BASALT_HIP_GFX12)
+constexpr int kDecodeStages = 1;
+#else
+constexpr int kDecodeStages = 2;
+#endif
 
 /// Cached SM count of the current CUDA device (lock-free, safe inside CUDA Graph capture).
 inline int current_device_sm_count() {
