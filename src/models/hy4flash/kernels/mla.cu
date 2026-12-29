@@ -848,6 +848,24 @@ int sm_count() {
     return cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess ? v : 0;
 }
 
+// Return true when the active device supports the dynamic shared memory required by
+// attend_mma_kernel<C, G> / attend_mma_512_fp8_kernel (RDNA 2 / gfx1030 is capped at 64 KiB LDS).
+static bool mla_mma_fits_smem(int g) {
+    const size_t need = (g == 2) ? mma_smem<2>() : mma_smem<1>();
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int max_smem = 0;
+    (void) cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    if (max_smem <= 0) {
+        (void) cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlock, dev);
+    }
+    (void) cudaGetLastError();
+    return max_smem > 0 && static_cast<size_t>(max_smem) >= need;
+}
+
 template <typename C>
 void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok, const float* sinks, const MlaArgs& a, int ring,
                  int max_cells, void* work, float* o_lat, void* stream) {
@@ -855,7 +873,7 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
     if (a.rank != mqa::kLatent || a.rope != 64 || a.heads % 8) throw std::invalid_argument("mla_attend: a 512 + 64 row and heads in eights");
     cudaStream_t st = (cudaStream_t) stream;
     if constexpr (!std::is_same_v<C, float>) {
-        if (n_tok > kAttTok && a.heads % 16 == 0) {   // a chunk of rows; a window keeps the kernel below
+        if (n_tok > kAttTok && a.heads % 16 == 0 && mla_mma_fits_smem(mma_groups(a.heads))) {   // a chunk of rows; a window keeps the kernel below
             const int g = mma_groups(a.heads);
             static std::atomic<bool> raised[64][2];
             int dev = 0;
