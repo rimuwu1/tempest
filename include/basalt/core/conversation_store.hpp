@@ -152,8 +152,9 @@ public:
     void flush(const std::function<void()>& waiting = {});
 
     /// Asynchronously prefetches a parked conversation on a background thread so a subsequent load/swap avoids
-    /// waiting on NVMe/RAM read latency. Returns false if already queued or invalid.
-    bool prefetch(const Match& m);
+    /// waiting on NVMe/RAM read latency. Set `in_files` true to keep K/V in its files for a ConversationKvRead.
+    /// Returns false if already queued or invalid.
+    bool prefetch(const Match& m, bool in_files = false);
     /// Consumes a previously prefetched conversation matching `m` (waits if still in flight).
     /// Returns false if absent, stale (store revision changed), or if prefetch failed (`error` set on check/read fault).
     bool take_prefetched(const Match& m, SavedConversation& out, std::unique_ptr<ConversationKvRead>* kv_read,
@@ -233,6 +234,7 @@ private:
     struct PrefetchRequest {
         Match match{};
         uint64_t expected_rev = 0;
+        bool in_files = false;
         bool ready = false;
         bool ok = false;
         SavedConversation saved;

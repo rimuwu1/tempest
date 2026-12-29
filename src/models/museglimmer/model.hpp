@@ -85,6 +85,8 @@ public:
     KvType layer_kv_type(int l) const { return layer_kv(kv_, pack_.geo.swa[(size_t) l]); }
     int device() const { return device_; }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
+    bool cow_enabled() const { return cow_enabled_; }
+    uint64_t cow_identity() const { return cow_identity_; }
     const model::LoadRequest& flags() const { return flags_; }
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
     bool has_drafter() const { return draft_ != nullptr; }
@@ -163,6 +165,8 @@ private:
     std::vector<core::KvFloorShape> floor_shapes_;   ///< per card: its cells' share of a conversation
     mutable vision::ImageEncoder vis_;       ///< [vision]
     uint64_t card_spare_ = 0;
+    uint64_t cow_identity_ = 0;
+    bool cow_enabled_ = false;
 };
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or

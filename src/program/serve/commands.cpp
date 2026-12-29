@@ -233,6 +233,35 @@ Flow Runtime::dispatch() {
         if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
         return Flow::next;
     }
+    if (line.rfind("PREFETCH ", 0) == 0) {   // PREFETCH [in_files=1] <id,id,...>: async NVMe read while slots decode
+        if (disk.enabled()) {
+            const char* p = line.c_str() + 9;
+            while (*p == ' ') ++p;
+            bool in_files = false;
+            if (std::strncmp(p, "in_files=1 ", 11) == 0) {
+                in_files = true;
+                p += 11;
+            }
+            std::vector<int32_t> pids;
+            while (*p) {
+                while (*p == ' ' || *p == ',') ++p;
+                if (!*p) break;
+                char* ep = nullptr;
+                const long v = std::strtol(p, &ep, 10);
+                if (ep == p) break;
+                pids.push_back((int32_t) v);
+                p = ep;
+            }
+            if (!pids.empty()) {
+                const auto m = disk.best(pids.data(), pids.size(), {}, true);
+                if (m.tokens > 0 && disk.prefetch(m, in_files)) {
+                    basalt::log::info("basalt serve", "conversation cache: prefetch queued for %lld tokens%s",
+                                      (long long) m.tokens, in_files ? " (in_files)" : "");
+                }
+            }
+        }
+        return Flow::next;
+    }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
         enc_command(line);

@@ -129,6 +129,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
+    if (!pooled_.empty()) kv_trim(0);
     graphs_.clear();
     split_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
@@ -150,17 +151,24 @@ bool Session::init(std::string& err) {
     // while the session holds a conversation. On a split each card's layers from its own pool.
     pooled_.clear();
     pooled_.resize((size_t) m_.cut().cards());
+    cow_arrays_.clear();
+    cow_active_ = m_.cow_enabled();
+    has_images_ = false;
     uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter()), err);
     if (!fixed) return false;
     for (int card = 0; card < m_.cut().cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
+        size_t next_arr = (card == 0) ? 1 : 0;   // card 0 has add_fixed at index 0
         std::vector<void*> ring_at;
         int64_t ring_cs = 0, ring_cap = 0;
         {
             std::vector<uint64_t> full, ring;
             pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
-            if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
+            if (!ring.empty()) {
+                if ((ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
+                ++next_arr;
+            }
         }
         size_t ring_next = 0;
         for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
@@ -173,9 +181,28 @@ bool Session::init(std::string& err) {
             } else {
                 const uint64_t cb = kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd);
                 c.cap = m_.context();
-                c.k = pooled.add(cb, m_.context(), err);
+                auto add_global = [&](bool is_v) -> void* {
+                    void* ptr = nullptr;
+                    if (cow_active_) {
+                        std::string cow_err;
+                        ptr = pooled.add_cow(cb, m_.context(), cow_err, 1);
+                        if (ptr) {
+                            core::ElasticArray* ea = pooled.array(next_arr);
+                            cow_arrays_.push_back({card, l, is_v, next_arr, cb, ea ? ea->step() : 0});
+                            ++next_arr;
+                            return ptr;
+                        }
+                        basalt::log::warn("basalt museglimmer", "CoW VMM add_cow failed (%s); falling back to private extent", cow_err.c_str());
+                        cow_active_ = false;
+                        cow_arrays_.clear();
+                    }
+                    ptr = pooled.add(cb, m_.context(), err);
+                    if (ptr) ++next_arr;
+                    return ptr;
+                };
+                c.k = add_global(false);
                 if (!c.k) return false;
-                c.v = pooled.add(cb, m_.context(), err);
+                c.v = add_global(true);
                 if (!c.v) return false;
                 c.cs = c.vcs = (int64_t) cb;
             }

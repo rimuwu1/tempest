@@ -9,6 +9,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -481,6 +483,20 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return {model::Status::Error, e};
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
+    {
+        const char* env_cow = std::getenv("BASALT_KV_COW");
+        const bool opt_off = env_cow && env_cow[0] == '0';
+        cow_enabled_ = (n_sess > 1) && !opt_off && core::vmm::cow_supported();
+        if (cow_enabled_) {
+            uint64_t h = core::conversation_store_hash_file(path, 0xC0F1EEDB12345678ull);
+            const uint64_t meta[4] = {(uint64_t) kv_, (uint64_t) g.n_kv, (uint64_t) g.hd, (uint64_t) g.n_layers};
+            h = core::conversation_store_hash(meta, sizeof meta, h);
+            const uint64_t gran_cow = core::vmm::cow_granularity();
+            cow_identity_ = core::conversation_store_hash(&gran_cow, sizeof gran_cow, h);
+            basalt::log::info("basalt museglimmer", "CoW shared-prefix VMM: enabled (gran=%llu MiB, sessions=%llu)",
+                              (unsigned long long) (gran_cow >> 20), (unsigned long long) n_sess);
+        }
+    }
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, pack_.has_stq ? "STQ_PAIR1 + NVFP4" : "NVFP4 as the release stores them",
                       (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));

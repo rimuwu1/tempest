@@ -16,7 +16,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.beside) on.emplace(m_.device());
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
+    if (r.pos == 0) has_images_ = false;
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    if (model::Result cw = cow_ensure_writable(r.pos, r.n_tokens); !cw.ok()) return cw;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (ds_) ds_->rewind(r.pos);   // even an interrupted read supersedes the last offer
@@ -60,6 +62,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             ++windows;
         }
         t0 += n;
+        if (cow_active_ && !has_images_) cow_share_complete_extents();
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
@@ -146,7 +149,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
+    if (pos == 0) has_images_ = false;
+    has_images_ = true;
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
+    if (model::Result cw = cow_ensure_writable(pos, n_rows); !cw.ok()) return cw;
     m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in

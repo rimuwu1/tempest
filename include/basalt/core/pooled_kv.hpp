@@ -55,6 +55,10 @@ public:
     /// Promotes array `array_idx`'s private extent at `extent_idx` into `shared.prefix_table`.
     bool share_prefix_extent(size_t array_idx, uint64_t extent_idx, const PrefixExtentKey& key,
                              SharedKvPool& shared, std::string& err);
+    /// Shares array `array_idx`'s private extent at `extent_idx` under `key`, or deduplicates it onto an existing
+    /// shared extent (freeing the duplicate private physical handle back to `shared.pool`).
+    bool share_or_dedup_extent(size_t array_idx, uint64_t extent_idx, const PrefixExtentKey& key,
+                               SharedKvPool& shared, bool& deduplicated, std::string& err);
     /// Triggers CoW divergence on array `array_idx` across `[byte_off, byte_off + byte_len)` updating `shared.pool`.
     bool cow_diverge(size_t array_idx, uint64_t byte_off, uint64_t byte_len, SharedKvPool& shared,
                      void* stream, std::string& err, uint64_t keep_free = 0);

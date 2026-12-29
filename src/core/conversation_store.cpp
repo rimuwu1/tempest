@@ -643,7 +643,7 @@ void ConversationStore::prefetch_worker() {
             prefetch_busy_ = true;
             req = std::move(prefetch_req_);
         }
-        req->ok = load(req->match, req->saved, req->error, &req->kv_read);
+        req->ok = load(req->match, req->saved, req->error, req->in_files ? &req->kv_read : nullptr);
         req->ready = true;
         {
             std::lock_guard<std::mutex> lk(prefetch_mu_);
@@ -654,7 +654,7 @@ void ConversationStore::prefetch_worker() {
     }
 }
 
-bool ConversationStore::prefetch(const Match& m) {
+bool ConversationStore::prefetch(const Match& m, bool in_files) {
     if (!open_ || m.tokens <= 0 || m.entry_id == 0) return false;
     uint64_t rev = 0;
     {
@@ -664,6 +664,7 @@ bool ConversationStore::prefetch(const Match& m) {
     auto req = std::make_unique<PrefetchRequest>();
     req->match = m;
     req->expected_rev = rev;
+    req->in_files = in_files;
     {
         std::lock_guard<std::mutex> lk(prefetch_mu_);
         if (!prefetch_thread_.joinable()) {
@@ -682,7 +683,7 @@ bool ConversationStore::take_prefetched(const Match& m, SavedConversation& out,
     if (!prefetch_req_ && !prefetch_busy_) return false;
     prefetch_cv_.wait(lk, [&] { return !prefetch_busy_; });
     if (!prefetch_req_ || !prefetch_req_->ready) return false;
-    if (!prefetch_matches(prefetch_req_->match, m)) return false;
+    if (!prefetch_matches(prefetch_req_->match, m) || prefetch_req_->in_files != (kv_read != nullptr)) return false;
     auto req = std::move(prefetch_req_);
     lk.unlock();
 

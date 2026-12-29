@@ -75,6 +75,9 @@ public:
     /// Promotes a private extent at `off` into `shared` (or reuses an existing entry) and tracks it as shared.
     std::shared_ptr<SharedPrefixExtent> share_extent(uint64_t off, const PrefixExtentKey& key,
                                                      SharedPrefixTable& table, std::string& err);
+    /// Replaces a private extent at `off` with an existing shared extent `ext`, freeing the private handle.
+    bool replace_with_shared(uint64_t off, const std::shared_ptr<SharedPrefixExtent>& ext,
+                             uint64_t& freed_private, std::string& err);
     /// Copy-on-Write: ensures every extent intersecting `[off, off + bytes)` is privately owned (allocates a private
     /// handle, copies the shared bytes D2D, unmaps the shared alias only on this array).
     /// Returns bytes newly allocated (for KvPool accounting), and sets `newly_allocated`.
@@ -82,6 +85,8 @@ public:
                          uint64_t& newly_allocated, uint64_t& released_shared, std::string& err, void* stream = nullptr);
     /// True if any extent intersecting `[off, off + bytes)` is currently shared.
     bool is_shared(uint64_t off, uint64_t bytes) const;
+    /// Total bytes of shared extents intersecting `[off, off + bytes)` (used for pre-checking pool budget).
+    uint64_t shared_bytes_in_range(uint64_t off, uint64_t bytes) const;
     /// Releases all extents (releasing shared refs via `table` when provided). Returns freed private+unreffed-shared bytes.
     uint64_t trim_cow(uint64_t bytes, SharedPrefixTable* table);
     /// Physical bytes mapped exclusively by this array (shared extents excluded).

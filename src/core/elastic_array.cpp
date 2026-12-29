@@ -285,12 +285,61 @@ std::shared_ptr<SharedPrefixExtent> ElasticArray::share_extent(uint64_t off, con
     return nullptr;
 }
 
+bool ElasticArray::replace_with_shared(uint64_t off, const std::shared_ptr<SharedPrefixExtent>& ext,
+                                       uint64_t& freed_private, std::string& err) {
+    freed_private = 0;
+    if (!cow_ || unusable_ || !base_ || !ext || ext->handle == 0) {
+        err = "replace_with_shared: invalid CoW array or extent";
+        return false;
+    }
+    for (Extent& e : extents_) {
+        if (e.off != off) continue;
+        if (e.shared) return e.shared == ext;
+        if (e.bytes != ext->bytes) {
+            err = "replace_with_shared: extent byte size mismatch";
+            return false;
+        }
+        const OnDevice on_device(device_);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            unusable_ = true;
+            err = "replace_with_shared: device sync failed";
+            return false;
+        }
+        if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) {
+            unusable_ = true;
+            err = "replace_with_shared: unmap(private) failed";
+            return false;
+        }
+        if (!vmm::map_handle(base_ + e.off, ext->bytes, ext->handle)) {
+            unusable_ = true;
+            err = "replace_with_shared: map_handle(shared) failed";
+            return false;
+        }
+        ++ext->refs;
+        freed_private = e.bytes;
+        e.handle = ext->handle;
+        e.shared = ext;
+        return true;
+    }
+    err = "replace_with_shared: extent offset not found";
+    return false;
+}
+
 bool ElasticArray::is_shared(uint64_t off, uint64_t bytes) const {
     const uint64_t end = off + bytes;
     for (const Extent& e : extents_) {
         if (e.shared && e.off < end && (e.off + e.bytes) > off) return true;
     }
     return false;
+}
+
+uint64_t ElasticArray::shared_bytes_in_range(uint64_t off, uint64_t bytes) const {
+    const uint64_t end = off + bytes;
+    uint64_t total = 0;
+    for (const Extent& e : extents_) {
+        if (e.shared && e.off < end && (e.off + e.bytes) > off) total += e.bytes;
+    }
+    return total;
 }
 
 bool ElasticArray::ensure_writable(uint64_t off, uint64_t bytes, uint64_t keep_free, SharedPrefixTable* table,

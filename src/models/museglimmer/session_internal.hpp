@@ -185,6 +185,8 @@ public:
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    model::Result cow_ensure_writable(int64_t pos, int64_t n_tokens);
+    void cow_share_complete_extents();
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
     int prefill_beside_rows() const override { return 1; }
@@ -244,6 +246,17 @@ private:
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
+    struct CowArrayRef {
+        int card = 0;
+        int layer = 0;
+        bool is_v = false;
+        size_t array_idx = 0;
+        uint64_t cb = 0;
+        uint64_t step = 0;
+    };
+    std::vector<CowArrayRef> cow_arrays_;
+    bool cow_active_ = false;
+    bool has_images_ = false;
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows

@@ -9,6 +9,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    if (model::Result cw = cow_ensure_writable(r.pos, r.n_tokens); !cw.ok()) return cw;
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -134,6 +135,10 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     }
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
         err = b.message;
+        return false;
+    }
+    if (model::Result cw = cow_ensure_writable(r.pos, r.n_tokens); !cw.ok()) {
+        err = cw.message;
         return false;
     }
     return true;

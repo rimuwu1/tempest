@@ -323,27 +323,38 @@ Flow Request::restore() {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
                               why ? "the match left the disk tier while RAM was made for it"
                                   : basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
-            incoming_kv.reset();
-            basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
-                              "dropped", de.c_str());
         } else {
+            bool from_prefetch = false;
+            bool loaded = false;
+            if (runtime_.disk.take_prefetched(on_disk, image, in_files ? &incoming_kv : nullptr, de)) {
+                from_prefetch = true;
+                loaded = true;
+            } else if (de.empty()) {
+                loaded = runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr);
+            }
+            if (!loaded) {
+                incoming_kv.reset();
+                basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
+                                  "dropped", de.c_str());
+            } else {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            const char* src_tag = from_prefetch ? " (prefetched)" : "";
             if (incoming_kv) {
                 uint64_t kv_bytes = 0;
                 for (size_t i = 0; i < incoming_kv->layers(); ++i)
                     for (int b = 0; b < 5; ++b) kv_bytes += incoming_kv->bytes(i, b);
-                basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
+                basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk%s in %.1f ms "
                                   "(%.2f GB of running state; %.2f GB of K/V go from the files into the session at "
-                                  "the restore)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9,
+                                  "the restore)", (long long) on_disk.tokens, src_tag, ms, (double) image.bytes() / 1e9,
                                   (double) kv_bytes / 1e9);
             } else {
-                basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
-                                  "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
+                basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk%s in %.1f ms "
+                                  "(%.2f GB of state)", (long long) on_disk.tokens, src_tag, ms, (double) image.bytes() / 1e9);
             }
             incoming.emplace(std::move(image));
             in_tokens = on_disk.tokens;
             in_live = true;
+            }
         }
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);

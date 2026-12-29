@@ -191,19 +191,42 @@ bool PooledKv::share_prefix_extent(size_t array_idx, uint64_t extent_idx, const 
     return a.share_extent(extent_idx * a.step(), key, shared.prefix_table, err) != nullptr;
 }
 
+bool PooledKv::share_or_dedup_extent(size_t array_idx, uint64_t extent_idx, const PrefixExtentKey& key,
+                                     SharedKvPool& shared, bool& deduplicated, std::string& err) {
+    deduplicated = false;
+    if (array_idx >= arrays_.size()) { err = "share_or_dedup_extent: bad array index"; return false; }
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    ElasticArray& a = *arrays_[array_idx];
+    const uint64_t off = extent_idx * a.step();
+    if (a.is_shared(off, a.step())) return true;
+    if (auto existing = shared.prefix_table.find(key)) {
+        uint64_t freed = 0;
+        if (!a.replace_with_shared(off, existing, freed, err)) return false;
+        if (freed > 0) shared.pool.give(freed);
+        deduplicated = freed > 0;
+        return true;
+    }
+    return a.share_extent(off, key, shared.prefix_table, err) != nullptr;
+}
+
 bool PooledKv::cow_diverge(size_t array_idx, uint64_t byte_off, uint64_t byte_len, SharedKvPool& shared,
                            void* stream, std::string& err, uint64_t keep_free) {
     if (array_idx >= arrays_.size()) { err = "cow_diverge: bad array index"; return false; }
     const std::lock_guard<std::mutex> lk(shared.mu);
     ElasticArray& a = *arrays_[array_idx];
-    uint64_t newly = 0, released = 0;
-    if (!a.ensure_writable(byte_off, byte_len, keep_free, &shared.prefix_table, newly, released, err, stream))
-        return false;
-    if (newly > 0 && !shared.pool.take(newly)) {
-        // Note: already mapped above; keep accounting honest by expanding/warning if budget was exceeded.
-        err = "cow_diverge: pool budget exceeded after split";
+    const uint64_t need = a.shared_bytes_in_range(byte_off, byte_len);
+    if (need == 0) return true;
+    if (!shared.pool.take(need)) {
+        err = "cow_diverge: pool has no room for CoW split";
         return false;
     }
+    uint64_t newly = 0, released = 0;
+    if (!a.ensure_writable(byte_off, byte_len, keep_free, &shared.prefix_table, newly, released, err, stream)) {
+        shared.pool.give(need);
+        return false;
+    }
+    if (newly < need) shared.pool.give(need - newly);
+    else if (newly > need) (void) shared.pool.take(newly - need);
     if (released > 0) shared.pool.give(released);
     return true;
 }
