@@ -1,46 +1,117 @@
 # Tempest
 
-**Tempest is a Windows-first RDNA 4 port of Basalt** (`.basalt` pack format), tuned for the **AMD Radeon RX 9070 XT (`gfx1201`, 16 GB VRAM / 32 GB RAM)**: full **256K** context, headline decode and prefill speeds, RDNA 3 presets (RDNA 3 max, RDNA 4 first-class), and a **zero-VRAM native Rust launcher**. It remains a single-binary AMD ROCm/HIP inference engine and OpenAI-compatible server for RDNA 2/3/3.5/4 GPUs on Windows and Linux.
+**Tempest is a consumer single-GPU Windows & RDNA 3/4 inference engine** tuned for **8–16 GB VRAM, 16–32 GB DDR5 RAM, and NVMe SSDs** (with dynamic auto-scaling up to 24 GB+ GPUs and Linux ROCm). Built on top of [Caldera](https://github.com/yassinsolim/caldera) and [Basalt](https://github.com/jesdga95/basalt), it delivers full **256K–512K** filled contexts, RDNA 4 pipelined attention and speculative decoding, live multi-slot CoW prefix sharing, and a zero-VRAM native desktop launcher.
 
 <p align="center">
-  <img src="docs/img/tempest-showcase.png" alt="Tempest RX 9070 XT performance showcase" width="840">
+  <img src="docs/img/tempest-showcase.png" alt="Tempest Qwen4-35B-A3B RX 9070 XT performance showcase" width="840">
 </p>
 
 <p align="center">
-  <img src="docs/img/tempest-demo.gif" alt="Tempest launcher demo" width="840">
+  <img src="docs/img/tempest-glimmer-showcase.png" alt="Tempest Muse-Glimmer-1.5-30B RX 9070 XT performance showcase" width="840">
 </p>
 
-## Highlights
+## Why Tempest? (Relationship to Caldera & Basalt)
 
-- **Muse-Glimmer `prep_stq_kernel` fusion**: fuses STQ `qgkv` output dequant directly into attention prep (`-52` launches/pass, `799 → 747`, `vgpr=21, spill=0, priv=0`) across `int8`, `fp8`, `nvfp4`, and `fp16` KV caches.
-- **Glimmer `STQ SCALE=false` (`gfx12`)**: skips per-weight `0x6c00` FP16 multiply and folds exact `2^12` scaling in FP32 (`+6.3%` prose / `+7.7%` math).
-- **Qwen4 streamed MoE prefill**: `per = ring/2` batching (`+3.6%` median `49.4K` prefill, deadlock-safe for `ring >= 32`).
-- **Qwen4 `gfx12` decode & parity**: fused persistent `T=1` shared expert on `gfx12`, GDN register row norms (`#3718`), 5120-wide BF16 `norm_pack` in registers (`#3758`), and extended `hc_fp8_mix_parity` (`T=1..32` + bit-exact `a.xq`).
-- **Multi-arch AMD ROCm/HIP backend**: inherits full RDNA 4 (`gfx1201`, `gfx1200`), RDNA 3.5 (`gfx1151`, `gfx1150`), RDNA 3 (`gfx1100`–`gfx1103`), and RDNA 2 (`gfx1030`–`gfx1032`) support from upstream.
+Tempest keeps the upstream engine chassis intact and focuses specifically on consumer desktop AMD hardware:
 
-## Benchmarks
+1. **Opinionated Windows & RDNA 3/4 desktop stack** — native launcher, Tauri desktop shell, live ADLX GPU telemetry, Windows HIP non-cooperative spinlock and doorbell hardening (`6afbcf6`), and a strict `> 0.5%` `gfx1201` regression blocklist tracked in [`TEMPEST_FORK.md`](TEMPEST_FORK.md).
+2. **Memory & concurrency features for 8–16 GB cards** — `q4_0` and `k8v5` `--kv-disk` with 2-blocks-per-4K split-scale packing and sequential `256 KiB` NVMe extent coalescing, pipelined `uint4` RDNA 4 `q4_0` union prompt attention, `StrideKV` (`--kv-disk-stride`), live HIP VMM Copy-on-Write shared-prefix KV, lazy `2 MiB` global KV VMM on `Muse-Glimmer`, async NVMe `ConversationStore::prefetch()`, and dynamic `--kv-disk auto` / `--kv-resident auto` + OS-aware WDDM headroom sizing.
+3. **Upstream-friendly fork** — never runs wholesale merges; cherry-picks from Caldera and Basalt commit-by-commit through the 4-bucket triage gate in [`TEMPEST_FORK.md`](TEMPEST_FORK.md). Self-contained HIP fixes remain easy to send upstream.
 
-Measured locally on the RX 9070 XT (`gfx1201`, 16 GB VRAM / 32 GB RAM, Windows 11, AMD HIP SDK):
+## Verified Benchmarks
 
-- **Qwen4-35B-A3B** (`Swift-Qwen4-35B-A3B-NVFP4.basalt`, 256K, `--kv nvfp4`): struct decode **282.0 t/s** daily-driver, **484.5 t/s** peak (`--spec 32` + fused shared expert); code peak **235.7 t/s**; prefill **3,507 t/s** (`pp16K`, `--resident-budget-gib 8`), up to **6,918.5 t/s** at 35K; **5,355.8 t/s** prefill at **246K** context; 4-slot aggregate **471.7 t/s**.
-- **Muse-Glimmer-1.5-30B** (`STQ-3.00bpw-Attn3.50.basalt`, 256K, dynamic GPU vision): **218.6 t/s** code / **132.0** math / **108.5** prose; **1,323 t/s** `pp4K`; **903 t/s** image prefill; `3.2s` load.
+All live numbers below were measured on **1× AMD Radeon RX 9070 XT (`gfx1201`, 16 GB VRAM) · Ryzen 5 7500F · 32 GB DDR5 · Windows 11 · NVMe SSD** and recorded verbatim in `benchmarks.md`.
 
-Full tables, flags, and pack/OS fairness notes: [docs/benchmarks/rx-9070-xt.md](docs/benchmarks/rx-9070-xt.md). Cross-engine comparisons on upstream Linux ROCm hardware: [vs-radiance](docs/benchmarks/vs-radiance.md) · [vs-strata](docs/benchmarks/vs-strata.md).
+### 1. Peak Speed
 
-## Tempest Launcher (Zero-VRAM Native Client)
+| Model & Pack | Workload | Prefill | Decode | Draft Accept |
+| --- | --- | :---: | :---: | :---: |
+| **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Repeated verbatim JSON (`45` rows, `2,048` tok) | `1,498.9 t/s` | **`514.6 t/s`** | `1,963/2,140` (`91.7%`) |
+| **`Muse-Glimmer-1.5-30B`** (`STQ-3.00bpw`, `nvfp4`, `spec=16`, `256K`) | Code (`LRU+TTL`, `320` tok) | `505.3 t/s` | **`274.7 t/s`** | `297/480` (`61.9%`) |
+| **`Swift-Qwen4-35B-A3B-NVFP4`** (`nvfp4`, `budget=8 GiB`, `256K`) | Structured / Prose / Code (`spec=8`, `chunk_attn`) | `3,507 t/s` (`pp16K`) · **`5,919.4 t/s`** (`49.4K` med) | **`296.7`** struct · **`160.6`** code · **`155.5`** prose | `96.2%` struct |
 
-A native Rust launcher in [`launcher/`](launcher/) that never touches VRAM — the whole UI renders through `iced`'s `tiny-skia` software backend (**0 MiB VRAM**), leaving every byte of the card for the engine:
+### 2. Daily-Driver Filled Context (`17 * 23 -> 391` + 2/2 Exact Calibration Markers)
 
-- **Model manager** — scans installed `.basalt` / `.caldera` packs with a curated recommended catalog per VRAM tier.
-- **VRAM app closer** — lists GPU-memory-holding processes (tiered, critical apps protected), closes selected ones, and emits an exact Admin PowerShell command for elevated ones.
-- **Built-in chat** — talk to the loaded model in-window.
-- **API request log** — JSONL usage log with prompt/decode tok/s, draft acceptance, wall time, and status per request.
-- **`pi` / OpenCode config sync** — atomic JSON sync (with `.bak` backup) to `~/.pi/agent/models.json` and `~/.config/opencode/opencode.json`.
-- **GPU/RAM auto-detect + preset calibration** — detects your Radeon card, VRAM, and system RAM, matches a preset from [docs/presets.md](docs/presets.md), and writes calibrated serve flags.
+| Model & Config | Filled Tokens | Context | Prefill | Decode | Backing / VRAM | Checks |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen4` `q4_0 --kv-disk --kv-resident 20480`** (`spec=0`) | `36,721` | `256K` | **`4,433.4 t/s`** | `102.7 t/s` | `1,170.05 MiB` NVMe | `391` + 2/2 PASS |
+| **`Qwen4` `q4_0 --kv-disk --kv-resident 20480`** (`spec=8`) | `36,721` | `256K` | **`4,719.6 t/s`** | `122.0 t/s` (`58.2%`) | `1,170.05 MiB` NVMe | `391` + 2/2 PASS |
+| **`Qwen4` `q4_0 --kv-disk --kv-resident 20480`** (`spec=8`) | **`240,177`** | `256K` | **`6,130.7 t/s`** (`41.74s` wall) | **`103.5 t/s`** (`63.3%`) | `1,269.39 MiB` NVMe | `391` + 2/2 PASS |
+| **`Qwen4` `q4_0 --kv-disk --kv-resident 20480`** (`spec=8`) | **`480,177`** | `512K` | **`5,322.8 t/s`** (`93.05s` wall) | **`92.9 t/s`** (`59.5%`) | `2,538.58 MiB` NVMe | `391` + 2/2 PASS |
+| **`Muse-Glimmer` `nvfp4`** (`spec=16`, `--vision off`) | `122,936` | `256K` | **`1,416.3 t/s`** | **`110.8 t/s`** (`29.1%`) | `2,654 MiB` free | 2/2 PASS |
+| **`Muse-Glimmer` `nvfp4`** (`spec=16`, `--vision off`) | **`233,600`** | `256K` | **`1,120.0 t/s`** | **`93.2 t/s`** (`29.4%`) | `2,654 MiB` free | `391` + 2/2 PASS |
+| **`Muse-Glimmer` `nvfp4` lazy VMM** (`spec=16`, auto `384 MiB` reserve, `DXGI=0`) | `13,092` | **`512K`** | **`1,688.0 t/s`** (`4.89×` vs `345.3` cliff) | **`150.6 t/s`** (`32.6%`) | **`3,590 MiB` free** (`KV pool 3.12 GiB`) | `391` + 2/2 PASS |
 
-## GPU Presets
+*Note:* The `Muse-Glimmer` `512K` lazy VMM run (`1,688.0 t/s` pp, `1,492.1 t/s` pp / `510.3 t/s` tg on repeated JSON) eliminated the `345.3 t/s` Windows WDDM prefill cliff with **no** manual `--vram-reserve-mib` override. At `ctx=262144`, `Muse-Glimmer` also scales across `15.6K` (`1,684.2 pp / 118.5 tg`), `31.0K` (`1,650.6 pp / 107.1 tg`), and `61.6K` (`1,568.9 pp / 109.8 tg`) with 2/2 exact markers.
 
-Game-style preset recipes in [`launcher/src/hardware_presets.rs`](launcher/src/hardware_presets.rs), calibrated per card: **RDNA 4 first-class** (16 GB / 32 GB, 16 GB / 16 GB, 8 GB / 32 GB) and **RDNA 3 supported** (24 GB / 32 GB, 16 GB / 32 GB, 12 GB / 32 GB, 8 GB / 32 GB), each with a recommended model pack, `--kv`, `--resident-budget-gib`, `--spec`, `--vision`, and context. `BASALT_KRATER_MOE` is `gfx12`-only and gated to `--spec <= 8`. Full recipes and matching rules: [docs/presets.md](docs/presets.md).
+### 3. Multi-Agent Concurrency
+
+| Feature / Benchmark | Config | Baseline | With Feature | Parity / Errors |
+| --- | --- | :---: | :---: | :---: |
+| **Live CoW Shared-Prefix VMM** (`Muse-Glimmer`) | `ctx=65536`, `--max-running 4`, `4 × 32,200` tok shared prefix (`--spec 0`) | `KV pool 3.56 GiB` · `91.33–91.45s` | **`KV pool 4.47 GiB` (`+931 MiB`)** · **`52` shared `2 MiB` extents (`312.0 MiB` freed, `3.0×` prefix reduction)** · `91.35–91.51s` (`0.0%` overhead) | `4/4` bit-exact · `8/8` markers |
+| **Async NVMe `ConversationStore::prefetch()`** (`Muse-Glimmer`) | `ctx=40960`, `--max-running 2`, `6 × 24,064`-tok cycle | `disk_read 43.1 ms` · `swap_admit 308.8 ms` · `31.0 t/s` | **`disk_read 20.0 ms` (`-53.6%`, `0.0 ms` on prefetched swaps)** · **`swap_admit 279.2 ms` (`-9.6%`)** · `31.3 t/s` (`+1.0%`) | `6/6` hits · `0` errors |
+| **Multi-Slot Aggregate** (`Qwen4` `Swift-NVFP4`) | `16K` ctx, `nvfp4`, `budget=8 GiB` | `1×`: `120.1 t/s` | `2×`: **`219.7 t/s`** (`1.83×`) · `4×`: **`471.7 t/s`** (`3.93×`) | Verified |
+
+### 4. Dynamic VRAM Scaling (8 / 12 / 16 / 24 GB+ & Linux / Dual-GPU)
+
+Tempest ships formula-driven `os_wddm_headroom_mib` (`768 MiB` Windows / `256 MiB` Linux), `auto_museglimmer_reserve_mib`, and `--kv-disk auto` / `--kv-resident auto` (verified by `vram_auto_plan_test.exe`). **Only the 1× RX 9070 XT 16 GB row is hardware-measured**; the other tiers show the formula-driven `auto` sizing decisions.
+
+| VRAM Tier / Example GPUs | Status | Reserve / OS Headroom | `Qwen4` `int8 @ 512K` Auto Decision (`vram_auto_plan_test`) |
+| --- | :---: | :---: | --- |
+| **8 GB** (RX 7600 / 9060 XT) | Formula-verified | `768 MiB` Win / `256 MiB` Linux | Auto `--kv-disk`, `resident` clamped `[4096, 8192]` (`disk=1, res=8192, usable=3.57 GiB, spec_cap=4`) |
+| **12 GB** (RX 7700 XT / 9070 GRE) | Formula-verified | `768 MiB` Win / `256 MiB` Linux | Auto `--kv-disk` under pressure (`6G free`: `disk=1, res=16384, spec_cap=4`); `100% VRAM` when full KV fits |
+| **16 GB** (RX 7800 XT / **9070 XT**) | **Hardware-verified** | `768 MiB` Win · Glimmer `512/384 MiB` (`256K/512K`) | Full `256K`–`512K` filled (`6G free` sim: `disk=1, res=132724, spec_cap=8`); live `q4_0 --kv-disk` `512K` verified |
+| **24 GB+** (RX 7900 XTX / dual GPU / Linux) | Formula-verified | `256 MiB` Linux · Glimmer `1024 MiB` | Stays **100% VRAM** with zero disk overhead (`24G Linux int8 256K`: `disk=0, usable=20.07 GiB`) |
+
+## Tempest Launcher & Desktop App
+
+Both the native Rust launcher ([`launcher/`](launcher/), `iced 0.13` + `tiny-skia` software renderer, **0 MiB VRAM**) and the Tauri desktop shell ([`desktop/`](desktop/), sharing the same Rust core modules) provide:
+
+- **Lazy-start / auto-wind-down reverse proxy daemon** with configurable idle unload timeouts and live active-request tracking.
+- **Console visualizer** with decode/prefill sparklines, request log (tok/s, cached tokens, draft acceptance), slots view, hardware stats, and an interactive **hex MoE expert spill map** (`VRAM` / `peer` / `RAM` / `SSD` + heat).
+- **One-click model & hardware presets** (`launcher/src/hardware_presets.rs`) covering RDNA 4 (`16G/32G`, `16G/16G`, `8G/32G`) and RDNA 3 (`24G/32G`, `16G/32G`, `12G/32G`) with context (`64K`–`512K`), KV format, RAM budget, and vision selectors.
+- **Live `/metrics` & ADLX GPU telemetry** (temperature, VRAM used/total, power draw) using a single pooled `reqwest::Client`.
+- **Native `pi --mode rpc` multi-session & subagent harness** plus Paseo workspace integration and atomic `~/.pi` / OpenCode config sync.
+- **Windows VRAM/RAM cleaner** (`vram_apps.rs`, `CREATE_NO_WINDOW`) listing GPU-memory-holding apps with tiered protection.
+
+## Quick Start
+
+### Build (Windows, AMD HIP SDK)
+
+```powershell
+git clone https://github.com/rimuwu1/tempest.git
+cd tempest
+cmake -S . -B build-hip-win -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS="qwen4exp;museglimmer" -DBASALT_HIP_ARCHES="gfx1201"
+cmake --build build-hip-win --target basalt -j 8
+```
+
+### Build (Linux, ROCm 6.3+ / 7.x)
+
+```sh
+git clone https://github.com/rimuwu1/tempest.git
+cd tempest
+cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS=all -DBASALT_HIP_ARCHES="gfx1201;gfx1200;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1030"
+cmake --build build --target basalt basalt-bench basalt-device -j
+```
+
+### Recommended Daily-Driver Commands
+
+```powershell
+# Qwen4-35B-A3B: 256K-512K filled context with automatic NVMe KV spill
+.\bin\tempest.exe serve --model Swift-Qwen4-35B-A3B-NVFP4.basalt `
+  --kv q4_0 --kv-disk auto --kv-resident auto --max-context 524288 `
+  --resident-budget-gib 8 --spec 8 --max-running 1
+
+# Muse-Glimmer-1.5-30B: 512K with lazy 2 MiB global KV VMM & auto reserve
+.\bin\tempest.exe serve --model Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt `
+  --kv nvfp4 --max-context 524288 --spec 16 --max-running 1
+
+# Muse-Glimmer-1.5-30B: 4 concurrent sessions with live CoW shared-prefix VMM
+.\bin\tempest.exe serve --model Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt `
+  --kv nvfp4 --max-context 65536 --spec 16 --max-running 4
+```
+
+Launch the zero-VRAM native client from `launcher/` (`cargo run --release`) or the Tauri shell from `desktop/`. See [docs/building.md](docs/building.md), [docs/running.md](docs/running.md), and [TEMPEST_FORK.md](TEMPEST_FORK.md) for full CLI flags, tests, and fork policy.
 
 ## Supported GPUs
 
@@ -51,64 +122,16 @@ Game-style preset recipes in [`launcher/src/hardware_presets.rs`](launcher/src/h
 | **RDNA 3** | `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103` | RX 7900 XTX (24 GB), RX 7900 XT (20 GB), RX 7800 XT (16 GB) | Full support |
 | **RDNA 2** | `gfx1030` (`gfx1031`, `gfx1032`) | Radeon PRO V620 (32 GB), RX 6800 / 6800 XT / 6900 XT | Supported on `gfx1030` |
 
-## Quick Start
-
-### Windows (AMD HIP SDK)
-
-```powershell
-git clone https://github.com/rimuwu1/tempest.git
-cd tempest
-cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS="qwen4exp;museglimmer" -DBASALT_HIP_ARCHES="gfx1201"
-cmake --build build --target basalt -j 8
-.\bin\tempest.exe serve models\Qwen4-35B-A3B-NVFP4.basalt --port 8080
-```
-
-### Linux (ROCm 6.3+ / 7.x)
-
-```sh
-git clone https://github.com/rimuwu1/tempest.git
-cd tempest
-cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS=all -DBASALT_HIP_ARCHES="gfx1201;gfx1200;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1030"
-cmake --build build --target basalt basalt-bench basalt-device -j
-./bin/tempest serve models/Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera --port 8080
-```
-
 > **RDNA 2 (`gfx1030`) on Linux ROCm:** launch with `HSA_ENABLE_SDMA=0` (or `GPU_MAX_HW_QUEUES=2`) if transfers stall.
-
-See [docs/building.md](docs/building.md) and [docs/running.md](docs/running.md) for full build flags, CLI options, and API usage.
-
-## Build & Calibrate with Your Coding Agent
-
-Paste this into your coding agent (Claude Code, `pi`, OpenCode, …) to have it detect your hardware, build, and calibrate Tempest end to end:
-
-```text
-Build and calibrate Tempest for my machine.
-
-1. Detect my hardware: GPU name, VRAM GiB, and system RAM GiB
-   (Windows PowerShell: Win32_VideoController .Name / .AdapterRAM,
-   Win32_OperatingSystem .TotalVisibleMemorySize).
-2. Map my GPU to its arch: gfx1201 (RX 9070 XT / R9700), gfx1200 (RX 9060 XT),
-   gfx1100 (RX 7900 XTX / XT), gfx1101 (RX 7800 XT / 7700 XT), gfx1102 (RX 7600).
-3. Build for that arch only:
-     cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP \
-       -DBASALT_MODELS="qwen4exp;museglimmer" -DBASALT_HIP_ARCHES="<my arch>"
-     cmake --build build --target basalt -j 8
-4. Apply the matching preset's flags from docs/presets.md (--max-context, --kv,
-   --resident-budget-gib, --spec, --vision) and save them into the launcher config
-   under launcher/. On gfx12 only, set BASALT_KRATER_MOE=1 when spec <= 8.
-5. Smoke check: serve the recommended pack, then verify 17*23 == 391, an exact
-   verbatim JSON echo, and one short (~1-4K token) prefill for throughput.
-6. Report the preset id, build result, smoke numbers, and the saved config.
-```
 
 ## Credits
 
 Tempest builds on the work of these open-source projects:
 
-- **[Basalt](https://github.com/jesdga95/basalt)** (MIT) — core single-binary engine, `.basalt` pack format, speculative decoding, prefix cache, and serving stack.
 - **[Caldera](https://github.com/yassinsolim/caldera)** (MIT) — AMD ROCm/HIP backend, multi-arch RDNA 2/3/3.5/4 WMMA kernels, and calibrated NVFP4/STQ packs.
+- **[Basalt](https://github.com/jesdga95/basalt)** (MIT) — core single-binary engine, `.basalt` pack format, speculative decoding, prefix cache, and serving stack.
 - **[Krater](https://github.com/syntstar/krater)** — host-alias / wait primitives and `krater_moe` ideas explored on `gfx1201`.
-- **[Valinor](https://github.com/chaples55/valinor-llm)** — RDNA 4 / RX 9070 XT kernel reference and benchmarks.
+- **[Valinor](https://github.com/chaples55/valinor-llm)** — RDNA 4 / RX 9070 XT kernel reference and DXGI budget pattern.
 - **[Strata](https://github.com/Niko1221/Strata)** (MIT) — the project Basalt forked.
 - **[Infernix](https://github.com/Wallawalla47/Infernix)** (Apache-2.0) — adapted inference kernels.
 - **[ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT) — quantization formats and foundational kernels.
