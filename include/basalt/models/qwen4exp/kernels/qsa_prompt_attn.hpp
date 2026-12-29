@@ -63,6 +63,14 @@ bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, co
                                 void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
                                 float* q_scales = nullptr);
 
+/// Pipelined uint4 Q4_0 block-union attention on RDNA 4 (gfx1200/gfx1201): takes FWHT-rotated FP32 `q` and BF16 `q_full`
+/// gates, decodes block_q4_0 (18 B/32 elems) in LDS, applies inverse FWHT-256 + gate + optional RowQ in the epilogue.
+/// Returns false (nothing launched) on unsupported arch, geometry, or KV format.
+bool qsa_prompt_attn_union_q4_bf16(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                   int64_t cap, const QsaShapes& s, const uint16_t* q_full, uint16_t* out16, int64_t n_q,
+                                   void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
+                                   float* q_scales = nullptr);
+
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void qsa_prompt_union_warm();
 }  // namespace basalt::kernels

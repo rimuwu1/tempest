@@ -321,11 +321,17 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
         return false;
     }
-    const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
-                         basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
-                                                                m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
-                                                                (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
-    const bool gated = m.qsa_bf16 || rows_i8 ||
+    const bool q4_union = m.qsa_q4_bf16 && st.kv_q4 && !st.kv_fp4 && !st.kv_hybrid && !st.kv_k8v5 &&
+                          basalt::kernels::qsa_prompt_attn_union_q4_bf16(
+                              m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
+                              tp_bytes, m.cs, (int8_t*) plane,
+                              plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr);
+    const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (q4_union && plane != nullptr) ||
+                         (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
+                          basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
+                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
+                                                                 (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
+    const bool gated = m.qsa_bf16 || q4_union || rows_i8 ||
                        (fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                         m.Qf, m.attn_h, T, m.cs)) ||
                        (!st.kv_rot && !st.kv_hybrid &&
