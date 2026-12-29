@@ -7,6 +7,7 @@
 //   - SwiGLU + fused down input Hadamard-128 + MXFP8 quantization
 #include "stq_prompt_internal.cuh"
 
+#include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
@@ -805,11 +806,190 @@ void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_cod
     check_cuda_mx("stq_dequant_pair1_mxfp8");
 }
 
+#if defined(BASALT_BACKEND_HIP)
+// Upstream 8d0f5a86a: dedicated RDNA 4 STQ prompt GEMM (128x128x64, 18 KiB bank-swizzled LDS,
+// scales read once per step as floats, next-step loads overlapped with WMMAs).
+constexpr int kG12Codes = 128 * 64;
+union G12Lds {
+    struct {
+        uint8_t a[kG12Codes], w[kG12Codes];
+        float as[2][128], ws[2][128];
+    } k;
+    struct {
+        float out[32][128];   // the epilogue's tokens, a quarter of the block at a time
+        float fw[2][128];
+    } e;
+};
+
+__global__ void __launch_bounds__(256) stq_mxfp8_gemm_gfx12_kernel(const MxGemmArgs a) {
+#if defined(BASALT_HIP_GFX12)
+    using v4i32 = int32_t __attribute__((ext_vector_type(4)));
+    using basalt::gpu::wmma_v2i32;
+    using basalt::gpu::wmma_v8f32;
+    alignas(16) __shared__ G12Lds sm;
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 1, wn = warp & 1;   // 32 tokens, 64 rows
+    const int l_r = lane & 15, l_h = lane >> 4;
+
+    const int n_tiles = a.strip_rows / 128;
+    const int pid = (int) (blockIdx.y * gridDim.x + blockIdx.x), n_m = (int) gridDim.y;
+    const int m = pid / n_m / n_tiles, block_n = pid / n_m % n_tiles, block_m = pid % n_m;
+    const int ks = a.K >> 5;
+    const size_t w_row0 = (size_t) m * (size_t) a.strip_rows + (size_t) block_n * 128;
+    const uint8_t* ac = a.a_codes + (size_t) m * (size_t) a.M * (size_t) a.K;
+    const uint8_t* asc = a.a_scales + (size_t) m * (size_t) a.M * (size_t) ks;
+
+    const int r0 = tid >> 2, col = tid & 3;
+    const int swz = (r0 >> 1) & 3, sub = (col & 1) << 3;
+    const int st0 = (((col >> 1) ^ swz) << 4) + sub, st1 = (((2 + (col >> 1)) ^ swz) << 4) + sub;
+    const int t0 = min(block_m * 128 + r0, a.M - 1), t1 = min(block_m * 128 + r0 + 64, a.M - 1);
+    const uint8_t* pa0 = ac + (size_t) t0 * (size_t) a.K + col * 16;
+    const uint8_t* pa1 = ac + (size_t) t1 * (size_t) a.K + col * 16;
+    const uint8_t* pw0 = a.w_codes + (w_row0 + (size_t) r0) * (size_t) a.K + col * 16;
+    const uint8_t* pw1 = pw0 + (size_t) 64 * (size_t) a.K;
+    const int sr = tid & 127;
+    const bool of_w = tid >= 128;
+    const uint8_t* ps = of_w ? a.w_scales + (w_row0 + (size_t) sr) * (size_t) ks
+                             : asc + (size_t) min(block_m * 128 + sr, a.M - 1) * (size_t) ks;
+
+    const int ar = wm * 32 + l_r, br = wn * 64 + l_r;
+    const int a01 = ((l_h * 2) ^ ((ar >> 1) & 3)) << 4, a23 = ((l_h * 2 + 1) ^ ((ar >> 1) & 3)) << 4;
+    const int b01 = ((l_h * 2) ^ ((br >> 1) & 3)) << 4, b23 = ((l_h * 2 + 1) ^ ((br >> 1) & 3)) << 4;
+
+    wmma_v8f32 acc[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    auto lds_sync = []() {
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+        __builtin_amdgcn_s_barrier_signal(-1);
+        __builtin_amdgcn_s_barrier_wait(-1);
+        asm volatile("" ::: "memory");
+    };
+    auto store = [&](const uint4& a0, const uint4& a1, const uint4& w0, const uint4& w1, uint32_t sc) {
+        *reinterpret_cast<uint2*>(&sm.k.a[r0 * 64 + st0]) = make_uint2(a0.x, a0.y);
+        *reinterpret_cast<uint2*>(&sm.k.a[r0 * 64 + st1]) = make_uint2(a0.z, a0.w);
+        *reinterpret_cast<uint2*>(&sm.k.a[(r0 + 64) * 64 + st0]) = make_uint2(a1.x, a1.y);
+        *reinterpret_cast<uint2*>(&sm.k.a[(r0 + 64) * 64 + st1]) = make_uint2(a1.z, a1.w);
+        *reinterpret_cast<uint2*>(&sm.k.w[r0 * 64 + st0]) = make_uint2(w0.x, w0.y);
+        *reinterpret_cast<uint2*>(&sm.k.w[r0 * 64 + st1]) = make_uint2(w0.z, w0.w);
+        *reinterpret_cast<uint2*>(&sm.k.w[(r0 + 64) * 64 + st0]) = make_uint2(w1.x, w1.y);
+        *reinterpret_cast<uint2*>(&sm.k.w[(r0 + 64) * 64 + st1]) = make_uint2(w1.z, w1.w);
+        float(*to)[128] = of_w ? sm.k.ws : sm.k.as;
+        to[0][sr] = ue8m0_to_f32(sc & 0xFFu);
+        to[1][sr] = ue8m0_to_f32((sc >> 8) & 0xFFu);
+    };
+    auto block = [&](int b, const v4i32 (&A)[2], const v4i32 (&B)[4]) {
+        float sb[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sb[j] = sm.k.ws[b][wn * 64 + j * 16 + l_r];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float4* sp = reinterpret_cast<const float4*>(&sm.k.as[b][wm * 32 + i * 16 + 8 * l_h]);
+            const float4 s0 = sp[0], s1 = sp[1];
+            const float sa[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+            const wmma_v2i32 x0 = {A[i][0], A[i][1]}, x1 = {A[i][2], A[i][3]};
+            wmma_v8f32 d[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                d[j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(x0, wmma_v2i32{B[j][0], B[j][1]},
+                                                                            wmma_v8f32{0, 0, 0, 0, 0, 0, 0, 0});
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                d[j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(x1, wmma_v2i32{B[j][2], B[j][3]}, d[j]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) acc[i][j][r] = fmaf(d[j][r], sa[r] * sb[j], acc[i][j][r]);
+        }
+    };
+    auto compute = [&]() {
+        v4i32 A[2], B[4];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) A[i] = *reinterpret_cast<const v4i32*>(&sm.k.a[(ar + i * 16) * 64 + a01]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) B[j] = *reinterpret_cast<const v4i32*>(&sm.k.w[(br + j * 16) * 64 + b01]);
+        block(0, A, B);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) A[i] = *reinterpret_cast<const v4i32*>(&sm.k.a[(ar + i * 16) * 64 + a23]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) B[j] = *reinterpret_cast<const v4i32*>(&sm.k.w[(br + j * 16) * 64 + b23]);
+        block(1, A, B);
+    };
+
+    uint4 a0 = *reinterpret_cast<const uint4*>(pa0), a1 = *reinterpret_cast<const uint4*>(pa1);
+    uint4 w0 = *reinterpret_cast<const uint4*>(pw0), w1 = *reinterpret_cast<const uint4*>(pw1);
+    uint32_t sc = *reinterpret_cast<const uint16_t*>(ps);
+    store(a0, a1, w0, w1, sc);
+    lds_sync();
+#pragma unroll 1
+    for (int k = 64; k < a.K; k += 64) {
+        a0 = *reinterpret_cast<const uint4*>(pa0 + k), a1 = *reinterpret_cast<const uint4*>(pa1 + k);
+        w0 = *reinterpret_cast<const uint4*>(pw0 + k), w1 = *reinterpret_cast<const uint4*>(pw1 + k);
+        sc = *reinterpret_cast<const uint16_t*>(ps + (k >> 5));
+        __builtin_amdgcn_sched_barrier(0);
+        compute();
+        lds_sync();
+        store(a0, a1, w0, w1, sc);
+        lds_sync();
+    }
+    compute();
+    __syncthreads();
+
+    const int grp = tid >> 7, i128 = tid & 127;
+    const uint16_t* svh_m = m == 0 ? a.svh0 : a.svh1;
+    const float sv = svh_m ? __half2float(__ushort_as_half(svh_m[a.row0 + block_n * 128 + i128])) : 1.0f;
+    float* om = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y;
+    const int col_out = block_n * 128 + i128;
+#pragma unroll 1
+    for (int q = 0; q < 4; ++q) {
+        if (wm == q) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) sm.e.out[i * 16 + 8 * l_h + r][wn * 64 + j * 16 + l_r] = acc[i][j][r];
+        }
+        __syncthreads();
+        const int base_t = block_m * 128 + q * 32;
+        const int lim = min(32, max(0, a.M - base_t));
+        for (int it = 0; it < (lim + 1) >> 1; ++it) {
+            const int lt = 2 * it + grp;
+            float v = sm.e.out[lt][i128];
+            if (svh_m) v = fwht128(v, sm.e.fw[grp], i128) * sv;
+            if (base_t + lt < a.M) om[(size_t) (base_t + lt) * (size_t) a.ld_y + (size_t) col_out] = v;
+        }
+        __syncthreads();
+    }
+#endif
+}
+#endif
+
 void launch_mx_gemm(const uint8_t* a_codes, const uint8_t* a_scales, const uint8_t* w_codes, const uint8_t* w_scales,
                     const uint16_t* svh0, const uint16_t* svh1, float* out, int64_t ld_y,
                     int K, int M, int row0, int strip_rows, int n_mat, cudaStream_t st) {
     ensure_mxfp8_smem();
     MxGemmArgs a{a_codes, a_scales, w_codes, w_scales, svh0, svh1, out, ld_y, K, M, row0, strip_rows, n_mat};
+#if defined(BASALT_BACKEND_HIP)
+    static int is_g12 = -1;
+    if (is_g12 < 0) {
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        cudaDeviceProp prop{};
+        is_g12 = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major == 12) ? 1 : 0;
+    }
+    if (is_g12 == 1 && M > 64 && (strip_rows % 128) == 0 && (K % 64) == 0) {
+        const dim3 grd12((unsigned) (n_mat * (strip_rows / 128)), (unsigned) ((M + 127) / 128));
+        bk::launch_pdl(stq_mxfp8_gemm_gfx12_kernel, grd12, dim3(256), 0, st, a);
+        check_cuda_mx("stq_mxfp8_gemm_gfx12");
+        return;
+    }
+#endif
     const dim3 grd((unsigned) (n_mat * (strip_rows / kMxBR)), (unsigned) ((M + kMxBT - 1) / kMxBT));
     const dim3 blk(kMxThreads);
     bk::launch_pdl(stq_mxfp8_gemm_kernel, grd, blk, kMxSmemBytes, st, a);
