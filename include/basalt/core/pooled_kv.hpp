@@ -20,6 +20,7 @@ namespace basalt::core {
 /// serving thread's.
 struct SharedKvPool {
     KvPool pool;
+    SharedPrefixTable prefix_table;
     std::mutex mu;
 };
 
@@ -46,6 +47,19 @@ public:
     /// The first `positions` positions of every cache backed from `shared` (new pages zeroed on `stream`), each map leaving
     /// `keep_free` device bytes free. False with nothing counted when the pool is short (`refused`) or a map failed (`err`).
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
+    /// A cache of `per_cell` bytes a position reserved for opt-in CoW shared-prefix mapping.
+    void* add_cow(uint64_t per_cell, int64_t cells, std::string& err, uint32_t step_granules = 1);
+    /// Maps an existing shared prefix extent onto array `array_idx` at `extent_idx` without double-charging `shared.pool`.
+    bool map_shared_prefix(size_t array_idx, uint64_t extent_idx, const PrefixExtentKey& key,
+                           SharedKvPool& shared, std::string& err);
+    /// Promotes array `array_idx`'s private extent at `extent_idx` into `shared.prefix_table`.
+    bool share_prefix_extent(size_t array_idx, uint64_t extent_idx, const PrefixExtentKey& key,
+                             SharedKvPool& shared, std::string& err);
+    /// Triggers CoW divergence on array `array_idx` across `[byte_off, byte_off + byte_len)` updating `shared.pool`.
+    bool cow_diverge(size_t array_idx, uint64_t byte_off, uint64_t byte_len, SharedKvPool& shared,
+                     void* stream, std::string& err, uint64_t keep_free = 0);
+    /// Returns the ElasticArray at `idx` (for inspection/testing).
+    ElasticArray* array(size_t idx) const { return idx < arrays_.size() ? arrays_[idx].get() : nullptr; }
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
     bool empty() const { return arrays_.empty(); }

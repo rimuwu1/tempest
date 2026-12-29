@@ -150,6 +150,7 @@ struct KvDiskDev {
 
 struct KvDiskCounters {
     uint64_t disk_reads = 0;
+    uint64_t disk_iops = 0;
     uint64_t disk_writes = 0;
     uint64_t bytes_read = 0;
     uint64_t bytes_written = 0;

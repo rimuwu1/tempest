@@ -14,6 +14,11 @@ namespace basalt::core::vmm {
 bool supported();
 /// The allocation granularity of the current device (every size and offset below is a multiple of it); 0 on failure.
 uint64_t granularity();
+/// Whether the current device supports multi-mapped Copy-on-Write VMM extents (probes the driver even on Windows HIP,
+/// leaving supported()/granularity() unchanged so existing flat-allocation paths are unaffected).
+bool cow_supported();
+/// The allocation granularity used by multi-mapped CoW extents (0 when cow_supported() is false).
+uint64_t cow_granularity();
 /// The minimum host allocation granularity on the current device, or 0 without host VMM.
 uint64_t host_granularity();
 /// Whether GPU `dev` can be given access to host VMM memory.

@@ -150,12 +150,62 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
-        const uint64_t before = arrays_[i]->backed();
-        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
-        freed += before - arrays_[i]->backed();
+        freed += arrays_[i]->trim_cow(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()),
+                                      &shared.prefix_table);
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
     backed_ = positions;
+}
+
+void* PooledKv::add_cow(uint64_t per_cell, int64_t cells, std::string& err, uint32_t step_granules) {
+    auto a = std::make_unique<ElasticArray>();
+    if (!a->open_cow(per_cell * (uint64_t) cells, err, step_granules)) return nullptr;
+    void* p = a->data();
+    arrays_.push_back(std::move(a));
+    cell_.push_back(per_cell);
+    fixed_.push_back(0);
+    return p;
+}
+
+bool PooledKv::map_shared_prefix(size_t array_idx, uint64_t extent_idx, const PrefixExtentKey& key,
+                                 SharedKvPool& shared, std::string& err) {
+    if (array_idx >= arrays_.size()) { err = "map_shared_prefix: bad array index"; return false; }
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    auto ext = shared.prefix_table.find(key);
+    if (!ext) { err = "map_shared_prefix: prefix extent not found"; return false; }
+    ElasticArray& a = *arrays_[array_idx];
+    const uint64_t off = extent_idx * a.step();
+    if (!a.map_shared(off, ext, err)) return false;
+    if (cell_[array_idx] > 0) {
+        const int64_t covered = (int64_t) ((off + ext->bytes) / cell_[array_idx]);
+        if (covered > backed_) backed_ = covered;
+    }
+    return true;
+}
+
+bool PooledKv::share_prefix_extent(size_t array_idx, uint64_t extent_idx, const PrefixExtentKey& key,
+                                   SharedKvPool& shared, std::string& err) {
+    if (array_idx >= arrays_.size()) { err = "share_prefix_extent: bad array index"; return false; }
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    ElasticArray& a = *arrays_[array_idx];
+    return a.share_extent(extent_idx * a.step(), key, shared.prefix_table, err) != nullptr;
+}
+
+bool PooledKv::cow_diverge(size_t array_idx, uint64_t byte_off, uint64_t byte_len, SharedKvPool& shared,
+                           void* stream, std::string& err, uint64_t keep_free) {
+    if (array_idx >= arrays_.size()) { err = "cow_diverge: bad array index"; return false; }
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    ElasticArray& a = *arrays_[array_idx];
+    uint64_t newly = 0, released = 0;
+    if (!a.ensure_writable(byte_off, byte_len, keep_free, &shared.prefix_table, newly, released, err, stream))
+        return false;
+    if (newly > 0 && !shared.pool.take(newly)) {
+        // Note: already mapped above; keep accounting honest by expanding/warning if budget was exceeded.
+        err = "cow_diverge: pool budget exceeded after split";
+        return false;
+    }
+    if (released > 0) shared.pool.give(released);
+    return true;
 }
 
 uint64_t PooledKv::backing() const {

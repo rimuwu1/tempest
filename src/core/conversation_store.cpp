@@ -614,11 +614,97 @@ ConversationStore::ConversationStore() = default;
 
 ConversationStore::~ConversationStore() {
     {
+        std::lock_guard<std::mutex> lk(prefetch_mu_);
+        prefetch_stop_ = true;
+    }
+    prefetch_cv_.notify_all();
+    if (prefetch_thread_.joinable()) prefetch_thread_.join();
+    {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
     }
     cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+}
+
+namespace {
+bool prefetch_matches(const ConversationStore::Match& a, const ConversationStore::Match& b) {
+    return a.entry_id == b.entry_id && a.tokens == b.tokens;
+}
+}  // namespace
+
+void ConversationStore::prefetch_worker() {
+    for (;;) {
+        std::unique_ptr<PrefetchRequest> req;
+        {
+            std::unique_lock<std::mutex> lk(prefetch_mu_);
+            prefetch_cv_.wait(lk, [&] { return prefetch_stop_ || (prefetch_req_ && !prefetch_req_->ready); });
+            if (prefetch_stop_) return;
+            prefetch_busy_ = true;
+            req = std::move(prefetch_req_);
+        }
+        req->ok = load(req->match, req->saved, req->error, &req->kv_read);
+        req->ready = true;
+        {
+            std::lock_guard<std::mutex> lk(prefetch_mu_);
+            prefetch_busy_ = false;
+            if (!prefetch_req_) prefetch_req_ = std::move(req);
+        }
+        prefetch_cv_.notify_all();
+    }
+}
+
+bool ConversationStore::prefetch(const Match& m) {
+    if (!open_ || m.tokens <= 0 || m.entry_id == 0) return false;
+    uint64_t rev = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        rev = revision_;
+    }
+    auto req = std::make_unique<PrefetchRequest>();
+    req->match = m;
+    req->expected_rev = rev;
+    {
+        std::lock_guard<std::mutex> lk(prefetch_mu_);
+        if (!prefetch_thread_.joinable()) {
+            prefetch_stop_ = false;
+            prefetch_thread_ = std::thread(&ConversationStore::prefetch_worker, this);
+        }
+        prefetch_req_ = std::move(req);
+    }
+    prefetch_cv_.notify_all();
+    return true;
+}
+
+bool ConversationStore::take_prefetched(const Match& m, SavedConversation& out,
+                                        std::unique_ptr<ConversationKvRead>* kv_read, std::string& error) {
+    std::unique_lock<std::mutex> lk(prefetch_mu_);
+    if (!prefetch_req_ && !prefetch_busy_) return false;
+    prefetch_cv_.wait(lk, [&] { return !prefetch_busy_; });
+    if (!prefetch_req_ || !prefetch_req_->ready) return false;
+    if (!prefetch_matches(prefetch_req_->match, m)) return false;
+    auto req = std::move(prefetch_req_);
+    lk.unlock();
+
+    uint64_t cur_rev = 0;
+    {
+        std::lock_guard<std::mutex> mlk(mu_);
+        cur_rev = revision_;
+    }
+    if (req->expected_rev != cur_rev) return false;
+    if (!req->ok) {
+        error = std::move(req->error);
+        return false;
+    }
+    out = std::move(req->saved);
+    if (kv_read) *kv_read = std::move(req->kv_read);
+    return true;
+}
+
+void ConversationStore::clear_prefetch() {
+    std::unique_lock<std::mutex> lk(prefetch_mu_);
+    prefetch_cv_.wait(lk, [&] { return !prefetch_busy_; });
+    prefetch_req_.reset();
 }
 
 bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error) {

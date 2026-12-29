@@ -88,20 +88,31 @@ bool supported() {
     return sup != 0;
 }
 
-uint64_t granularity() {
-    if (basalt::platform::is_windows()) {
-        return 0;
-    }
+uint64_t cow_granularity() {
     const hipMemAllocationProp prop = device_prop(current_device());
     size_t g = 0;
     if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess || g == 0) {
         (void) hipGetLastError();
         return 0;
     }
-    // ROCm reports 4 KiB minimum/recommended granularity; round up to 2 MiB (CUDA's granule) so
-    // KV pools and elastic arrays stay at reasonable handle counts while remaining a multiple of g.
     constexpr uint64_t kMinGran = 2ull << 20;
     return g >= kMinGran ? (uint64_t) g : ((kMinGran + (uint64_t) g - 1) / (uint64_t) g) * (uint64_t) g;
+}
+
+bool cow_supported() {
+    int sup = 0;
+    if (hipDeviceGetAttribute(&sup, hipDeviceAttributeVirtualMemoryManagementSupported, current_device()) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return sup != 0 && cow_granularity() > 0;
+}
+
+uint64_t granularity() {
+    if (basalt::platform::is_windows()) {
+        return 0;
+    }
+    return cow_granularity();
 }
 
 uint64_t host_granularity() { return 0; }
@@ -111,8 +122,8 @@ void free_host(uint8_t* /*ptr*/, uint64_t /*mapped*/) {}
 
 uint8_t* reserve(uint64_t bytes) {
     void* va = nullptr;
-    const size_t align = (size_t) granularity();
-    if (hipMemAddressReserve(&va, (size_t) bytes, align, nullptr, 0) != hipSuccess) {
+    const size_t align = (size_t) cow_granularity();
+    if (align == 0 || hipMemAddressReserve(&va, (size_t) bytes, align, nullptr, 0) != hipSuccess) {
         (void) hipGetLastError();
         return nullptr;
     }
@@ -317,6 +328,9 @@ uint64_t granularity() {
     if (v.granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS) return 0;
     return (uint64_t) g;
 }
+
+bool cow_supported() { return supported(); }
+uint64_t cow_granularity() { return granularity(); }
 
 namespace {
 // Separate backing allocations avoid the driver's single-allocation limit while preserving one address range.

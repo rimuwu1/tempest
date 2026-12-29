@@ -813,53 +813,59 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
         return;
     }
 
-    // Validate miss blocks and coalesce duplicate physical 4 KiB page reads (for Q4_0 2-blocks-per-page).
+    // Validate miss blocks, deduplicate physical 4 KiB pages (Q4_0 packs 2 blocks/page), and sort by page_id
+    // so contiguous misses coalesce into larger sequential DirectFile extent reads (up to 64 pages / 256 KiB).
+    constexpr int64_t kMaxExtentPages = 64;
     std::vector<std::pair<int64_t, uint32_t>> page_refs;
-    std::vector<uint32_t> miss_io_idx;
+    page_refs.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const int32_t blk = h_miss_blocks_[i];
+        if (blk < 0 || (int64_t) blk >= L.flushed_blocks) {
+            latch_error("kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk));
+            return;
+        }
+        page_refs.emplace_back((int64_t) blk / blocks_per_page_, i);
+    }
+    std::sort(page_refs.begin(), page_refs.end());
+    std::vector<uint32_t> miss_io_idx(count);
     std::vector<int64_t> unique_pages;
-    if (blocks_per_page_ > 1) {
-        page_refs.reserve(count);
-        for (uint32_t i = 0; i < count; ++i) {
-            const int32_t blk = h_miss_blocks_[i];
-            if (blk < 0 || (int64_t) blk >= L.flushed_blocks) {
-                latch_error("kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk));
-                return;
-            }
-            page_refs.emplace_back((int64_t) blk / blocks_per_page_, i);
-        }
-        std::sort(page_refs.begin(), page_refs.end());
-        miss_io_idx.resize(count);
-        unique_pages.reserve(count);
-        for (const auto& [pid, miss_i] : page_refs) {
-            if (unique_pages.empty() || unique_pages.back() != pid) unique_pages.push_back(pid);
-            miss_io_idx[miss_i] = (uint32_t) (unique_pages.size() - 1);
-        }
+    unique_pages.reserve(count);
+    for (const auto& [pid, miss_i] : page_refs) {
+        if (unique_pages.empty() || unique_pages.back() != pid) unique_pages.push_back(pid);
+        miss_io_idx[miss_i] = (uint32_t) (unique_pages.size() - 1);
     }
 
-    const uint32_t n_reads = blocks_per_page_ > 1 ? (uint32_t) unique_pages.size() : count;
+    struct ExtentReq {
+        uint32_t io_start;
+        uint32_t n_pages;
+        int64_t page_id;
+    };
+    std::vector<ExtentReq> extents;
+    extents.reserve(unique_pages.size());
+    for (uint32_t i = 0; i < (uint32_t) unique_pages.size();) {
+        uint32_t run = 1;
+        while ((i + run) < (uint32_t) unique_pages.size() && run < (uint32_t) kMaxExtentPages &&
+               unique_pages[i + run] == unique_pages[i + run - 1] + 1) {
+            ++run;
+        }
+        extents.push_back({i, run, unique_pages[i]});
+        i += run;
+    }
+
+    const uint32_t n_pages_total = (uint32_t) unique_pages.size();
+    const uint32_t n_extents = (uint32_t) extents.size();
     bool read_ok = true;
     std::string first_err;
     uint32_t next_submit = 0;
     uint32_t completed = 0;
     std::string err;
 
-    while (completed < n_reads) {
-        while (read_ok && next_submit < n_reads && (next_submit - completed) < kMaxReadInFlight) {
-            int64_t page_id = 0;
-            if (blocks_per_page_ > 1) {
-                page_id = unique_pages[next_submit];
-            } else {
-                const int32_t blk = h_miss_blocks_[next_submit];
-                if (blk < 0 || (int64_t) blk >= L.flushed_blocks) {
-                    read_ok = false;
-                    first_err = "kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk);
-                    break;
-                }
-                page_id = blk;
-            }
-            uint8_t* dst = h_io_buf_ + (size_t) next_submit * (size_t) kKvDiskPageBytes;
-            if (!file_.submit(page_offset((int) layer, page_id), dst, (uint32_t) kKvDiskPageBytes,
-                              (uint64_t) next_submit, err)) {
+    while (completed < n_extents) {
+        while (read_ok && next_submit < n_extents && (next_submit - completed) < kMaxReadInFlight) {
+            const ExtentReq& ex = extents[next_submit];
+            uint8_t* dst = h_io_buf_ + (size_t) ex.io_start * (size_t) kKvDiskPageBytes;
+            const uint32_t len = ex.n_pages * (uint32_t) kKvDiskPageBytes;
+            if (!file_.submit(page_offset((int) layer, ex.page_id), dst, len, (uint64_t) next_submit, err)) {
                 read_ok = false;
                 first_err = "kv_disk: DirectFile::submit failed: " + err;
                 break;
@@ -886,11 +892,14 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
         }
         for (int j = 0; j < n; ++j) {
             if (comps[j].tag == platform::DirectFile::WAKE_TAG) continue;
-            if (!comps[j].ok || comps[j].bytes != (uint32_t) kKvDiskPageBytes) {
+            const uint32_t idx = (uint32_t) comps[j].tag;
+            const uint32_t want = (idx < n_extents) ? (extents[idx].n_pages * (uint32_t) kKvDiskPageBytes) : 0u;
+            if (!comps[j].ok || comps[j].bytes != want) {
                 read_ok = false;
                 if (first_err.empty()) {
                     first_err = "kv_disk: short or failed disk read (bytes=" + std::to_string(comps[j].bytes) +
-                                ", " + platform::os_error_text(comps[j].os_error) + ")";
+                                ", want=" + std::to_string(want) + ", " +
+                                platform::os_error_text(comps[j].os_error) + ")";
                 }
             }
             ++completed;
@@ -902,16 +911,12 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
         return;
     }
 
-    if (blocks_per_page_ > 1) {
-        for (uint32_t i = 0; i < count; ++i) {
-            const int32_t blk = h_miss_blocks_[i];
-            const size_t slot_in_page = (size_t) (blk % blocks_per_page_);
-            const uint8_t* src = h_io_buf_ + (size_t) miss_io_idx[i] * (size_t) kKvDiskPageBytes +
-                                 slot_in_page * (size_t) disk_slot_bytes_;
-            std::memcpy(h_stage_codes_ + (size_t) i * (size_t) disk_slot_bytes_, src, (size_t) disk_slot_bytes_);
-        }
-    } else {
-        std::memcpy(h_stage_codes_, h_io_buf_, (size_t) count * (size_t) disk_slot_bytes_);
+    for (uint32_t i = 0; i < count; ++i) {
+        const int32_t blk = h_miss_blocks_[i];
+        const size_t slot_in_page = (blocks_per_page_ > 1) ? (size_t) (blk % blocks_per_page_) : 0u;
+        const uint8_t* src = h_io_buf_ + (size_t) miss_io_idx[i] * (size_t) kKvDiskPageBytes +
+                             slot_in_page * (size_t) disk_slot_bytes_;
+        std::memcpy(h_stage_codes_ + (size_t) i * (size_t) disk_slot_bytes_, src, (size_t) disk_slot_bytes_);
     }
 
     if (half_scale_bytes_ > 0) {
@@ -926,8 +931,9 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
 
     {
         std::lock_guard<std::mutex> lk(cnt_mu_);
-        counters_.disk_reads += (uint64_t) n_reads;
-        counters_.bytes_read += (uint64_t) n_reads * (uint64_t) kKvDiskPageBytes;
+        counters_.disk_reads += (uint64_t) n_pages_total;
+        counters_.disk_iops += (uint64_t) n_extents;
+        counters_.bytes_read += (uint64_t) n_pages_total * (uint64_t) kKvDiskPageBytes;
         counters_.read_batches += 1;
     }
 }

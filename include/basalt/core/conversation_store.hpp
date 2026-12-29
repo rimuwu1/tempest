@@ -151,6 +151,16 @@ public:
     /// meanwhile.
     void flush(const std::function<void()>& waiting = {});
 
+    /// Asynchronously prefetches a parked conversation on a background thread so a subsequent load/swap avoids
+    /// waiting on NVMe/RAM read latency. Returns false if already queued or invalid.
+    bool prefetch(const Match& m);
+    /// Consumes a previously prefetched conversation matching `m` (waits if still in flight).
+    /// Returns false if absent, stale (store revision changed), or if prefetch failed (`error` set on check/read fault).
+    bool take_prefetched(const Match& m, SavedConversation& out, std::unique_ptr<ConversationKvRead>* kv_read,
+                         std::string& error);
+    /// Cancels and discards any pending or ready prefetched entry.
+    void clear_prefetch();
+
     Stats stats() const;
     uint64_t queued_bytes() const;
     /// Whether an image of `bytes` would be written: it is within the budget and within `queue_cap`, and the volume
@@ -220,6 +230,22 @@ private:
     Stats stats_;
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
     std::thread thread_;
+    struct PrefetchRequest {
+        Match match{};
+        uint64_t expected_rev = 0;
+        bool ready = false;
+        bool ok = false;
+        SavedConversation saved;
+        std::unique_ptr<ConversationKvRead> kv_read;
+        std::string error;
+    };
+    mutable std::mutex prefetch_mu_;
+    std::condition_variable prefetch_cv_;
+    std::unique_ptr<PrefetchRequest> prefetch_req_;
+    bool prefetch_stop_ = false;
+    bool prefetch_busy_ = false;
+    std::thread prefetch_thread_;
+    void prefetch_worker();
     int64_t row_cells_ = 1;
 };
 
