@@ -69,14 +69,29 @@ async function refresh() {
 
 function renderModels(models, forceForm) {
   const idx = state?.selected_model_idx || 0;
-  $("model-list").innerHTML = models
-    .map((m, i) => `<button data-i="${i}" class="${i === idx ? "selected" : ""}">${m.display_name} <span class="mono" style="color:var(--fg-3)">(${m.id} · :${m.port})</span></button>`)
-    .join("");
-  $("model-list").querySelectorAll("button").forEach(b => b.onclick = async () => {
-    await invoke("select_model", { index: +b.dataset.i });
-    loadedModelKey = null;
-    await refresh();
-    if (state?.models) renderModels(state.models, true);
+  const listEl = $("model-list");
+  listEl.replaceChildren();
+  models.forEach((m, i) => {
+    const b = document.createElement("button");
+    b.dataset.i = String(i);
+    if (i === idx) b.className = "selected";
+    b.append(document.createTextNode(`${m.display_name} `));
+    const meta = document.createElement("span");
+    meta.className = "mono";
+    meta.style.color = "var(--fg-3)";
+    meta.textContent = `(${m.id} · :${m.port})`;
+    b.append(meta);
+    b.onclick = async () => {
+      try {
+        await invoke("select_model", { index: i });
+        loadedModelKey = null;
+        await refresh();
+        if (state?.models) renderModels(state.models, true);
+      } catch (err) {
+        $("defaults-msg").textContent = `Select failed: ${err}`;
+      }
+    };
+    listEl.append(b);
   });
 
   const sel = models[idx];
@@ -140,9 +155,35 @@ async function refreshMemory() {
   try {
     const s = await invoke("get_memory_snapshot");
     $("memory-summary").textContent = `RAM ${s.ram_used_gib.toFixed(1)}/${s.ram_total_gib.toFixed(1)} GiB · VRAM ${s.adapter_vram_mib} MiB ${s.error || ""}`;
-    $("memory-rows").innerHTML = (s.processes || [])
-      .map(p => `<tr><td><input type="checkbox" data-pid="${p.pid}" data-name="${p.name}" ${p.tier === "Critical" ? "disabled" : ""}></td><td>${p.name}</td><td class="mono">${p.pid}</td><td class="mono">${p.vram_mib}</td><td>${p.tier}</td></tr>`)
-      .join("");
+    const tbody = $("memory-rows");
+    tbody.replaceChildren();
+    (s.processes || []).forEach(p => {
+      const tr = document.createElement("tr");
+      const tdCheck = document.createElement("td");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.dataset.pid = String(p.pid);
+      cb.dataset.name = String(p.name);
+      cb.disabled = p.tier === "Critical";
+      tdCheck.append(cb);
+
+      const tdName = document.createElement("td");
+      tdName.textContent = String(p.name);
+
+      const tdPid = document.createElement("td");
+      tdPid.className = "mono";
+      tdPid.textContent = String(p.pid);
+
+      const tdVram = document.createElement("td");
+      tdVram.className = "mono";
+      tdVram.textContent = String(p.vram_mib);
+
+      const tdTier = document.createElement("td");
+      tdTier.textContent = String(p.tier);
+
+      tr.append(tdCheck, tdName, tdPid, tdVram, tdTier);
+      tbody.append(tr);
+    });
   } catch (err) {
     $("memory-summary").textContent = `Error: ${err}`;
   }
@@ -252,5 +293,26 @@ $("modal-quit").onclick = async () => {
   await invoke("quit_app");
 };
 listen("tempest-close-requested", () => $("close-modal").classList.add("open"));
+let pollTimer = null;
+function startPolling() {
+  if (pollTimer !== null) return;
+  pollTimer = setInterval(() => {
+    if (!document.hidden) refresh();
+  }, 3000);
+}
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    refresh();
+    startPolling();
+  }
+});
 refresh();
-setInterval(refresh, 3000);
+if (!document.hidden) startPolling();

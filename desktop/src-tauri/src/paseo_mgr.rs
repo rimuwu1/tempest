@@ -57,7 +57,7 @@ pub fn start_paseo() -> Result<PaseoStatus, String> {
     let binary = detect_paseo_binary(&["paseo"])
         .ok_or_else(|| "Install Paseo first: npm install -g @getpaseo/cli".to_string())?;
     let (prog, args, env) = build_start_spec(&binary, port);
-    let log_dir = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models\logs");
+    let log_dir = crate::settings::tempest_log_dir();
     let _ = std::fs::create_dir_all(&log_dir);
     let err_path = log_dir.join("paseo.err");
     let err_file = std::fs::File::create(&err_path)

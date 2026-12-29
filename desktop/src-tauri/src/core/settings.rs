@@ -177,6 +177,13 @@ pub fn settings_file() -> PathBuf {
         .join("settings.json")
 }
 
+pub fn tempest_log_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("tempest")
+        .join("logs")
+}
+
 pub fn load_settings() -> TempestSettings {
     let path = settings_file();
     if let Ok(raw) = std::fs::read_to_string(&path) {

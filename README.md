@@ -1,6 +1,6 @@
 # Tempest
 
-**Tempest is a consumer single-GPU Windows & RDNA 3/4 inference engine** tuned for **8–16 GB VRAM, 16–32 GB DDR5 RAM, and NVMe SSDs** (with dynamic auto-scaling up to 24 GB+ GPUs and Linux ROCm). Built on top of [Caldera](https://github.com/yassinsolim/caldera) and [Basalt](https://github.com/jesdga95/basalt), it delivers full **256K–512K** filled contexts, RDNA 4 pipelined attention and speculative decoding, live multi-slot CoW prefix sharing, and a zero-VRAM native desktop launcher.
+**Tempest is a consumer single-GPU Windows & RDNA 3/4 inference engine** tuned for **8–16 GB VRAM, 16–32 GB DDR5 RAM, and NVMe SSDs** (with dynamic auto-scaling up to 24 GB+ GPUs and Linux ROCm). Built on top of [Caldera](https://github.com/yassinsolim/caldera) and [Basalt](https://github.com/jesdga95/basalt), it delivers full **256K–512K** filled contexts, RDNA 4 pipelined attention and speculative decoding, live multi-slot CoW prefix sharing, and a Tauri v2 desktop app (`desktop/`).
 
 <p align="center">
   <img src="docs/img/tempest-showcase.png" alt="Tempest Qwen4-35B-A3B RX 9070 XT performance showcase" width="840">
@@ -14,7 +14,7 @@
 
 Tempest keeps the upstream engine chassis intact and focuses specifically on consumer desktop AMD hardware:
 
-1. **Opinionated Windows & RDNA 3/4 desktop stack** — native launcher, Tauri desktop shell, live ADLX GPU telemetry, Windows HIP non-cooperative spinlock and doorbell hardening (`6afbcf6`), and a strict `> 0.5%` `gfx1201` regression blocklist tracked in [`TEMPEST_FORK.md`](TEMPEST_FORK.md).
+1. **Opinionated Windows & RDNA 3/4 desktop stack** — Tauri v2 desktop app (`desktop/`), live ADLX GPU telemetry, Windows HIP non-cooperative spinlock and doorbell hardening (`6afbcf6`), and a strict `> 0.5%` `gfx1201` regression blocklist tracked in [`TEMPEST_FORK.md`](TEMPEST_FORK.md).
 2. **Memory & concurrency features for 8–16 GB cards** — `q4_0` and `k8v5` `--kv-disk` with 2-blocks-per-4K split-scale packing and sequential `256 KiB` NVMe extent coalescing, pipelined `uint4` RDNA 4 `q4_0` union prompt attention, `StrideKV` (`--kv-disk-stride`), live HIP VMM Copy-on-Write shared-prefix KV, lazy `2 MiB` global KV VMM on `Muse-Glimmer`, async NVMe `ConversationStore::prefetch()`, and dynamic `--kv-disk auto` / `--kv-resident auto` + OS-aware WDDM headroom sizing.
 3. **Upstream-friendly fork** — never runs wholesale merges; cherry-picks from Caldera and Basalt commit-by-commit through the 4-bucket triage gate in [`TEMPEST_FORK.md`](TEMPEST_FORK.md). Self-contained HIP fixes remain easy to send upstream.
 
@@ -63,15 +63,15 @@ Tempest ships formula-driven `os_wddm_headroom_mib` (`768 MiB` Windows / `256 Mi
 | **16 GB** (RX 7800 XT / **9070 XT**) | **Hardware-verified** | `768 MiB` Win · Glimmer `512/384 MiB` (`256K/512K`) | Full `256K`–`512K` filled (`6G free` sim: `disk=1, res=132724, spec_cap=8`); live `q4_0 --kv-disk` `512K` verified |
 | **24 GB+** (RX 7900 XTX / dual GPU / Linux) | Formula-verified | `256 MiB` Linux · Glimmer `1024 MiB` | Stays **100% VRAM** with zero disk overhead (`24G Linux int8 256K`: `disk=0, usable=20.07 GiB`) |
 
-## Tempest Launcher & Desktop App
+## Tempest Desktop App
 
-Both the native Rust launcher ([`launcher/`](launcher/), `iced 0.13` + `tiny-skia` software renderer, **0 MiB VRAM**) and the Tauri desktop shell ([`desktop/`](desktop/), sharing the same Rust core modules) provide:
+The Tauri v2 desktop app ([`desktop/`](desktop/), with WebView2 GPU acceleration disabled by default via `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--disable-gpu` for **~0 MiB dedicated VRAM**) bundles all shared Rust core modules under `desktop/src-tauri/src/core/` and provides:
 
-- **Lazy-start / auto-wind-down reverse proxy daemon** with configurable idle unload timeouts and live active-request tracking.
-- **Console visualizer** with decode/prefill sparklines, request log (tok/s, cached tokens, draft acceptance), slots view, hardware stats, and an interactive **hex MoE expert spill map** (`VRAM` / `peer` / `RAM` / `SSD` + heat).
-- **One-click model & hardware presets** (`launcher/src/hardware_presets.rs`) covering RDNA 4 (`16G/32G`, `16G/16G`, `8G/32G`) and RDNA 3 (`24G/32G`, `16G/32G`, `12G/32G`) with context (`64K`–`512K`), KV format, RAM budget, and vision selectors.
-- **Live `/metrics` & ADLX GPU telemetry** (temperature, VRAM used/total, power draw) using a single pooled `reqwest::Client`.
-- **Native `pi --mode rpc` multi-session & subagent harness** plus Paseo workspace integration and atomic `~/.pi` / OpenCode config sync.
+- **Lazy-start / auto-wind-down reverse proxy daemon** with configurable idle unload timeouts, JSON-driven model launch recipes, and clean engine unload on quit.
+- **Real Tempest web UI (`Console` tab)** served directly from the active backend (`:11435` Qwen4 / `:11436` Glimmer) with live decode/prefill sparklines, request log, slots view, hardware stats, and interactive hex expert spill map.
+- **Real Paseo UI (`Agents` tab)** that auto-starts `@getpaseo/cli` on `:6767` with Tempest theme tokens.
+- **One-click model & hardware presets** (`desktop/src-tauri/src/core/hardware_presets.rs`) covering RDNA 4 (`16G/32G`, `16G/16G`, `12G/32G` RX 9070 GRE, `8G/32G`) and RDNA 3 (`24G/32G`, `16G/32G`, `12G/32G`, `8G/32G`) wired to `--kv-disk auto` / `--kv-resident auto`.
+- **Live `/metrics` & ADLX GPU telemetry** using a single pooled `reqwest::Client`.
 - **Windows VRAM/RAM cleaner** (`vram_apps.rs`, `CREATE_NO_WINDOW`) listing GPU-memory-holding apps with tiered protection.
 
 ## Quick Start
@@ -111,7 +111,7 @@ cmake --build build --target basalt basalt-bench basalt-device -j
   --kv nvfp4 --max-context 65536 --spec 16 --max-running 4
 ```
 
-Launch the zero-VRAM native client from `launcher/` (`cargo run --release`) or the Tauri shell from `desktop/`. See [docs/building.md](docs/building.md), [docs/running.md](docs/running.md), and [TEMPEST_FORK.md](TEMPEST_FORK.md) for full CLI flags, tests, and fork policy.
+Launch the Tauri v2 desktop app from `desktop/src-tauri/` (`cargo run --release`). See [docs/building.md](docs/building.md), [docs/running.md](docs/running.md), and [TEMPEST_FORK.md](TEMPEST_FORK.md) for full CLI flags, tests, and fork policy.
 
 ## Supported GPUs
 

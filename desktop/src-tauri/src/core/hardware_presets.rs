@@ -1,9 +1,10 @@
-//! Hardware auto-detection and game-style preset recipes for RDNA 4 & RDNA 3.
-//! Keeps Tempest CLI clean while giving users smart calibrated defaults.
+//! Hardware auto-detection and calibrated preset recipes for RDNA 4 & RDNA 3.
+//! Aligns with Batch P dynamic VRAM sizing (`--kv-disk auto`, `--kv-resident auto`,
+//! and automatic `Muse-Glimmer` reserve — zero manual `--vram-reserve-mib` overrides).
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GpuPreset {
     pub id: String,
     pub label: String,
@@ -12,6 +13,8 @@ pub struct GpuPreset {
     pub ram_gib: u32,
     pub recommended_ctx: u64,
     pub kv_format: String,
+    pub kv_disk: String,
+    pub kv_resident: String,
     pub resident_budget_gib: u32,
     pub spec_qwen: u32,
     pub spec_glimmer: u32,
@@ -37,13 +40,15 @@ pub fn preset_table() -> Vec<GpuPreset> {
             vram_gib: 16,
             ram_gib: 32,
             recommended_ctx: 262_144,
-            kv_format: "nvfp4".into(),
-            resident_budget_gib: 8,
+            kv_format: "q4_0".into(),
+            kv_disk: "auto".into(),
+            kv_resident: "auto".into(),
+            resident_budget_gib: 10,
             spec_qwen: 8,
             spec_glimmer: 16,
             vision_mode: "dynamic".into(),
             recommended_model: "Swift-Qwen4-35B-A3B-NVFP4.basalt".into(),
-            notes: "First-class Tempest target. Full 256K ctx + dynamic GPU vision with DXGI clamp.".into(),
+            notes: "First-class Tempest target. Uses --kv-disk auto / --kv-resident auto and automatic Muse-Glimmer reserve.".into(),
         },
         GpuPreset {
             id: "rdna4-16g-16g".into(),
@@ -52,13 +57,32 @@ pub fn preset_table() -> Vec<GpuPreset> {
             vram_gib: 16,
             ram_gib: 16,
             recommended_ctx: 131_072,
-            kv_format: "nvfp4".into(),
+            kv_format: "q4_0".into(),
+            kv_disk: "auto".into(),
+            kv_resident: "auto".into(),
             resident_budget_gib: 6,
             spec_qwen: 8,
             spec_glimmer: 16,
             vision_mode: "dynamic".into(),
             recommended_model: "Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera".into(),
-            notes: "All-in-VRAM STQ pack avoids host RAM pressure on 16 GB systems.".into(),
+            notes: "Auto NVMe KV sizing keeps host RAM pressure low on 16 GB systems.".into(),
+        },
+        GpuPreset {
+            id: "rdna4-12g-32g".into(),
+            label: "RDNA 4 · 12 GB VRAM / 32 GB RAM (RX 9070 GRE)".into(),
+            arch: "gfx1201;gfx1200".into(),
+            vram_gib: 12,
+            ram_gib: 32,
+            recommended_ctx: 262_144,
+            kv_format: "q4_0".into(),
+            kv_disk: "auto".into(),
+            kv_resident: "auto".into(),
+            resident_budget_gib: 8,
+            spec_qwen: 8,
+            spec_glimmer: 16,
+            vision_mode: "dynamic".into(),
+            recommended_model: "Swift-Qwen4-35B-A3B-NVFP4.basalt".into(),
+            notes: "Auto --kv-disk engages under VRAM pressure; stays 100% VRAM when full KV fits.".into(),
         },
         GpuPreset {
             id: "rdna4-8g-32g".into(),
@@ -67,13 +91,15 @@ pub fn preset_table() -> Vec<GpuPreset> {
             vram_gib: 8,
             ram_gib: 32,
             recommended_ctx: 65_536,
-            kv_format: "nvfp4".into(),
+            kv_format: "q4_0".into(),
+            kv_disk: "auto".into(),
+            kv_resident: "auto".into(),
             resident_budget_gib: 4,
             spec_qwen: 4,
             spec_glimmer: 8,
             vision_mode: "cpu".into(),
             recommended_model: "Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera".into(),
-            notes: "Streams cold experts from 32 GB DDR5; CPU vision preserves VRAM headroom.".into(),
+            notes: "Streams cold experts from 32 GB DDR5; --kv-disk auto and CPU vision preserve VRAM headroom.".into(),
         },
         GpuPreset {
             id: "rdna3-24g-32g".into(),
@@ -83,12 +109,14 @@ pub fn preset_table() -> Vec<GpuPreset> {
             ram_gib: 32,
             recommended_ctx: 262_144,
             kv_format: "int8".into(),
+            kv_disk: "auto".into(),
+            kv_resident: "auto".into(),
             resident_budget_gib: 14,
             spec_qwen: 8,
             spec_glimmer: 16,
             vision_mode: "dynamic".into(),
             recommended_model: "Swift-Qwen4-35B-A3B-NVFP4.basalt".into(),
-            notes: "Extra VRAM allows INT8 KV at full 256K ctx for maximum draft acceptance.".into(),
+            notes: "Auto stays 100% VRAM at 256K INT8 KV with zero NVMe spill.".into(),
         },
         GpuPreset {
             id: "rdna3-16g-32g".into(),
@@ -97,13 +125,15 @@ pub fn preset_table() -> Vec<GpuPreset> {
             vram_gib: 16,
             ram_gib: 32,
             recommended_ctx: 262_144,
-            kv_format: "nvfp4".into(),
+            kv_format: "q4_0".into(),
+            kv_disk: "auto".into(),
+            kv_resident: "auto".into(),
             resident_budget_gib: 8,
             spec_qwen: 8,
             spec_glimmer: 16,
             vision_mode: "dynamic".into(),
             recommended_model: "Swift-Qwen4-35B-A3B-NVFP4.basalt".into(),
-            notes: "Disable BASALT_KRATER_MOE (gfx12 only); uses standard HIP WMMA paths.".into(),
+            notes: "Disable BASALT_KRATER_MOE (gfx12 only); uses standard HIP WMMA paths with auto KV sizing.".into(),
         },
         GpuPreset {
             id: "rdna3-12g-32g".into(),
@@ -112,13 +142,15 @@ pub fn preset_table() -> Vec<GpuPreset> {
             vram_gib: 12,
             ram_gib: 32,
             recommended_ctx: 131_072,
-            kv_format: "nvfp4".into(),
+            kv_format: "q4_0".into(),
+            kv_disk: "auto".into(),
+            kv_resident: "auto".into(),
             resident_budget_gib: 6,
             spec_qwen: 6,
             spec_glimmer: 8,
             vision_mode: "cpu".into(),
             recommended_model: "Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera".into(),
-            notes: "128K ctx keeps expert cache healthy with zero WDDM spill.".into(),
+            notes: "128K ctx with --kv-disk auto keeps expert cache healthy with zero WDDM spill.".into(),
         },
         GpuPreset {
             id: "rdna3-8g-32g".into(),
@@ -127,13 +159,15 @@ pub fn preset_table() -> Vec<GpuPreset> {
             vram_gib: 8,
             ram_gib: 32,
             recommended_ctx: 65_536,
-            kv_format: "nvfp4".into(),
+            kv_format: "q4_0".into(),
+            kv_disk: "auto".into(),
+            kv_resident: "auto".into(),
             resident_budget_gib: 4,
             spec_qwen: 4,
             spec_glimmer: 8,
             vision_mode: "cpu".into(),
             recommended_model: "Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera".into(),
-            notes: "64K ctx + CPU vision recommended; offload cold experts to system RAM.".into(),
+            notes: "64K ctx + CPU vision + --kv-disk auto recommended; offload cold experts to system RAM.".into(),
         },
     ]
 }
@@ -147,6 +181,8 @@ pub fn match_preset(gpu_name: &str, vram_gib: u32, ram_gib: u32) -> GpuPreset {
             "rdna4-16g-32g"
         } else if vram_gib >= 14 {
             "rdna4-16g-16g"
+        } else if vram_gib >= 10 {
+            "rdna4-12g-32g"
         } else {
             "rdna4-8g-32g"
         }
@@ -210,5 +246,31 @@ pub fn detect_hardware() -> DetectedHardware {
         vram_gib: 16,
         ram_gib: 32,
         matched_preset_id: "rdna4-16g-32g".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_rdna4_12g_rx_9070_gre() {
+        let p = match_preset("AMD Radeon RX 9070 GRE", 12, 32);
+        assert_eq!(p.id, "rdna4-12g-32g");
+        assert_eq!(p.kv_disk, "auto");
+        assert_eq!(p.kv_resident, "auto");
+    }
+
+    #[test]
+    fn all_presets_use_auto_kv_and_no_manual_vram_reserve() {
+        for p in preset_table() {
+            assert_eq!(p.kv_disk, "auto", "preset {} must use kv_disk=auto", p.id);
+            assert_eq!(p.kv_resident, "auto", "preset {} must use kv_resident=auto", p.id);
+            assert!(
+                !p.notes.contains("--vram-reserve-mib"),
+                "preset {} must not hardcode --vram-reserve-mib",
+                p.id
+            );
+        }
     }
 }

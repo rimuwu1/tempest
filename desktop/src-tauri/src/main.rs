@@ -1,15 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[path = "../../../launcher/src/win_proc.rs"] mod win_proc;
-#[path = "../../../launcher/src/settings.rs"] mod settings;
-#[path = "../../../launcher/src/backends.rs"] mod backends;
-#[path = "../../../launcher/src/models_catalog.rs"] mod models_catalog;
-#[path = "../../../launcher/src/daemon.rs"] mod daemon;
-#[path = "../../../launcher/src/vram_apps.rs"] mod vram_apps;
-#[path = "../../../launcher/src/tray.rs"] mod tray;
-#[path = "../../../launcher/src/telemetry.rs"] mod telemetry;
-#[path = "../../../launcher/src/usage_log.rs"] mod usage_log;
-#[path = "../../../launcher/src/config_sync.rs"] mod config_sync;
+mod core;
+use core::{
+    backends, config_sync, daemon, hardware_presets, models_catalog, settings, telemetry, tray,
+    usage_log, vram_apps, win_proc,
+};
 mod paseo_mgr;
 
 use daemon::{DaemonHandle, LaunchRecipe};
@@ -34,11 +29,34 @@ pub struct AppState {
     pub live: Mutex<LiveBackend>,
 }
 
-fn parse_ctx_tokens(label: &str) -> u64 {
-    match label { "64K" => 65_536, "128K" => 131_072, "256K" => 262_144, "384K" => 393_216, "512K" => 524_288, _ => 65_536 }
+fn parse_ctx_tokens(label: &str) -> Result<u64, String> {
+    match label.trim().to_ascii_uppercase().as_str() {
+        "64K" => Ok(65_536),
+        "128K" => Ok(131_072),
+        "256K" => Ok(262_144),
+        "384K" => Ok(393_216),
+        "512K" => Ok(524_288),
+        "1M" => Ok(1_048_576),
+        other => Err(format!("Unsupported context size '{other}' (expected 64K, 128K, 256K, 384K, 512K, or 1M)")),
+    }
 }
 
-pub fn build_launch_recipe(backend: &backends::BackendSpec, m: Option<&InstalledModel>, settings: &TempestSettings, cli: Option<&CliArgs>) -> LaunchRecipe {
+fn clamp_selected_idx(current: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { current.min(len - 1) }
+}
+
+fn should_set_disable_gpu(existing: Option<&str>) -> bool {
+    existing.map(|v| v.trim().is_empty()).unwrap_or(true)
+}
+
+fn unload_and_exit(handle: tauri::AppHandle, daemon: DaemonHandle) {
+    tauri::async_runtime::spawn(async move {
+        daemon.unload_now("App quit").await;
+        handle.exit(0);
+    });
+}
+
+pub fn build_launch_recipe(backend: &backends::BackendSpec, m: Option<&InstalledModel>, settings: &TempestSettings, cli: Option<&CliArgs>) -> Result<LaunchRecipe, String> {
     let mut def = settings.defaults_for(m.map(|x| x.id.as_str()).unwrap_or("qwen4-35b-a3b"), m.map(|x| x.default_spec).unwrap_or(8));
     if let Some(cli) = cli {
         if let Some(v) = &cli.ctx { def.ctx = v.clone(); }
@@ -47,14 +65,15 @@ pub fn build_launch_recipe(backend: &backends::BackendSpec, m: Option<&Installed
         if let Some(v) = &cli.vision { def.vision = v.clone(); }
         if let Some(v) = cli.spec { def.spec = v; }
     }
-    LaunchRecipe {
+    let ctx_tokens = parse_ctx_tokens(&def.ctx)?;
+    Ok(LaunchRecipe {
         backend_exe: backend.executable.clone(),
         backend_style: backend.style.clone(),
         model_id: m.map(|x| x.id.clone()).unwrap_or_else(|| "qwen4-35b-a3b".into()),
         model_name: m.map(|x| x.display_name.clone()).unwrap_or_else(|| "Select model".into()),
         model_path: m.map(|x| x.path.clone()).unwrap_or_default(),
         config_path: m.and_then(|x| x.config_path.clone()),
-        ctx_tokens: parse_ctx_tokens(&def.ctx),
+        ctx_tokens,
         kv_format: def.kv,
         budget_gib: def.budget,
         vision_mode: def.vision,
@@ -63,7 +82,7 @@ pub fn build_launch_recipe(backend: &backends::BackendSpec, m: Option<&Installed
         pass_budget: def.pass_budget,
         env: def.env,
         extra_args: def.extra_args,
-    }
+    })
 }
 
 fn snapshot_json(s: &daemon::DaemonSnapshot) -> serde_json::Value {
@@ -103,10 +122,16 @@ async fn wake_model(state: State<'_, AppState>) -> Result<(), String> { state.da
 async fn unload_model(state: State<'_, AppState>) -> Result<(), String> { state.daemon.unload_now("Manual unload").await; Ok(()) }
 
 #[tauri::command]
-fn select_model(state: State<'_, AppState>, index: usize) {
-    let recipe = { let backend = state.backend.lock().unwrap().clone(); let models = state.models.lock().unwrap(); let settings = state.settings.lock().unwrap(); build_launch_recipe(&backend, models.get(index), &settings, None) };
+fn select_model(state: State<'_, AppState>, index: usize) -> Result<(), String> {
+    let recipe = {
+        let backend = state.backend.lock().unwrap().clone();
+        let models = state.models.lock().unwrap();
+        let settings = state.settings.lock().unwrap();
+        build_launch_recipe(&backend, models.get(index), &settings, None)?
+    };
     *state.selected_model_idx.lock().unwrap() = index;
     state.daemon.update_recipe(recipe);
+    Ok(())
 }
 
 #[tauri::command]
@@ -120,26 +145,55 @@ fn save_settings(state: State<'_, AppState>, theme: Option<String>, close_action
 }
 
 #[tauri::command]
-fn save_model_defaults(state: State<'_, AppState>, ctx: String, kv: String, budget: String, vision: String, spec: u32, pass_budget: bool, env: std::collections::BTreeMap<String, String>, extra_args: Vec<String>) {
-    let mut s = state.settings.lock().unwrap();
-    let models = state.models.lock().unwrap();
-    if let Some(m) = models.get(*state.selected_model_idx.lock().unwrap()) {
-        s.model_defaults.insert(m.id.clone(), ModelDefaults { ctx, kv, budget, vision, spec, pass_budget, env, extra_args });
-    }
-    settings::save_settings(&s);
+fn save_model_defaults(state: State<'_, AppState>, ctx: String, kv: String, budget: String, vision: String, spec: u32, pass_budget: bool, env: std::collections::BTreeMap<String, String>, extra_args: Vec<String>) -> Result<(), String> {
+    let _ = parse_ctx_tokens(&ctx)?;
+    let recipe = {
+        let mut s = state.settings.lock().unwrap();
+        let models = state.models.lock().unwrap();
+        let idx = clamp_selected_idx(*state.selected_model_idx.lock().unwrap(), models.len());
+        let backend = state.backend.lock().unwrap().clone();
+        let sel = models.get(idx);
+        if let Some(m) = sel {
+            s.model_defaults.insert(m.id.clone(), ModelDefaults { ctx, kv, budget, vision, spec, pass_budget, env, extra_args });
+        }
+        settings::save_settings(&s);
+        build_launch_recipe(&backend, sel, &s, None)?
+    };
+    state.daemon.update_recipe(recipe);
+    Ok(())
 }
 
 #[tauri::command]
-fn rescan_models(state: State<'_, AppState>) -> Vec<InstalledModel> {
+fn rescan_models(state: State<'_, AppState>) -> Result<Vec<InstalledModel>, String> {
     let dirs = state.settings.lock().unwrap().model_dir_paths();
     let found = models_catalog::scan_installed_models(&dirs);
-    *state.models.lock().unwrap() = found.clone(); found
+    let recipe = {
+        let mut idx_guard = state.selected_model_idx.lock().unwrap();
+        *idx_guard = clamp_selected_idx(*idx_guard, found.len());
+        let backend = state.backend.lock().unwrap().clone();
+        let settings = state.settings.lock().unwrap();
+        let r = if found.is_empty() {
+            None
+        } else {
+            Some(build_launch_recipe(&backend, found.get(*idx_guard), &settings, None)?)
+        };
+        *state.models.lock().unwrap() = found.clone();
+        r
+    };
+    if let Some(r) = recipe {
+        state.daemon.update_recipe(r);
+    }
+    Ok(found)
 }
 
 #[tauri::command]
-fn get_memory_snapshot() -> serde_json::Value {
-    let s = vram_apps::query_vram_snapshot(&std::collections::HashSet::new());
-    serde_json::json!({ "ram_used_gib": s.ram_used_gib, "ram_total_gib": s.ram_total_gib, "adapter_vram_mib": s.adapter_vram_mib, "error": s.error, "processes": s.processes.iter().map(|p| serde_json::json!({ "pid": p.pid, "name": p.name, "vram_mib": p.vram_mib, "tier": format!("{:?}", p.tier) })).collect::<Vec<_>>() })
+async fn get_memory_snapshot() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let s = vram_apps::query_vram_snapshot(&std::collections::HashSet::new());
+        serde_json::json!({ "ram_used_gib": s.ram_used_gib, "ram_total_gib": s.ram_total_gib, "adapter_vram_mib": s.adapter_vram_mib, "error": s.error, "processes": s.processes.iter().map(|p| serde_json::json!({ "pid": p.pid, "name": p.name, "vram_mib": p.vram_mib, "tier": format!("{:?}", p.tier) })).collect::<Vec<_>>() })
+    })
+    .await
+    .map_err(|e| format!("Memory snapshot task failed: {e}"))
 }
 
 #[tauri::command]
@@ -152,10 +206,16 @@ fn close_vram_apps(targets: Vec<(u32, String)>) -> serde_json::Value {
 fn hide_to_tray(app: tauri::AppHandle) { if let Some(w) = app.get_webview_window("tempest") { let _ = w.hide(); } }
 
 #[tauri::command]
-fn quit_app(app: tauri::AppHandle) { app.exit(0); }
+fn quit_app(app: tauri::AppHandle, state: State<'_, AppState>) {
+    unload_and_exit(app, state.daemon.clone());
+}
 
 #[tauri::command]
-fn get_paseo_status() -> paseo_mgr::PaseoStatus { paseo_mgr::probe_status() }
+async fn get_paseo_status() -> Result<paseo_mgr::PaseoStatus, String> {
+    tauri::async_runtime::spawn_blocking(paseo_mgr::probe_status)
+        .await
+        .map_err(|e| format!("Paseo status task failed: {e}"))
+}
 #[tauri::command]
 async fn start_paseo() -> Result<paseo_mgr::PaseoStatus, String> {
     tauri::async_runtime::spawn_blocking(paseo_mgr::start_paseo)
@@ -170,8 +230,11 @@ async fn stop_paseo() -> Result<String, String> {
 }
 
 fn main() {
+    if should_set_disable_gpu(std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref()) {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-gpu");
+    }
     std::panic::set_hook(Box::new(|info| {
-        let log_dir = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models\logs");
+        let log_dir = settings::tempest_log_dir();
         let _ = std::fs::create_dir_all(&log_dir);
         let _ = std::fs::write(log_dir.join("desktop-panic.log"), format!("{info}\n"));
     }));
@@ -179,7 +242,13 @@ fn main() {
     let backends = backends::load_or_init_backends();
     let backend = backends.first().cloned().unwrap_or_else(|| backends::default_backends().into_iter().next().unwrap());
     let models = models_catalog::scan_installed_models(&settings.model_dir_paths());
-    let recipe = build_launch_recipe(&backend, models.first(), &settings, None);
+    let recipe = build_launch_recipe(&backend, models.first(), &settings, None)
+        .unwrap_or_else(|e| {
+            let log_dir = settings::tempest_log_dir();
+            let _ = std::fs::create_dir_all(&log_dir);
+            let _ = std::fs::write(log_dir.join("desktop-panic.log"), format!("Invalid initial launch recipe: {e}\n"));
+            panic!("Invalid initial launch recipe: {e}");
+        });
     let daemon = DaemonHandle::new(recipe);
     daemon.set_idle_timeout(settings.idle_timeout_mins * 60);
     let state = AppState { daemon, settings: Mutex::new(settings), models: Mutex::new(models), backend: Mutex::new(backend), selected_model_idx: Mutex::new(0), live: Mutex::new(LiveBackend::default()) };
@@ -234,6 +303,7 @@ fn main() {
                                     daemon.unload_now("Tray unload").await;
                                 }
                                 tray::TrayCommand::Quit => {
+                                    daemon.unload_now("App quit").await;
                                     handle.exit(0);
                                     return;
                                 }
@@ -251,7 +321,11 @@ fn main() {
                         let action = handle.state::<AppState>().settings.lock().unwrap().close_action;
                         match action {
                             CloseAction::Minimize => { let _ = w2.hide(); api.prevent_close(); }
-                            CloseAction::Quit => handle.exit(0),
+                            CloseAction::Quit => {
+                                api.prevent_close();
+                                let d = handle.state::<AppState>().daemon.clone();
+                                unload_and_exit(handle.clone(), d);
+                            }
                             CloseAction::Ask => { api.prevent_close(); let _ = w2.emit("tempest-close-requested", ()); }
                         }
                     }
@@ -273,7 +347,40 @@ mod tests {
         settings.model_defaults.insert("qwen4-35b-a3b".into(), ModelDefaults { pass_budget: false, env: std::collections::BTreeMap::from([("BASALT_KRATER_MOE".into(), "0".into())]), extra_args: vec!["--x".into()], ..ModelDefaults::default() });
         let backend = backends::default_backends().into_iter().next().unwrap();
         let m = InstalledModel { id: "qwen4-35b-a3b".into(), display_name: "Q".into(), file_name: "q".into(), path: "q".into(), size_gib: 1.0, config_path: None, port: 11435, default_spec: 8 };
-        let r = build_launch_recipe(&backend, Some(&m), &settings, None);
+        let r = build_launch_recipe(&backend, Some(&m), &settings, None).unwrap();
         assert!(!r.pass_budget && r.env["BASALT_KRATER_MOE"] == "0" && r.extra_args == vec!["--x".to_string()]);
+    }
+
+    #[test]
+    fn parse_ctx_tokens_supports_1m_and_fails_loudly_on_invalid() {
+        assert_eq!(parse_ctx_tokens("64K"), Ok(65_536));
+        assert_eq!(parse_ctx_tokens("128K"), Ok(131_072));
+        assert_eq!(parse_ctx_tokens("256K"), Ok(262_144));
+        assert_eq!(parse_ctx_tokens("384K"), Ok(393_216));
+        assert_eq!(parse_ctx_tokens("512K"), Ok(524_288));
+        assert_eq!(parse_ctx_tokens("1M"), Ok(1_048_576));
+        assert_eq!(parse_ctx_tokens("1m"), Ok(1_048_576));
+        assert!(parse_ctx_tokens("bogus").is_err());
+        assert!(parse_ctx_tokens("").is_err());
+    }
+
+    #[test]
+    fn clamps_selected_model_idx_after_rescan() {
+        assert_eq!(clamp_selected_idx(3, 2), 1);
+        assert_eq!(clamp_selected_idx(1, 2), 1);
+        assert_eq!(clamp_selected_idx(5, 0), 0);
+    }
+
+    #[test]
+    fn webview2_disable_gpu_only_when_unset() {
+        assert!(should_set_disable_gpu(None));
+        assert!(should_set_disable_gpu(Some("")));
+        assert!(!should_set_disable_gpu(Some("--use-angle=d3d11")));
+    }
+
+    #[test]
+    fn tempest_log_dir_uses_appdata_tempest_logs() {
+        let dir = settings::tempest_log_dir();
+        assert!(dir.ends_with(std::path::Path::new("tempest").join("logs")));
     }
 }
