@@ -2014,7 +2014,8 @@ Flow SessionRequest::admit_room() {
     return Flow::next;
 }
 
-// Each run of pad tokens takes the next picture's rows from the request's embeddings file.
+// Each picture's (or video group's) rows from the request's embeddings file take `hdr[1]` pad tokens in the prompt;
+// models without an image-start marker may place adjacent pictures in one contiguous pad run.
 Flow SessionRequest::prepare_image() {
     if (const Flow flow = begin_quality_gate(runtime_.o.ppl_base, runtime_.o.ppl_out, max_verify_window()); flow != Flow::proceed) return flow;
     if (!geni) return Flow::proceed;
@@ -2037,15 +2038,20 @@ Flow SessionRequest::prepare_image() {
         int32_t hdr[5] = {};
         if (manifest) {
             std::string handle;
-            for (int c; (c = std::fgetc(ef)) != EOF && c != '\n';) {
+            int c = EOF;
+            while ((c = std::fgetc(ef)) != EOF && c != '\n') {
                 if (handle.size() >= 256) { bad = "bad media manifest"; break; }
                 handle.push_back((char) c);
             }
             if (!bad.empty()) break;
+            if (c == EOF && handle.empty()) { bad = "the prompt and its images do not match"; break; }
             if (!rt_.media_cache.get(handle, b)) { bad = "media cache miss"; break; }
+            if (b.n_rows < 1) { bad = "bad media manifest"; break; }
             hdr[1] = b.n_rows;
         } else {
-            if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
+            const size_t got = std::fread(hdr, sizeof(int32_t), 5, ef);
+            if (got == 0 && std::feof(ef)) { bad = "the prompt and its images do not match"; break; }
+            if (got != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
                 (expected_embd > 0 && (int64_t) hdr[4] != expected_embd)) { bad = "bad embeddings file"; break; }
         }
         int64_t run = 0;
