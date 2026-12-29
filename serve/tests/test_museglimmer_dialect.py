@@ -4,11 +4,14 @@ Test cases follow PierpaoloPernici's community port."""
 import unittest
 from pathlib import Path
 
+from serve.engine.mock import MockEngine
 from serve.frontend import TemplateRequestError, openai_to_messages
 from serve.models import dialect_for
-from serve.models.museglimmer import (CALLS, CALLS_END, EOM, EOT, END_TEXT, FRAMING, IMAGE_PAD, M_EOM, M_EOT, M_MESSAGE, M_START, MARK,
-                                      MESSAGE, START, VIDEO_PAD, GlimmerParser, MuseGlimmer)
+from serve.models.museglimmer import (CALLS, CALLS_END, EOM, EOT, END_TEXT, FRAMING, IMAGE_END, IMAGE_PAD, IMAGE_START, M_EOM, M_EOT,
+                                      M_MESSAGE, M_START, MARK, MESSAGE, OWN_TOKENS, START, VIDEO_PAD, GlimmerParser, MuseGlimmer)
+from serve.service import Service
 from serve.tests.support import merged
+from serve.util.text import ByteTokenizer
 
 TEMPLATE = (Path(__file__).resolve().parent / "fixtures" / "museglimmer_chat_template.jinja").read_text(encoding="utf-8")
 WEATHER = [{"name": "get_weather", "description": "w", "parameters": {"type": "object", "properties": {
@@ -107,6 +110,20 @@ class Controls(unittest.TestCase):
         self.assertIsInstance(d, MuseGlimmer)
         self.assertEqual((d.image_pad, d.video_pad), (IMAGE_PAD, VIDEO_PAD))
         self.assertEqual(d.stop_texts, (EOT, END_TEXT))
+
+
+class GlimmerTokenizer(ByteTokenizer):
+    """One id per byte, and the dialect's tokens as specials."""
+    SPECIALS = [*OWN_TOKENS, IMAGE_START, IMAGE_END]
+
+
+class Pictures(unittest.TestCase):
+    def test_two_pictures_back_to_back_stay_two_runs(self):
+        tok, d = GlimmerTokenizer(), MuseGlimmer()
+        svc = Service(MockEngine(tok, "x", max_context=4096), tok, d.template(TEMPLATE), model_name="glimmer", dialect=d)
+        ids = tok.encode("a" + IMAGE_PAD * 2 + "b", parse_special=True)
+        self.assertEqual(tok.decode(svc._expand_images(ids, [2, 3])),
+                         "a" + IMAGE_START + IMAGE_PAD * 2 + IMAGE_END + IMAGE_START + IMAGE_PAD * 3 + IMAGE_END + "b")
 
 
 class Parse(unittest.TestCase):

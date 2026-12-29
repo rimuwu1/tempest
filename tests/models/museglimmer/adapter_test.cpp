@@ -48,8 +48,10 @@ int main(int argc, char** argv) {
     check(n.turn == "<|start|>" && n.reply_role == "assistant" && n.system_role == "system", "the Atem turn and roles");
     check(n.image_pad == "<|patch|>" && n.video_pad == "<|video|>", "the media placeholders");
     const program::grammar::ToolForm tf = a->tool_form();
-    check(tf.trigger == "<atem:function_calls>" && tf.text_end == "</atem:parameter>",
-          "the Atem call form names its trigger and raw-value close");
+    check(tf.trigger == "<atem:function_calls>" &&
+              tf.trigger_pattern == "<\\|message\\|>\\n?(<atem:function_calls>)" &&
+              tf.text_end == "</atem:parameter>",
+          "the Atem call form names its trigger, anchored trigger pattern and raw-value close");
     check(a->max_slots() > 1, "slots");
     {
         program::CommonOptions o;   // no pack: no drafter, so --spec falls back to plain decode

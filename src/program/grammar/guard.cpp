@@ -47,7 +47,9 @@ bool in_tool_form(const ToolForm& tf, const std::string& key) {
                                  &tf.text_end, &tf.trigger}) {
         if (!s->empty() && s->find(key) != std::string::npos) return true;
     }
-    return false;
+    std::string pattern = tf.trigger_pattern;   // without its escapes, a literal token reads as its own text
+    std::erase(pattern, '\\');
+    return pattern.find(key) != std::string::npos;
 }
 
 }  // namespace

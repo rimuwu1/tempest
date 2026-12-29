@@ -3054,6 +3054,11 @@ if(BUILD_TESTING)
   target_include_directories(prefill_ple_warm_test PRIVATE src)
   target_link_libraries(prefill_ple_warm_test PRIVATE warnings Threads::Threads)
   basalt_cpu_test(NAME prefill_ple_warm_test COMMAND prefill_ple_warm_test)
+  # a cancelled prompt leaves no copy or kernel running into the borrowed cache slots
+  add_executable(prefill_cancel_stream_sync_test tests/models/qwen4exp/prefill/prefill_cancel_stream_sync_test.cpp)
+  target_link_libraries(prefill_cancel_stream_sync_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_cancel_stream_sync_test COMMAND prefill_cancel_stream_sync_test)
+  set_tests_properties(prefill_cancel_stream_sync_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   if(BASALT_BACKEND STREQUAL "CUDA")
   # the warm-up blocks its caller and spawns no thread, and survives warm-ups beside driver traffic
   add_executable(prefill_ple_warm_race_test tests/models/qwen4exp/prefill/prefill_ple_warm_race_test.cpp)

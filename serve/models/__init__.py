@@ -46,6 +46,10 @@ class Dialect:
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
 
+    def image_ids(self, tok, pad: int, rows: int) -> list[int]:
+        """The prompt ids for one picture in place of its pad: by default its run of `rows` pads."""
+        return [pad] * rows
+
     def control_mark(self, tag: str) -> str:
         """The mark the Detokenizer writes for `tag`, one of `marked_controls`."""
         return frontend.LITERAL_TAGS[tag]

@@ -1550,7 +1550,7 @@ class Service:
         return results
 
     def _expand_images(self, ids: list[int], counts: list[int]) -> list[int]:
-        """Each image's pad expanded to one per image token; a pad not after <|vision_start|> is message text."""
+        """Each image's pad replaced by the dialect's ids for it; a pad not after <|vision_start|> is message text."""
         pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
         start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
         literal = self.tok.encode(self.dialect.image_pad, parse_special=False)
@@ -1559,7 +1559,7 @@ class Service:
             if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
                 if k == len(counts):                    # more markers than images
                     _refuse_images("the prompt and its images do not match")
-                out += [pad] * counts[k]
+                out += self.dialect.image_ids(self.tok, pad, counts[k])
                 k += 1
             elif t == pad:
                 out += literal

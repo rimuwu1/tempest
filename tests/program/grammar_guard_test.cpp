@@ -1325,6 +1325,58 @@ int run_grammar_guard_test() {
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }
+    {   // Muse Glimmer: a call drafted in the thinking is text, a call that opens a message starts the grammar.
+        // ids: 0 " to="  1 "fact"  2 "ping"  3 "user"  4 "self"  5 "commentary"
+        //      6 "<|message|>"  7 "<|eom|>"  8 "<|start|>"  9 "assistant"  10 "<|eot|>"
+        //      11 "<atem:function_calls>\n"  12 "<atem:invoke name=\""  13 "\">\n"
+        //      14 "</atem:invoke>\n"  15 "</atem:function_calls>"  16 "plan"
+        const ToolForm saved_tf = tool_form();
+        const ReplyForm saved_rf = reply_form();
+        ToolForm mtf;
+        mtf.call_open = "<atem:function_calls>\n";
+        mtf.call_close = "</atem:function_calls>";
+        mtf.fn_open = "<atem:invoke name=\"";
+        mtf.fn_mid = "\">\n";
+        mtf.fn_close = "</atem:invoke>\n";
+        mtf.param_open = "<atem:parameter name=\"";
+        mtf.param_mid_text = mtf.param_mid_value = "\">";
+        mtf.param_close = "</atem:parameter>\n";
+        mtf.text_end = "</atem:parameter>";
+        mtf.trigger = "<atem:function_calls>";
+        mtf.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
+        set_tool_form(mtf);
+        set_reply_form(ReplyForm());
+        const char* mv =
+            "{\"\xC4\xA0to=\": 0, \"fact\": 1, \"ping\": 2, \"user\": 3, \"self\": 4, \"commentary\": 5, "
+            "\"<|message|>\": 6, \"<|eom|>\": 7, \"<|start|>\": 8, \"assistant\": 9, \"<|eot|>\": 10, "
+            "\"<atem:function_calls>\xC4\x8A\": 11, \"<atem:invoke\xC4\xA0name=\\\"\": 12, \"\\\">\xC4\x8A\": 13, "
+            "\"</atem:invoke>\xC4\x8A\": 14, \"</atem:function_calls>\": 15, \"plan\": 16}";
+        const char* mt = "[1, 1, 1, 1, 1, 1, 3, 3, 3, 1, 3, 1, 1, 1, 1, 1, 1]";
+        PackVocab mpv;
+        std::string merr;
+        CHECK(vocab_from_pack(mv, mt, 17, {10}, mpv, merr));
+        CHECK(mpv.vocab->bytes(6) == "<|message|>");   // a control token that only the pattern names keeps its text
+        CHECK(mpv.vocab->bytes(7).empty() && mpv.vocab->bytes(8).empty() && mpv.vocab->bytes(10).empty());
+        const int64_t prompt[] = {8, 9};   // <|start|>assistant
+        const char* req = R"({"kind":"tools","tools":[{"type":"function","function":{"name":"fact"}}],"tool_choice":"auto"})";
+        Guard gd(mpv);
+        CHECK(gd.begin(req, prompt, 2, merr) && gd.on());
+        const int32_t drafted_then_real[] = {
+            0, 4, 6, 16, 11, 12, 1, 13, 14, 15, 7, 8, 9,   // to=self: a draft of the call, inside the thinking
+            0, 3, 6, 16, 7, 8, 9,                          // to=user: text
+            0, 1, 6, 11, 12, 1, 13, 14, 15, 10             // to=fact: the call
+        };
+        CHECK(gd.scan(drafted_then_real, 30, 0) == -1);
+        Guard gb(mpv);
+        CHECK(gb.begin(req, prompt, 2, merr) && gb.on());
+        const int32_t drafted_then_bad[] = {
+            0, 4, 6, 16, 11, 12, 2, 13, 14, 15, 7, 8, 9,   // a tool the request does not have, in the draft: text
+            0, 1, 6, 11, 12, 2, 13, 14, 15, 10             // in the call: refused
+        };
+        CHECK(gb.scan(drafted_then_bad, 23, 0) == 18);
+        set_tool_form(saved_tf);
+        set_reply_form(saved_rf);
+    }
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }
