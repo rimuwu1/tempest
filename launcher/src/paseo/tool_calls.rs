@@ -27,7 +27,7 @@ impl ToolStatus {
 
     pub fn color(self) -> Color {
         match self {
-            ToolStatus::Running => theme::SLIME,
+            ToolStatus::Running => theme::accent(),
             ToolStatus::Done => theme::OK,
             ToolStatus::Failed => theme::ERR,
         }
@@ -73,12 +73,12 @@ fn pretty(raw: &str) -> String {
 pub fn view(call: &Call, toggle: Message) -> Element<'_, Message> {
     let mut head = row![
         button(
-            text(if call.open { "▾" } else { "▸" }).size(11).color(theme::FG_3)
+            text(if call.open { "▾" } else { "▸" }).size(11).color(theme::fg_3())
         )
         .on_press(toggle)
         .padding([0, 4])
         .style(theme::btn_quiet),
-        text(call.name.clone()).size(12).color(theme::FG).font(Font::MONOSPACE),
+        text(call.name.clone()).size(12).color(theme::fg()).font(Font::MONOSPACE),
         container(text(call.status.label()).size(10).color(call.status.color()))
             .padding([1, 5])
             .style(|_| container::Style {
@@ -103,7 +103,7 @@ pub fn view(call: &Call, toggle: Message) -> Element<'_, Message> {
     .spacing(6);
 
     if let Some(ms) = call.duration_ms {
-        head = head.push(text(format!("{:.0} ms", ms)).size(11).color(theme::FG_3));
+        head = head.push(text(format!("{:.0} ms", ms)).size(11).color(theme::fg_3()));
     }
 
     let mut card = column![
@@ -116,8 +116,8 @@ pub fn view(call: &Call, toggle: Message) -> Element<'_, Message> {
         if !call.input.is_empty() {
             body = body.push(
                 column![
-                    text("input").size(10).color(theme::FG_3),
-                    text(pretty(&call.input)).size(11).color(theme::FG_2).font(Font::MONOSPACE),
+                    text("input").size(10).color(theme::fg_3()),
+                    text(pretty(&call.input)).size(11).color(theme::fg_2()).font(Font::MONOSPACE),
                 ]
                 .spacing(2),
             );
@@ -125,8 +125,8 @@ pub fn view(call: &Call, toggle: Message) -> Element<'_, Message> {
         if !call.output.is_empty() {
             body = body.push(
                 column![
-                    text("output").size(10).color(theme::FG_3),
-                    text(pretty(&call.output)).size(11).color(theme::FG_2).font(Font::MONOSPACE),
+                    text("output").size(10).color(theme::fg_3()),
+                    text(pretty(&call.output)).size(11).color(theme::fg_2()).font(Font::MONOSPACE),
                 ]
                 .spacing(2),
             );

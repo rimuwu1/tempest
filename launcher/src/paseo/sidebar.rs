@@ -65,7 +65,7 @@ pub fn visible(st: &State) -> Vec<(usize, &Workspace)> {
 }
 
 fn action_btn<'a>(label: &'a str, m: PaseoMsg) -> Element<'a, Message> {
-    button(text(label).size(12).color(theme::FG_2))
+    button(text(label).size(12).color(theme::fg_2()))
         .on_press(msg(m))
         .padding([4, 8])
         .style(theme::btn_quiet)
@@ -113,7 +113,7 @@ pub fn view<'a>(st: &'a State, reg: &'a agents::Registry) -> Element<'a, Message
         let active = st.active == Some(i);
         let accent = container(Space::with_width(2.0).height(28))
             .style(move |_| container::Style {
-                background: Some((if active { theme::SLIME } else { theme::LINE }).into()),
+                background: Some((if active { theme::accent() } else { theme::LINE }).into()),
                 ..Default::default()
             });
         list = list.push(
@@ -123,8 +123,8 @@ pub fn view<'a>(st: &'a State, reg: &'a agents::Registry) -> Element<'a, Message
                     column![
                         text(w.name.clone())
                             .size(13)
-                            .color(if active { theme::FG } else { theme::FG_2 }),
-                        text(w.path.clone()).size(11).color(theme::FG_3),
+                            .color(if active { theme::fg() } else { theme::fg_2() }),
+                        text(w.path.clone()).size(11).color(theme::fg_3()),
                     ]
                     .spacing(1),
                     Space::with_width(Length::Fill),
@@ -146,23 +146,23 @@ pub fn view<'a>(st: &'a State, reg: &'a agents::Registry) -> Element<'a, Message
                     })
                         .into(),
                 ),
-                text_color: theme::FG,
+                text_color: theme::fg(),
                 border: iced::Border::default(),
                 shadow: iced::Shadow::default(),
             }),
         );
     }
     if count == 0 {
-        list = list.push(text("No workspaces").size(12).color(theme::FG_3));
+        list = list.push(text("No workspaces").size(12).color(theme::fg_3()));
     }
 
     let footer = container(
         column![
-            text("Schedules & Agents").size(11).color(theme::FG_3),
+            text("Schedules & Agents").size(11).color(theme::fg_3()),
             agents::view(reg),
             row![
                 text(format!("{running} running")).size(11).color(theme::OK),
-                text(format!("{idle} idle")).size(11).color(theme::FG_2),
+                text(format!("{idle} idle")).size(11).color(theme::fg_2()),
                 text(format!("{errored} error")).size(11).color(theme::ERR),
             ]
             .spacing(10),

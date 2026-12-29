@@ -32,7 +32,7 @@ impl Change {
             Change::Modified => ("M", theme::WARN),
             Change::Deleted => ("D", theme::ERR),
             Change::Renamed => ("R", theme::GLASS),
-            Change::Untracked => ("?", theme::FG_3),
+            Change::Untracked => ("?", theme::fg_3()),
         }
     }
 
@@ -180,11 +180,11 @@ fn diff_line(line: &str) -> Color {
     } else if line.starts_with('-') && !line.starts_with("---") {
         theme::ERR
     } else if line.starts_with("@@") {
-        theme::SLIME
+        theme::accent()
     } else if line.starts_with("diff ") || line.starts_with("index ") {
-        theme::FG_3
+        theme::fg_3()
     } else {
-        theme::FG_2
+        theme::fg_2()
     }
 }
 
@@ -197,7 +197,7 @@ pub fn view(st: &State) -> Element<'_, Message> {
             button(
                 row![
                     text(badge).size(11).color(color).font(Font::MONOSPACE),
-                    text(f.path.clone()).size(12).color(if active { theme::FG } else { theme::FG_2 }),
+                    text(f.path.clone()).size(12).color(if active { theme::fg() } else { theme::fg_2() }),
                     Space::with_width(Length::Fill),
                 ]
                 .spacing(6)
@@ -210,15 +210,15 @@ pub fn view(st: &State) -> Element<'_, Message> {
         );
     }
     if st.files.is_empty() {
-        list = list.push(text("Working tree clean").size(12).color(theme::FG_3));
+        list = list.push(text("Working tree clean").size(12).color(theme::fg_3()));
     }
 
     let mut commits = column![].spacing(1);
     for c in &st.commits {
         commits = commits.push(
             row![
-                text(c.hash.clone()).size(11).color(theme::FG_3).font(Font::MONOSPACE),
-                text(c.subject.clone()).size(11).color(theme::FG_2),
+                text(c.hash.clone()).size(11).color(theme::fg_3()).font(Font::MONOSPACE),
+                text(c.subject.clone()).size(11).color(theme::fg_2()),
             ]
             .spacing(6),
         );
@@ -235,11 +235,11 @@ pub fn view(st: &State) -> Element<'_, Message> {
         );
     }
     if st.diff.is_empty() {
-        diff_view = diff_view.push(text("No diff").size(12).color(theme::FG_3));
+        diff_view = diff_view.push(text("No diff").size(12).color(theme::fg_3()));
     }
 
     let mut head = row![
-        button(text("Refresh").size(11).color(theme::FG_2))
+        button(text("Refresh").size(11).color(theme::fg_2()))
             .on_press(msg(PaseoMsg::Git(GitMsg::Refresh)))
             .padding([3, 8])
             .style(theme::btn_quiet),

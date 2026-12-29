@@ -69,7 +69,7 @@ impl Screen {
             rows: vec![vec![
                 Cell {
                     ch: ' ',
-                    fg: theme::FG,
+                    fg: theme::fg(),
                     bg: theme::LOG_BG,
                 };
                 cols
@@ -77,7 +77,7 @@ impl Screen {
             cols,
             cx: 0,
             cy: 0,
-            fg: theme::FG,
+            fg: theme::fg(),
             bg: theme::LOG_BG,
         }
     }
@@ -86,7 +86,7 @@ impl Screen {
         vec![
             Cell {
                 ch: ' ',
-                fg: theme::FG,
+                fg: theme::fg(),
                 bg: theme::LOG_BG,
             };
             self.cols
@@ -125,7 +125,7 @@ impl Screen {
             for c in row.iter_mut().take(len).skip(from).take(to.saturating_sub(from)) {
                 *c = Cell {
                     ch: ' ',
-                    fg: theme::FG,
+                    fg: theme::fg(),
                     bg: theme::LOG_BG,
                 };
             }
@@ -167,12 +167,12 @@ impl VTActor for Actor<'_> {
                     let v = p.as_integer().unwrap_or(0);
                     match v {
                         0 => {
-                            self.s.fg = theme::FG;
+                            self.s.fg = theme::fg();
                             self.s.bg = theme::LOG_BG;
                         }
                         1 => {}
                         30..=37 => self.s.fg = ANSI[(v - 30) as usize],
-                        39 => self.s.fg = theme::FG,
+                        39 => self.s.fg = theme::fg(),
                         40..=47 => self.s.bg = ANSI[(v - 40) as usize],
                         49 => self.s.bg = theme::LOG_BG,
                         90..=97 => self.s.fg = ANSI[(v - 90 + 8) as usize],
@@ -411,7 +411,7 @@ fn line_view(cells: &[Cell]) -> Element<'static, Message> {
         );
     }
     if spans.is_empty() {
-        spans.push(iced::widget::span(" ").color(theme::FG));
+        spans.push(iced::widget::span(" ").color(theme::fg()));
     }
     rich_text::<Message, _, _>(spans)
         .size(12)
@@ -431,11 +431,11 @@ pub fn view(st: &State) -> Element<'_, Message> {
             .on_press(msg(PaseoMsg::Terminal(TermMsg::Interrupt)))
             .padding([3, 8])
             .style(theme::btn_danger),
-        button(text("Restart").size(11).color(theme::FG_2))
+        button(text("Restart").size(11).color(theme::fg_2()))
             .on_press(msg(PaseoMsg::Terminal(TermMsg::Restart)))
             .padding([3, 8])
             .style(theme::btn_quiet),
-        button(text(if st.running { "Stop" } else { "Start" }).size(11).color(theme::FG_2))
+        button(text(if st.running { "Stop" } else { "Start" }).size(11).color(theme::fg_2()))
             .on_press(msg(PaseoMsg::Terminal(if st.running {
                 TermMsg::Stop
             } else {

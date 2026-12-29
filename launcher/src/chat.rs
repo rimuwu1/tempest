@@ -128,7 +128,10 @@ pub fn stream(
             (c.base_url.clone(), c.api_key.clone())
         };
         let local = ApiConfig { base_url: base, api_key: key };
-        let client = reqwest::Client::new();
+        let Some(client) = api::shared_http_client() else {
+            let _ = tx.send(Event::Stopped).await;
+            return;
+        };
         let t0 = Instant::now();
         let mut first: Option<Instant> = None;
         let mut end = t0;
@@ -138,7 +141,7 @@ pub fn stream(
         let mut ttft: Option<f64> = None;
         let mut draft_acc: Option<f64> = None;
 
-        match api::post_sse(&client, &local, "/v1/chat/completions", body).await {
+        match api::post_sse(client, &local, "/v1/chat/completions", body).await {
             Ok(frames) => {
                 let mut frames = Box::pin(frames);
                 loop {

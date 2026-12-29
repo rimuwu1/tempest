@@ -117,7 +117,7 @@ fn tab_btn<'a>(label: &'a str, active: bool, m: Message) -> Element<'a, Message>
     button(
         text(label)
             .size(12)
-            .color(if active { theme::FG } else { theme::FG_3 }),
+            .color(if active { theme::fg() } else { theme::fg_3() }),
     )
     .on_press(m)
     .padding([5, 10])
@@ -132,9 +132,9 @@ fn tab_btn<'a>(label: &'a str, active: bool, m: Message) -> Element<'a, Message>
             })
                 .into(),
         ),
-        text_color: theme::FG,
+        text_color: theme::fg(),
         border: iced::Border {
-            color: if active { theme::SLIME } else { theme::LINE_SOFT },
+            color: if active { theme::accent() } else { theme::LINE_SOFT },
             width: if active { 1.0 } else { 0.0 },
             radius: 5.0.into(),
         },
@@ -176,8 +176,8 @@ pub fn view(st: &State) -> Element<'_, Message> {
     // ---- file tree ----
     let tree_btn = button(
         row![
-            text(if st.tree_open { "▾" } else { "▸" }).size(12).color(theme::FG_3),
-            text("Files").size(12).color(theme::FG_2),
+            text(if st.tree_open { "▾" } else { "▸" }).size(12).color(theme::fg_3()),
+            text("Files").size(12).color(theme::fg_2()),
         ]
         .spacing(6)
         .align_y(iced::alignment::Vertical::Center),
@@ -198,10 +198,10 @@ pub fn view(st: &State) -> Element<'_, Message> {
             };
             let row_el: Element<'_, Message> = row![
                 Space::with_width(indent as u16),
-                text(glyph).size(11).color(theme::FG_3),
+                text(glyph).size(11).color(theme::fg_3()),
                 text(n.name.clone())
                     .size(12)
-                    .color(if n.is_dir { theme::FG_2 } else { theme::FG }),
+                    .color(if n.is_dir { theme::fg_2() } else { theme::fg() }),
             ]
             .spacing(4)
             .align_y(iced::alignment::Vertical::Center)

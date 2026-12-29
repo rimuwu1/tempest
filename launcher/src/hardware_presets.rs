@@ -2,7 +2,6 @@
 //! Keeps Tempest CLI clean while giving users smart calibrated defaults.
 
 use serde::{Deserialize, Serialize};
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuPreset {
@@ -176,7 +175,7 @@ $ram = if ($os) { [math]::Round($os.TotalVisibleMemorySize / 1MB) } else { 32 }
 $name = if ($gpu) { $gpu.Name } else { 'AMD Radeon GPU' }
 Write-Output "$name|$vram|$ram"
 "#;
-    let out = Command::new("powershell")
+    let out = crate::win_proc::hidden_cmd("powershell")
         .args(["-NoProfile", "-Command", script])
         .output();
     if let Ok(o) = out {

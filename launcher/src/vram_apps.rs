@@ -4,7 +4,6 @@
 
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcTier {
@@ -113,7 +112,7 @@ $list = @($list | Sort-Object mib -Descending)
 [pscustomobject]@{ adapter_mib = $adMib; ram_used_gib = $ramUsed; ram_total_gib = $ramTotal; procs = $list } | ConvertTo-Json -Depth 4 -Compress
 "#;
 
-    let out = Command::new("powershell")
+    let out = crate::win_proc::hidden_cmd("powershell")
         .args(["-NoProfile", "-Command", ps])
         .output();
 
@@ -163,22 +162,50 @@ $list = @($list | Sort-Object mib -Descending)
     }
 }
 
+pub fn build_close_command(pid: u32, name: &str) -> String {
+    let tier = classify_process(name);
+    if tier == ProcTier::Normal && !name.trim().is_empty() {
+        // Multi-process apps (Firefox, Chrome, Discord, Electron, etc.) only expose their
+        // GPU subprocess in PDH counters; killing only that PID makes the parent respawn it.
+        // Closing by process name terminates the main process and all helper subprocesses.
+        let safe_name = name.replace('\'', "''");
+        format!(
+            "try {{ $ps = Get-Process -Name '{safe_name}' -ErrorAction Stop; $ps | Stop-Process -Force -ErrorAction Stop; Write-Output 'OK' }} catch {{ Write-Output ('ERR:' + $_.Exception.Message) }}"
+        )
+    } else {
+        format!(
+            "try {{ Stop-Process -Id {pid} -Force -ErrorAction Stop; Write-Output 'OK' }} catch {{ Write-Output ('ERR:' + $_.Exception.Message) }}"
+        )
+    }
+}
+
 pub fn close_selected(targets: &[(u32, String)]) -> CloseResult {
     let mut closed = Vec::new();
     let mut failed_elevated = Vec::new();
+    let mut seen_names = HashSet::new();
 
     for (pid, name) in targets {
-        let cmd = format!(
-            "try {{ Stop-Process -Id {pid} -Force -ErrorAction Stop; Write-Output 'OK' }} catch {{ Write-Output ('ERR:' + $_.Exception.Message) }}"
-        );
-        match Command::new("powershell")
+        let tier = classify_process(name);
+        if tier == ProcTier::Critical {
+            continue;
+        }
+        // Avoid running redundant Stop-Process -Name calls when multiple GPU PIDs share a name.
+        if tier == ProcTier::Normal && !seen_names.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        let cmd = build_close_command(*pid, name);
+        match crate::win_proc::hidden_cmd("powershell")
             .args(["-NoProfile", "-Command", &cmd])
             .output()
         {
             Ok(out) => {
                 let s = String::from_utf8_lossy(&out.stdout);
                 if s.trim() == "OK" {
-                    closed.push(format!("{name} (pid {pid})"));
+                    if tier == ProcTier::Normal {
+                        closed.push(format!("{name} (all processes)"));
+                    } else {
+                        closed.push(format!("{name} (pid {pid})"));
+                    }
                 } else {
                     failed_elevated.push((*pid, name.clone()));
                 }
@@ -190,8 +217,17 @@ pub fn close_selected(targets: &[(u32, String)]) -> CloseResult {
     let admin_command = if failed_elevated.is_empty() {
         None
     } else {
-        let ids: Vec<String> = failed_elevated.iter().map(|(pid, _)| pid.to_string()).collect();
-        Some(format!("Stop-Process -Id {} -Force", ids.join(",")))
+        let cmds: Vec<String> = failed_elevated
+            .iter()
+            .map(|(pid, name)| {
+                if classify_process(name) == ProcTier::Normal {
+                    format!("Stop-Process -Name '{}' -Force", name.replace('\'', "''"))
+                } else {
+                    format!("Stop-Process -Id {pid} -Force")
+                }
+            })
+            .collect();
+        Some(cmds.join("; "))
     };
 
     CloseResult {
@@ -216,5 +252,26 @@ mod tests {
         assert_eq!(classify_process("Playnite.DesktopApp"), ProcTier::Normal);
         assert_eq!(classify_process("wallpaper32"), ProcTier::Normal);
         assert_eq!(classify_process("firefox"), ProcTier::Normal);
+    }
+
+    #[test]
+    fn closes_normal_apps_by_name_so_gpu_subprocess_does_not_respawn() {
+        let cmd = build_close_command(1234, "firefox");
+        assert!(cmd.contains("Get-Process -Name 'firefox'"));
+        assert!(cmd.contains("Stop-Process -Force"));
+        assert!(!cmd.contains("-Id 1234"));
+    }
+
+    #[test]
+    fn escapes_single_quotes_in_process_name() {
+        let cmd = build_close_command(42, "app'name");
+        assert!(cmd.contains("Get-Process -Name 'app''name'"));
+    }
+
+    #[test]
+    fn closes_admin_restartable_by_pid() {
+        let cmd = build_close_command(999, "dwm");
+        assert!(cmd.contains("Stop-Process -Id 999 -Force"));
+        assert!(!cmd.contains("Get-Process -Name"));
     }
 }

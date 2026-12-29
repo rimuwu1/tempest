@@ -260,7 +260,10 @@ pub fn stream(
             (c.base_url.clone(), c.api_key.clone())
         };
         let local = ApiConfig { base_url: base, api_key: key };
-        let client = reqwest::Client::new();
+        let Some(client) = crate::api::shared_http_client() else {
+            let _ = tx.send(Event::Cancelled).await;
+            return;
+        };
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)

@@ -1,0 +1,16 @@
+/* Tempest override for embedded Paseo web UI — isolated, upstream-safe. */
+:root, [data-theme="dark"] {
+  --paseo-bg: #080B10; --paseo-surface: #0C1017; --paseo-surface-2: #121822;
+  --paseo-border: #18202B; --paseo-fg: #E6EDF3; --paseo-fg-2: #9FB0C3; --paseo-fg-3: #64748B;
+  --paseo-accent: #38BDF8; --paseo-accent-hi: #7DD3FC; --paseo-accent-dim: #0284C7;
+  --paseo-ok: #4ADE80; --paseo-warn: #FACC15; --paseo-err: #F43F5E;
+  --background: var(--paseo-bg); --surface: var(--paseo-surface); --border: var(--paseo-border);
+  --foreground: var(--paseo-fg); --muted: var(--paseo-fg-2); --accent: var(--paseo-accent);
+}
+body { background: var(--paseo-bg); color: var(--paseo-fg); font-variant-numeric: tabular-nums; }
+a { color: var(--paseo-accent-hi); }
+button, input, select, textarea { background: var(--paseo-surface-2); color: var(--paseo-fg); border: 1px solid var(--paseo-border); border-radius: 8px; }
+* { scrollbar-width: thin; scrollbar-color: var(--paseo-border) var(--paseo-bg); }
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: var(--paseo-border); border-radius: 4px; }
+.mono, code, pre { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }

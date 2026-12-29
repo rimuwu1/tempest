@@ -1,16 +1,83 @@
-//! Tempest design tokens — obsidian slate + Rimuru slime cyan palette
-//! from `docs/tempest-design-system.html` (flat obsidian ground, hairline rules,
-//! hero mono figures, cyan accent underline) paired with a Paseo-inspired left rail.
+//! Tempest design tokens — 1:1 Basalt/Tempest obsidian slate + Rimuru slime cyan
+//! hairline palette (`serve/web/app.css`) for pure-Rust `iced 0.13` (`tiny-skia`).
 
-use iced::widget::{button, container};
-use iced::{Border, Color, Shadow};
+use crate::settings::ThemeMode;
+use iced::widget::{button, checkbox, container, pick_list, scrollable, text_input};
+use iced::{Border, Color, Shadow, Theme};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Asymmetric padding — iced's `From` conversions only cover symmetric pairs.
-pub fn pad(top: f32, right: f32, bottom: f32, left: f32) -> iced::padding::Padding {
-    iced::padding::Padding { top, right, bottom, left }
+static LIGHT_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_mode(mode: ThemeMode) {
+    LIGHT_MODE.store(mode == ThemeMode::Light, Ordering::Relaxed);
+}
+
+pub fn is_light() -> bool {
+    LIGHT_MODE.load(Ordering::Relaxed)
+}
+
+pub fn fg() -> Color { p().fg }
+pub fn fg_2() -> Color { p().fg_2 }
+pub fn fg_3() -> Color { p().fg_3 }
+pub fn accent() -> Color { p().accent }
+pub fn bg() -> Color { p().bg }
+pub fn surface() -> Color { p().surface }
+
+#[derive(Clone, Copy)]
+struct Tokens {
+    bg: Color,
+    sidebar: Color,
+    surface: Color,
+    surface_alt: Color,
+    raised: Color,
+    line: Color,
+    line_soft: Color,
+    log_bg: Color,
+    fg: Color,
+    fg_2: Color,
+    fg_3: Color,
+    accent: Color,
+    accent_line: Color,
+}
+
+fn p() -> Tokens {
+    if is_light() {
+        Tokens {
+            bg: Color::from_rgb(244.0 / 255.0, 247.0 / 255.0, 250.0 / 255.0),
+            sidebar: Color::from_rgb(236.0 / 255.0, 241.0 / 255.0, 246.0 / 255.0),
+            surface: Color::from_rgb(255.0 / 255.0, 255.0 / 255.0, 255.0 / 255.0),
+            surface_alt: Color::from_rgb(230.0 / 255.0, 237.0 / 255.0, 245.0 / 255.0),
+            raised: Color::from_rgb(203.0 / 255.0, 213.0 / 255.0, 225.0 / 255.0),
+            line: Color::from_rgb(203.0 / 255.0, 213.0 / 255.0, 225.0 / 255.0),
+            line_soft: Color::from_rgb(226.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0),
+            log_bg: Color::from_rgb(241.0 / 255.0, 245.0 / 255.0, 249.0 / 255.0),
+            fg: Color::from_rgb(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0),
+            fg_2: Color::from_rgb(51.0 / 255.0, 65.0 / 255.0, 85.0 / 255.0),
+            fg_3: Color::from_rgb(100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0),
+            accent: SLIME_DEEP,
+            accent_line: Color::from_rgba(2.0 / 255.0, 132.0 / 255.0, 199.0 / 255.0, 0.45),
+        }
+    } else {
+        Tokens {
+            bg: BG,
+            sidebar: SIDEBAR,
+            surface: SURFACE,
+            surface_alt: SURFACE_ALT,
+            raised: RAISED,
+            line: LINE,
+            line_soft: LINE_SOFT,
+            log_bg: LOG_BG,
+            fg: FG,
+            fg_2: FG_2,
+            fg_3: FG_3,
+            accent: SLIME,
+            accent_line: EMBER_LINE,
+        }
+    }
 }
 
 pub const BG: Color = Color::from_rgb(8.0 / 255.0, 11.0 / 255.0, 16.0 / 255.0);           // #080B10
+pub const SIDEBAR: Color = Color::from_rgb(10.0 / 255.0, 14.0 / 255.0, 20.0 / 255.0);     // #0A0E14
 pub const SURFACE: Color = Color::from_rgb(12.0 / 255.0, 16.0 / 255.0, 23.0 / 255.0);     // #0C1017
 pub const SURFACE_ALT: Color = Color::from_rgb(17.0 / 255.0, 23.0 / 255.0, 34.0 / 255.0); // #111722
 pub const RAISED: Color = Color::from_rgb(27.0 / 255.0, 36.0 / 255.0, 51.0 / 255.0);      // #1B2433
@@ -22,8 +89,9 @@ pub const FG: Color = Color::from_rgb(231.0 / 255.0, 238.0 / 255.0, 245.0 / 255.
 pub const FG_2: Color = Color::from_rgb(154.0 / 255.0, 168.0 / 255.0, 184.0 / 255.0);     // #9AA8B8
 pub const FG_3: Color = Color::from_rgb(108.0 / 255.0, 123.0 / 255.0, 140.0 / 255.0);     // #6C7B8C
 
-// Tempest slime cyan accent (aliased as EMBER/OLIVINE/SULFUR/GARNET for caller compatibility)
 pub const SLIME: Color = Color::from_rgb(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0);     // #38BDF8
+pub const SLIME_HOT: Color = Color::from_rgb(125.0 / 255.0, 211.0 / 255.0, 252.0 / 255.0);// #7DD3FC
+pub const SLIME_DEEP: Color = Color::from_rgb(2.0 / 255.0, 132.0 / 255.0, 199.0 / 255.0); // #0284C7
 pub const EMBER: Color = SLIME;
 pub const EMBER_LINE: Color = Color::from_rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.42);
 pub const OLIVINE: Color = Color::from_rgb(74.0 / 255.0, 222.0 / 255.0, 128.0 / 255.0);   // #4ADE80
@@ -31,126 +99,124 @@ pub const SULFUR: Color = Color::from_rgb(250.0 / 255.0, 204.0 / 255.0, 21.0 / 2
 pub const GARNET: Color = Color::from_rgb(244.0 / 255.0, 63.0 / 255.0, 94.0 / 255.0);     // #F43F5E
 pub const GLASS: Color = Color::from_rgb(129.0 / 255.0, 140.0 / 255.0, 248.0 / 255.0);    // #818CF8
 
-// Web-console tokens (`serve/web/app.css`), exact hexes.
-pub const ACCENT: Color = SLIME;                                                          // #38BDF8
-pub const WARN: Color = SULFUR;                                                           // #FACC15
-pub const ERR: Color = GARNET;                                                            // #F43F5E
-pub const OK: Color = OLIVINE;                                                            // #4ADE80
-pub const T_VRAM: Color = Color::from_rgb(184.0 / 255.0, 201.0 / 255.0, 220.0 / 255.0);   // #B8C9DC
-pub const T_PEER: Color = GLASS;                                                          // #818CF8
-pub const T_CPU: Color = Color::from_rgb(71.0 / 255.0, 85.0 / 255.0, 105.0 / 255.0);      // #475569
-pub const MISS: Color = Color::from_rgb(143.0 / 255.0, 160.0 / 255.0, 174.0 / 255.0);     // #8FA0AE
-pub const POPOVER: Color = Color::from_rgb(9.0 / 255.0, 11.0 / 255.0, 13.0 / 255.0);      // #090B0D (.pp)
-pub const TAIL_BG: Color = Color::from_rgba(9.0 / 255.0, 11.0 / 255.0, 13.0 / 255.0, 0.94);
+pub const ERR: Color = GARNET;
+pub const OK: Color = OLIVINE;
+pub const WARN: Color = SULFUR;
 
-// Layout tokens (app.css :root): gut 40 px, head 60/64 px, foot 36 px.
-pub const GUT: f32 = 40.0;
-pub const HEAD_H: f32 = 60.0;
-pub const FOOT_H: f32 = 36.0;
-pub const PANEL_H: f32 = 380.0;   // clamp(360px, 40vh, 520px) at the 1280x800 target
+pub const TIER_VRAM: Color = Color::from_rgb(184.0 / 255.0, 201.0 / 255.0, 220.0 / 255.0);// #B8C9DC
+pub const TIER_PEER: Color = GLASS;
+pub const TIER_CPU: Color = Color::from_rgb(71.0 / 255.0, 85.0 / 255.0, 105.0 / 255.0);   // #475569
 
-// The heat scale: 0..400 tok/s and up (app.js HEAT); only live decode/prefill figures use it.
-const HEAT: [(f32, [u8; 3]); 6] = [
-    (0.0, [30, 41, 59]),
-    (0.32, [12, 74, 110]),
-    (0.54, [2, 132, 199]),
-    (0.74, [56, 189, 248]),
-    (0.88, [125, 211, 252]),
-    (1.0, [224, 242, 254]),
-];
-
-pub fn heat_at(t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    let i = HEAT.iter().position(|s| s.0 >= t).unwrap_or(HEAT.len() - 1);
-    let b = HEAT[i.max(1)];
-    let a = HEAT[i.saturating_sub(1)];
-    let f = if b.0 == a.0 { 0.0 } else { (t - a.0) / (b.0 - a.0) };
-    let mix = |k: usize| (a.1[k] as f32 + (b.1[k] as f32 - a.1[k] as f32) * f) / 255.0;
-    Color::from_rgb(mix(0), mix(1), mix(2))
+pub fn tempest_theme_for(mode: ThemeMode) -> Theme {
+    set_mode(mode);
+    let t = p();
+    Theme::custom(
+        if mode == ThemeMode::Light {
+            "Tempest Light".into()
+        } else {
+            "Tempest".into()
+        },
+        iced::theme::Palette {
+            background: t.bg,
+            text: t.fg,
+            primary: t.accent,
+            success: OLIVINE,
+            danger: GARNET,
+        },
+    )
 }
 
-pub fn topbar_style(_theme: &iced::Theme) -> container::Style {
+pub fn topbar_style(_theme: &Theme) -> container::Style {
+    let t = p();
     container::Style {
-        background: Some(BG.into()),
-        border: Border {
-            color: LINE_SOFT,
-            width: 0.0,
-            radius: 0.0.into(),
-        },
-        text_color: Some(FG),
+        background: Some(t.bg.into()),
+        text_color: Some(t.fg),
         ..Default::default()
     }
 }
 
-pub fn tail_style(_theme: &iced::Theme) -> container::Style {
+pub fn footer_style(_theme: &Theme) -> container::Style {
+    let t = p();
     container::Style {
-        background: Some(TAIL_BG.into()),
-        border: Border {
-            color: LINE_SOFT,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        text_color: Some(FG_3),
+        background: Some(t.log_bg.into()),
+        text_color: Some(t.fg_3),
         ..Default::default()
     }
 }
 
-pub fn popover_style(_theme: &iced::Theme) -> container::Style {
+pub fn sidebar_style(_theme: &Theme) -> container::Style {
+    let t = p();
     container::Style {
-        background: Some(POPOVER.into()),
+        background: Some(t.sidebar.into()),
+        text_color: Some(t.fg),
+        ..Default::default()
+    }
+}
+
+pub fn surface_style(_theme: &Theme) -> container::Style {
+    let t = p();
+    container::Style {
+        background: Some(t.surface.into()),
         border: Border {
-            color: LINE,
+            color: t.line_soft,
             width: 1.0,
             radius: 6.0.into(),
         },
-        text_color: Some(FG_2),
-        ..Default::default()
+        shadow: Shadow::default(),
+        text_color: Some(t.fg),
     }
 }
 
-pub fn pane_card_style(_theme: &iced::Theme) -> container::Style {
+pub fn modal_style(_theme: &Theme) -> container::Style {
+    let t = p();
     container::Style {
-        background: Some(SURFACE.into()),
+        background: Some(t.surface.into()),
         border: Border {
-            color: LINE_SOFT,
+            color: t.accent_line,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 8.0.into(),
         },
-        text_color: Some(FG),
+        shadow: Shadow::default(),
+        text_color: Some(t.fg),
+    }
+}
+
+pub fn vrule_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(p().line_soft.into()),
         ..Default::default()
     }
 }
 
-pub fn pane_style(_theme: &iced::Theme) -> container::Style {
+pub fn hrule_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Color::TRANSPARENT.into()),
-        border: Border::default(),
-        text_color: Some(FG_2),
+        background: Some(p().line_soft.into()),
         ..Default::default()
     }
 }
 
-pub fn hrule_style(_theme: &iced::Theme) -> container::Style {
+pub fn accent_rule_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(LINE_SOFT.into()),
+        background: Some(p().accent.into()),
         ..Default::default()
     }
 }
 
-pub fn log_pane_style(_theme: &iced::Theme) -> container::Style {
+pub fn log_pane_style(_theme: &Theme) -> container::Style {
+    let t = p();
     container::Style {
-        background: Some(LOG_BG.into()),
+        background: Some(t.log_bg.into()),
         border: Border {
-            color: LINE_SOFT,
+            color: t.line_soft,
             width: 1.0,
             radius: 4.0.into(),
         },
         shadow: Shadow::default(),
-        text_color: Some(FG_2),
+        text_color: Some(t.fg_2),
     }
 }
 
-pub fn callout_style(_theme: &iced::Theme) -> container::Style {
+pub fn callout_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(SURFACE.into()),
         border: Border {
@@ -163,68 +229,70 @@ pub fn callout_style(_theme: &iced::Theme) -> container::Style {
     }
 }
 
-pub fn flat_row_style(_theme: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(Color::TRANSPARENT.into()),
-        border: Border {
-            color: LINE_SOFT,
-            width: 0.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-pub fn bubble_style(is_user: bool) -> impl Fn(&iced::Theme) -> container::Style {
+pub fn bubble_style(is_user: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme| container::Style {
-        background: Some((if is_user { SURFACE_ALT } else { Color::TRANSPARENT }).into()),
+        background: Some((if is_user { SURFACE } else { Color::TRANSPARENT }).into()),
         border: Border {
-            color: if is_user { LINE } else { Color::TRANSPARENT },
+            color: if is_user { LINE_SOFT } else { Color::TRANSPARENT },
             width: if is_user { 1.0 } else { 0.0 },
-            radius: 8.0.into(),
+            radius: 6.0.into(),
         },
         shadow: Shadow::default(),
         text_color: Some(FG),
     }
 }
 
-pub fn btn_accent(_theme: &iced::Theme, status: button::Status) -> button::Style {
+pub fn dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(color.into()),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 4.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub fn btn_accent(_theme: &Theme, status: button::Status) -> button::Style {
+    let t = p();
     let bg = match status {
-        button::Status::Hovered => Color::from_rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.16),
-        button::Status::Pressed => Color::from_rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.24),
-        _ => Color::from_rgba(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, 0.08),
+        button::Status::Hovered => Color { a: 0.16, ..t.accent },
+        button::Status::Pressed => Color { a: 0.24, ..t.accent },
+        _ => Color { a: 0.08, ..t.accent },
     };
     button::Style {
         background: Some(bg.into()),
-        text_color: EMBER,
+        text_color: t.accent,
         border: Border {
-            color: EMBER_LINE,
+            color: t.accent_line,
             width: 1.0,
-            radius: 7.0.into(),
+            radius: 6.0.into(),
         },
         shadow: Shadow::default(),
     }
 }
 
-pub fn btn_quiet(_theme: &iced::Theme, status: button::Status) -> button::Style {
+pub fn btn_quiet(_theme: &Theme, status: button::Status) -> button::Style {
+    let t = p();
     let (bg, fg) = match status {
-        button::Status::Hovered => (SURFACE_ALT, FG),
-        button::Status::Pressed => (RAISED, FG),
-        _ => (Color::TRANSPARENT, FG_2),
+        button::Status::Hovered => (t.surface_alt, t.fg),
+        button::Status::Pressed => (t.raised, t.fg),
+        _ => (Color::TRANSPARENT, t.fg_2),
     };
     button::Style {
         background: Some(bg.into()),
         text_color: fg,
         border: Border {
-            color: LINE,
+            color: t.line,
             width: 1.0,
-            radius: 7.0.into(),
+            radius: 6.0.into(),
         },
         shadow: Shadow::default(),
     }
 }
 
-pub fn btn_danger(_theme: &iced::Theme, status: button::Status) -> button::Style {
+pub fn btn_danger(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
         button::Status::Hovered => Color::from_rgba(244.0 / 255.0, 63.0 / 255.0, 94.0 / 255.0, 0.20),
         button::Status::Pressed => Color::from_rgba(244.0 / 255.0, 63.0 / 255.0, 94.0 / 255.0, 0.28),
@@ -236,20 +304,43 @@ pub fn btn_danger(_theme: &iced::Theme, status: button::Status) -> button::Style
         border: Border {
             color: Color::from_rgba(244.0 / 255.0, 63.0 / 255.0, 94.0 / 255.0, 0.45),
             width: 1.0,
-            radius: 7.0.into(),
+            radius: 6.0.into(),
         },
         shadow: Shadow::default(),
     }
 }
 
-pub fn btn_subtab(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+pub fn btn_subtab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
+        let t = p();
+        button::Style {
+            background: Some(if active { t.accent.into() } else { Color::TRANSPARENT.into() }),
+            text_color: if active { t.bg } else if matches!(status, button::Status::Hovered) { t.fg } else { t.fg_2 },
+            border: Border { color: if active { t.accent } else { t.line }, width: 1.0, radius: 6.0.into() },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+pub fn pane_style(_theme: &Theme) -> container::Style {
+    let t = p();
+    container::Style { background: Some(t.surface.into()), border: Border { color: t.line, width: 1.0, radius: 6.0.into() }, shadow: Shadow::default(), text_color: Some(t.fg) }
+}
+
+pub fn pane_card_style(_theme: &Theme) -> container::Style {
+    let t = p();
+    container::Style { background: Some(t.surface_alt.into()), border: Border { color: t.line_soft, width: 1.0, radius: 6.0.into() }, shadow: Shadow::default(), text_color: Some(t.fg) }
+}
+
+pub fn btn_top_nav(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let t = p();
         let fg = if active {
-            FG
+            t.fg
         } else if matches!(status, button::Status::Hovered) {
-            FG_2
+            t.fg_2
         } else {
-            FG_3
+            t.fg_3
         };
         button::Style {
             background: Some(Color::TRANSPARENT.into()),
@@ -257,5 +348,119 @@ pub fn btn_subtab(active: bool) -> impl Fn(&iced::Theme, button::Status) -> butt
             border: Border::default(),
             shadow: Shadow::default(),
         }
+    }
+}
+
+pub fn btn_row_item(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let t = p();
+        let bg = if active {
+            t.surface_alt
+        } else if matches!(status, button::Status::Hovered) {
+            t.surface
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(bg.into()),
+            text_color: if active { t.fg } else { t.fg_2 },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 6.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+pub fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let t = p();
+    let base = text_input::default(theme, status);
+    let border_color = match status {
+        text_input::Status::Focused => t.accent_line,
+        text_input::Status::Hovered => t.raised,
+        _ => t.line,
+    };
+    text_input::Style {
+        background: t.surface.into(),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        placeholder: t.fg_3,
+        value: t.fg,
+        selection: SLIME_DEEP,
+        ..base
+    }
+}
+
+pub fn pick_list_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let t = p();
+    let _base = pick_list::default(theme, status);
+    let border_color = match status {
+        pick_list::Status::Opened => t.accent_line,
+        pick_list::Status::Hovered => t.raised,
+        _ => t.line,
+    };
+    pick_list::Style {
+        text_color: t.fg,
+        placeholder_color: t.fg_3,
+        handle_color: t.fg_3,
+        background: t.surface.into(),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+    }
+}
+
+pub fn checkbox_style(theme: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let t = p();
+    let _base = checkbox::primary(theme, status);
+    let is_checked = matches!(
+        status,
+        checkbox::Status::Active { is_checked: true }
+            | checkbox::Status::Hovered { is_checked: true }
+            | checkbox::Status::Disabled { is_checked: true }
+    );
+    checkbox::Style {
+        background: if is_checked { t.accent.into() } else { t.surface.into() },
+        icon_color: t.bg,
+        border: Border {
+            color: if is_checked { t.accent } else { t.raised },
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        text_color: Some(t.fg_2),
+    }
+}
+
+pub fn scrollable_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let t = p();
+    let mut base = scrollable::default(theme, status);
+    base.vertical_rail.background = None;
+    base.vertical_rail.scroller.color = t.raised;
+    base.horizontal_rail.background = None;
+    base.horizontal_rail.scroller.color = t.raised;
+    base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn luminance(c: Color) -> f32 {
+        fn lin(x: f32) -> f32 { if x <= 0.03928 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) } }
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+    #[test]
+    fn light_and_dark_themes_have_contrasting_fg_and_bg() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            set_mode(mode);
+            assert!((luminance(fg()) - luminance(bg())).abs() > 0.4, "{:?} fg/bg luminance gap too small", mode);
+        }
+        set_mode(ThemeMode::Dark);
     }
 }

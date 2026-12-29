@@ -1,0 +1,31 @@
+:root {
+  --bg: #080B10;
+  --surface: #0C1017;
+  --surface-2: #121822;
+  --border: #18202B;
+  --fg: #E6EDF3;
+  --fg-2: #9FB0C3;
+  --fg-3: #64748B;
+  --accent: #38BDF8;
+  --accent-hi: #7DD3FC;
+  --accent-dim: #0284C7;
+  --ok: #4ADE80;
+  --warn: #FACC15;
+  --err: #F43F5E;
+}
+[data-theme="light"] {
+  --bg: #F4F7FA;
+  --surface: #FFFFFF;
+  --surface-2: #EAF0F6;
+  --border: #CBD5E1;
+  --fg: #0F172A;
+  --fg-2: #334155;
+  --fg-3: #475569;
+  --accent: #0284C7;
+  --accent-hi: #0369A1;
+  --accent-dim: #0284C7;
+  --ok: #15803D;
+  --warn: #A16207;
+  --err: #BE123C;
+}
+.mono { font-variant-numeric: tabular-nums; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }

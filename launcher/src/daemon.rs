@@ -1,0 +1,1363 @@
+//! Lazy-start / auto-wind-down reverse proxy daemon (`127.0.0.1:11435` -> internal `:11436`).
+//! - Idles at 0 MiB VRAM (~6 MiB RAM) until any client talks to `:11435`.
+//! - Lazily spawns the configured engine with `CREATE_NO_WINDOW` (zero terminal flash).
+//! - Winds down automatically after `idle_timeout_secs` (default 300s = 5 min) of inactivity.
+
+use crate::win_proc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Child;
+
+pub const PUBLIC_PROXY_PORT: u16 = 11434;
+pub const QWEN_PORT: u16 = 11435;
+pub const GLIMMER_PORT: u16 = 11436;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonPhase {
+    Idle,
+    Starting,
+    Ready,
+    Stopping,
+}
+
+#[derive(Debug, Clone)]
+pub struct LaunchRecipe {
+    pub backend_exe: String,
+    pub backend_style: String, // "basalt" | "strata" | "llamacpp"
+    pub model_id: String,
+    pub model_name: String,
+    pub model_path: String,
+    pub config_path: Option<String>,
+    pub ctx_tokens: u64,
+    pub kv_format: String,
+    pub budget_gib: String,
+    pub vision_mode: String,
+    pub spec_tokens: u32,
+    pub backend_port: u16,
+    pub pass_budget: bool,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for LaunchRecipe {
+    fn default() -> Self {
+        Self {
+            backend_exe: r"C:\Users\joash\Documents\llm\caldera-tempest\bin\tempest.exe".into(),
+            backend_style: "basalt".into(),
+            model_id: "qwen4-35b-a3b".into(),
+            model_name: "Swift-Qwen4-35B-A3B NVFP4".into(),
+            model_path: String::new(),
+            config_path: None,
+            ctx_tokens: 65_536,
+            kv_format: "nvfp4".into(),
+            budget_gib: "10".into(),
+            vision_mode: "dynamic".into(),
+            spec_tokens: 8,
+            backend_port: QWEN_PORT,
+            pass_budget: true,
+            env: std::collections::BTreeMap::from([("BASALT_KRATER_MOE".into(), "1".into())]),
+            extra_args: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonSnapshot {
+    pub phase: DaemonPhase,
+    pub active_requests: usize,
+    pub active_pi_sessions: usize,
+    pub idle_timeout_secs: u64,
+    pub seconds_until_unload: Option<u64>,
+    pub proxy_bound: bool,
+    pub last_event: String,
+    pub backend_port: u16,
+    pub model_name: String,
+}
+
+struct DaemonInner {
+    phase: DaemonPhase,
+    active_requests: usize,
+    active_pi_sessions: usize,
+    idle_timeout_secs: u64,
+    last_activity: Instant,
+    proxy_bound: bool,
+    last_event: String,
+    recipe: LaunchRecipe,
+    catalog: Vec<LaunchRecipe>,
+    show_requested: bool,
+    child: Option<Child>,
+}
+
+#[derive(Clone)]
+pub struct DaemonHandle {
+    inner: Arc<Mutex<DaemonInner>>,
+}
+
+impl DaemonHandle {
+    pub fn new(recipe: LaunchRecipe) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(DaemonInner {
+                phase: DaemonPhase::Idle,
+                active_requests: 0,
+                active_pi_sessions: 0,
+                idle_timeout_secs: 300, // 5 min default
+                last_activity: Instant::now(),
+                proxy_bound: false,
+                last_event: "Lazy router armed on :11434 (0 MiB VRAM)".into(),
+                catalog: vec![recipe.clone()],
+                show_requested: false,
+                recipe,
+                child: None,
+            })),
+        }
+    }
+
+    pub fn take_show_request(&self) -> bool {
+        if let Ok(mut g) = self.inner.lock() {
+            let v = g.show_requested;
+            g.show_requested = false;
+            v
+        } else {
+            false
+        }
+    }
+
+    pub fn set_catalog(&self, recipes: Vec<LaunchRecipe>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.catalog = recipes;
+        }
+    }
+
+    pub fn update_recipe(&self, recipe: LaunchRecipe) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.recipe = recipe;
+        }
+    }
+
+    pub fn set_idle_timeout(&self, secs: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.idle_timeout_secs = secs;
+            g.last_activity = Instant::now();
+            g.last_event = if secs == 0 {
+                "Auto-unload disabled (Always On)".into()
+            } else {
+                format!("Idle wind-down set to {} min", secs / 60)
+            };
+        }
+    }
+
+    pub fn set_active_pi_sessions(&self, count: usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.active_pi_sessions = count;
+            if count > 0 {
+                g.last_activity = Instant::now();
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> DaemonSnapshot {
+        let g = self.inner.lock().unwrap();
+        let remaining = if g.phase == DaemonPhase::Ready
+            && g.idle_timeout_secs > 0
+            && g.active_requests == 0
+            && g.active_pi_sessions == 0
+        {
+            let elapsed = g.last_activity.elapsed().as_secs();
+            Some(g.idle_timeout_secs.saturating_sub(elapsed))
+        } else {
+            None
+        };
+        DaemonSnapshot {
+            phase: g.phase,
+            active_requests: g.active_requests,
+            active_pi_sessions: g.active_pi_sessions,
+            idle_timeout_secs: g.idle_timeout_secs,
+            seconds_until_unload: remaining,
+            proxy_bound: g.proxy_bound,
+            last_event: g.last_event.clone(),
+            backend_port: g.recipe.backend_port,
+            model_name: g.recipe.model_name.clone(),
+        }
+    }
+
+    /// Starts the background TCP lazy-proxy on `:11435` and the 5s inactivity watchdog.
+    pub fn start_background_tasks(&self) {
+        let proxy_handle = self.clone();
+        tokio::spawn(async move {
+            run_proxy_loop(proxy_handle).await;
+        });
+
+        let watch_handle = self.clone();
+        tokio::spawn(async move {
+            run_watchdog_loop(watch_handle).await;
+        });
+    }
+
+    /// Manually wakes the backend engine immediately (e.g. clicking "Wake / Load").
+    pub async fn ensure_ready(&self) -> Result<(), String> {
+        let target_port = {
+            let g = self.inner.lock().unwrap();
+            g.recipe.backend_port
+        };
+        if matches!(backend_health_state(target_port).await, HealthState::Loaded) {
+            if let Ok(mut g) = self.inner.lock() {
+                g.phase = DaemonPhase::Ready;
+                g.last_activity = Instant::now();
+                if g.child.is_none() {
+                    g.last_event = format!("Attached to running {} on :{}", g.recipe.model_name, target_port);
+                }
+            }
+            return Ok(());
+        }
+
+        let recipe = {
+            let mut g = self.inner.lock().unwrap();
+            if g.phase == DaemonPhase::Starting {
+                None
+            } else {
+                g.phase = DaemonPhase::Starting;
+                g.last_event = format!("Checking VRAM & RAM headroom for {}…", g.recipe.model_name);
+                Some(g.recipe.clone())
+            }
+        };
+
+        let mut headroom_note = String::new();
+        if let Some(r) = recipe {
+            let note = tokio::task::spawn_blocking({
+                let r = r.clone();
+                move || check_memory_headroom(&r)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(n) = note {
+                headroom_note = format!(" · {n}");
+                if let Ok(mut g) = self.inner.lock() {
+                    g.last_event = format!("Waking {} on :{} ({n})…", r.model_name, target_port);
+                }
+            } else if let Ok(mut g) = self.inner.lock() {
+                g.last_event = format!("Waking {} on :{}…", r.model_name, target_port);
+            }
+
+            // One GPU holds one engine: stop any competing or stale engine on EITHER port
+            // before spawning so two 30B+ models never coexist and spill to SSD.
+            let any_port_busy = port_in_use(target_port)
+                || port_in_use(QWEN_PORT)
+                || port_in_use(GLIMMER_PORT);
+            if any_port_busy {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.last_event = format!("Stopping previous/stale engine before waking {}…", r.model_name);
+                }
+                win_proc::stop_engine_processes();
+                for _ in 0..20 {
+                    if !port_in_use(QWEN_PORT) && !port_in_use(GLIMMER_PORT) && !port_in_use(target_port) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+
+            match spawn_backend(&r, target_port) {
+                Ok(child) => {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.child = Some(child);
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.phase = DaemonPhase::Idle;
+                        g.last_event = format!("Spawn failed: {e}");
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        // Poll internal /health up to 90 seconds while model loads
+        for _ in 0..180 {
+            if let Ok(mut g) = self.inner.lock() {
+                if let Some(child) = g.child.as_mut() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        g.child = None;
+                        g.phase = DaemonPhase::Idle;
+                        let detail = read_last_error_line()
+                            .unwrap_or_else(|| format!("exited with status {status}"));
+                        let msg = format!("Load failed: {detail}");
+                        g.last_event = msg.clone();
+                        return Err(msg);
+                    }
+                }
+            }
+            match backend_health_state(target_port).await {
+                HealthState::Loaded => {
+                    let recipe_for_spill = {
+                        let mut g = self.inner.lock().unwrap();
+                        g.phase = DaemonPhase::Ready;
+                        g.last_activity = Instant::now();
+                        g.last_event = format!(
+                            "{} ready on :{}{} (checking VRAM spill…)",
+                            g.recipe.model_name, target_port, headroom_note
+                        );
+                        g.recipe.clone()
+                    };
+                    let spill_note = tokio::task::spawn_blocking(move || check_vram_spill(&recipe_for_spill))
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Ok(mut g) = self.inner.lock() {
+                        if g.phase == DaemonPhase::Ready {
+                            let suffix = spill_note
+                                .map(|s| format!(" · {s}"))
+                                .unwrap_or_default();
+                            g.last_event = format!(
+                                "{} ready on :{}{}",
+                                g.recipe.model_name, target_port, suffix
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                HealthState::Loading(msg) => {
+                    if !msg.is_empty() {
+                        if let Ok(mut g) = self.inner.lock() {
+                            if g.phase == DaemonPhase::Starting {
+                                g.last_event = format!("Loading {}: {msg}", g.recipe.model_name);
+                            }
+                        }
+                    }
+                }
+                HealthState::Offline => {}
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        if let Ok(mut g) = self.inner.lock() {
+            g.phase = DaemonPhase::Idle;
+            g.last_event = "Backend startup timed out waiting for /health".into();
+        }
+        Err("Backend did not become healthy within 90s".into())
+    }
+
+    /// Unloads the backend engine immediately to reclaim 100% of VRAM and RAM.
+    pub async fn unload_now(&self, reason: &str) {
+        let mut child_opt = None;
+        if let Ok(mut g) = self.inner.lock() {
+            g.phase = DaemonPhase::Stopping;
+            g.last_event = format!("Unloading engine ({reason})…");
+            child_opt = g.child.take();
+        }
+
+        if let Some(mut child) = child_opt {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        win_proc::stop_engine_processes();
+
+        if let Ok(mut g) = self.inner.lock() {
+            g.phase = DaemonPhase::Idle;
+            g.last_event = format!("Idle · 0 MiB VRAM ({reason})");
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HealthState {
+    Offline,
+    Loading(String),
+    Loaded,
+}
+
+fn parse_health_response(status_code: u16, body: Option<&serde_json::Value>) -> HealthState {
+    if status_code == 503 {
+        let msg = body
+            .and_then(|v| v["message"].as_str())
+            .unwrap_or("")
+            .to_string();
+        return HealthState::Loading(msg);
+    }
+    if !(200..300).contains(&status_code) {
+        return HealthState::Offline;
+    }
+    if let Some(v) = body {
+        if let Some(loaded) = v.get("loaded").and_then(|x| x.as_bool()) {
+            if !loaded {
+                let msg = v["message"].as_str().unwrap_or("").to_string();
+                return HealthState::Loading(msg);
+            }
+        }
+    }
+    HealthState::Loaded
+}
+
+fn shared_health_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_millis(600))
+                .pool_max_idle_per_host(2)
+                .pool_idle_timeout(Duration::from_secs(30))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+async fn backend_health_state(port: u16) -> HealthState {
+    let Some(client) = shared_health_client() else {
+        return HealthState::Offline;
+    };
+    let url = format!("http://127.0.0.1:{port}/health");
+    let resp = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(_) => return HealthState::Offline,
+    };
+    let code = resp.status().as_u16();
+    let body = resp.json::<serde_json::Value>().await.ok();
+    parse_health_response(code, body.as_ref())
+}
+
+pub async fn probe_live_backend(ports: &[u16]) -> Option<(u16, String)> {
+    let client = shared_health_client()?;
+    for &port in ports {
+        let url = format!("http://127.0.0.1:{port}/metrics");
+        let resp = match client.get(&url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => continue,
+        };
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let model = v["engine"]["model"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        return Some((port, model));
+    }
+    None
+}
+
+fn extract_last_error_line(content: &str) -> Option<String> {
+    let line = content
+        .lines()
+        .rev()
+        .find(|l| l.to_ascii_lowercase().contains("error:"))?;
+    let trimmed = line
+        .trim()
+        .trim_start_matches("[server]")
+        .trim()
+        .trim_start_matches("error:")
+        .trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn read_last_error_line() -> Option<String> {
+    let log_dir = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models\logs");
+    for name in ["server.out", "server.err"] {
+        let path = log_dir.join(name);
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Some(err) = extract_last_error_line(&content) {
+                return Some(err);
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_ctx_in_json(raw: &str, ctx_tokens: u64) -> Option<String> {
+    if ctx_tokens == 0 {
+        return None;
+    }
+    let mut val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let current = val
+        .get("models")
+        .and_then(|m| m.get(0))
+        .and_then(|m0| m0.get("max-context"))
+        .and_then(|x| x.as_u64())?;
+    if current == ctx_tokens {
+        return None;
+    }
+    val.get_mut("models")?.get_mut(0)?["max-context"] = serde_json::json!(ctx_tokens);
+    serde_json::to_string_pretty(&val).ok()
+}
+
+fn maybe_write_ctx_override_config(base_cfg: &str, ctx_tokens: u64) -> String {
+    let Ok(raw) = std::fs::read_to_string(base_cfg) else {
+        return base_cfg.to_string();
+    };
+    let Some(json) = rewrite_ctx_in_json(&raw, ctx_tokens) else {
+        return base_cfg.to_string();
+    };
+    let log_dir = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models\logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let stem = std::path::Path::new(base_cfg)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let out_path = log_dir.join(format!("{stem}-runtime.json"));
+    if std::fs::write(&out_path, json).is_ok() {
+        out_path.to_string_lossy().to_string()
+    } else {
+        base_cfg.to_string()
+    }
+}
+
+fn format_headroom_note(free_ram_gib: f64, other_vram_mib: f64, budget_gib: f64) -> String {
+    let mut warns = Vec::new();
+    if other_vram_mib >= 3072.0 {
+        warns.push(format!("VRAM tight: {:.1} GiB used by other apps", other_vram_mib / 1024.0));
+    }
+    if free_ram_gib < budget_gib + 3.5 {
+        warns.push(format!("RAM tight: {free_ram_gib:.1} GiB free (want ~{:.1} GiB)", budget_gib + 3.5));
+    }
+    if warns.is_empty() {
+        format!("headroom OK: {free_ram_gib:.1} GiB RAM free, {:.1} GiB other VRAM", other_vram_mib / 1024.0)
+    } else {
+        warns.join(" · ")
+    }
+}
+
+fn format_spill_note(model_id: &str, over_mib: f64, eng_shared_mib: f64) -> Option<String> {
+    let is_glimmer = model_id.to_ascii_lowercase().contains("glimmer");
+    let warn_over: f64 = if is_glimmer { 512.0 } else { 1024.0 };
+    // Only warn on actual WDDM dedicated VRAM overcommit across the adapter.
+    // MoE models (like Qwen4 35B) intentionally place 8-12+ GiB of experts in system RAM.
+    if over_mib >= warn_over {
+        Some(format!("VRAM SPILL ~{:.2} GiB overcommitted (close GPU apps)", over_mib / 1024.0))
+    } else if eng_shared_mib > 0.0 {
+        Some(format!("VRAM OK (~{:.2} GiB in RAM tier)", eng_shared_mib / 1024.0))
+    } else {
+        None
+    }
+}
+
+fn port_in_use(port: u16) -> bool {
+    use std::net::{SocketAddr, TcpStream as StdTcp};
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    StdTcp::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+fn build_serve_args(recipe: &LaunchRecipe, port: u16, effective_cfg: Option<&str>) -> Vec<String> {
+    if recipe.backend_style == "llamacpp" {
+        return vec![
+            "-m".into(),
+            recipe.model_path.clone(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "-c".into(),
+            recipe.ctx_tokens.to_string(),
+        ];
+    }
+    let mut args = vec!["serve".to_string()];
+    if let Some(cfg) = effective_cfg {
+        args.extend(["--config".into(), cfg.to_string()]);
+    } else {
+        args.extend(["--model".into(), recipe.model_path.clone()]);
+    }
+    args.extend([
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "--health-loading".into(),
+        "503".into(),
+    ]);
+    if recipe.vision_mode != "off" {
+        let vis = if recipe.vision_mode == "cpu" { "cpu" } else { "dynamic" };
+        args.extend(["--vision".into(), vis.into(), "--media-cache".into()]);
+    }
+    args.extend([
+        "--fit-max-tokens".into(),
+        "--kv".into(),
+        recipe.kv_format.clone(),
+        "--spec".into(),
+        recipe.spec_tokens.to_string(),
+    ]);
+    if recipe.pass_budget && !recipe.budget_gib.trim().is_empty() {
+        args.extend(["--resident-budget-gib".into(), recipe.budget_gib.trim().into()]);
+    }
+    args.extend(recipe.extra_args.iter().cloned());
+    args
+}
+
+fn resolve_backend_env(recipe: &LaunchRecipe) -> Vec<(String, String)> {
+    if recipe.backend_style == "llamacpp" { return Vec::new(); }
+    recipe.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+fn check_memory_headroom(recipe: &LaunchRecipe) -> Option<String> {
+    #[cfg(not(windows))]
+    {
+        let _ = recipe;
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let script = r#"
+$os = Get-CimInstance Win32_OperatingSystem
+$freeRam = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+$otherMiB = 0.0
+try {
+  $skip = @('tempest','basalt','caldera','strata','strata-glimmer','strata-vision','llama-server')
+  $samples = (Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
+  foreach ($s in $samples) {
+    if ($s.CookedValue -le 0) { continue }
+    if ($s.InstanceName -match '^pid_(\d+)_') {
+      $p = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue
+      if ($p -and ($skip -contains $p.Name.ToLowerInvariant())) { continue }
+      $otherMiB += $s.CookedValue / 1MB
+    }
+  }
+} catch {}
+Write-Output ("{0:F1}|{1:F0}" -f $freeRam, $otherMiB)
+"#;
+        let out = win_proc::hidden_cmd("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let mut parts = line.split('|');
+        let free_ram_gib: f64 = parts.next()?.parse().ok()?;
+        let other_vram_mib: f64 = parts.next()?.parse().ok()?;
+        let budget: f64 = recipe.budget_gib.trim().parse().unwrap_or(10.0);
+        Some(format_headroom_note(free_ram_gib, other_vram_mib, budget))
+    }
+}
+
+fn check_vram_spill(recipe: &LaunchRecipe) -> Option<String> {
+    #[cfg(not(windows))]
+    {
+        let _ = recipe;
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let script = r#"
+try {
+  $procDed = (Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
+  $adaptDed = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction Stop).CounterSamples
+  $procShd = (Get-Counter '\GPU Process Memory(*)\Shared Usage' -ErrorAction Stop).CounterSamples
+  $topAdapt = $adaptDed | Sort-Object CookedValue -Descending | Select-Object -First 1
+  if (-not $topAdapt -or $topAdapt.CookedValue -le 0) { exit 0 }
+  $luid = $topAdapt.InstanceName
+  $adaptMiB = $topAdapt.CookedValue / 1MB
+  $procSumMiB = (($procDed | Where-Object { $_.InstanceName -like "*$luid*" } | Measure-Object CookedValue -Sum).Sum) / 1MB
+  $overMiB = [math]::Max(0, $procSumMiB - $adaptMiB)
+  $engPids = @(Get-Process -Name tempest,basalt -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+  $engShdMiB = 0.0
+  foreach ($s in $procShd) {
+    if ($s.InstanceName -match '^pid_(\d+)_' -and $s.InstanceName -like "*$luid*") {
+      if ($engPids -contains [int]$Matches[1]) { $engShdMiB += $s.CookedValue / 1MB }
+    }
+  }
+  Write-Output ("{0:F0}|{1:F0}" -f $overMiB, $engShdMiB)
+} catch {}
+"#;
+        let out = win_proc::hidden_cmd("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if line.is_empty() {
+            return None;
+        }
+        let mut parts = line.split('|');
+        let over_mib: f64 = parts.next()?.parse().ok()?;
+        let eng_shared_mib: f64 = parts.next()?.parse().ok()?;
+        format_spill_note(&recipe.model_id, over_mib, eng_shared_mib)
+    }
+}
+
+fn rocm_path_prefix(backend_exe: &str) -> Option<String> {
+    let mut candidates = Vec::new();
+    let exe_path = std::path::Path::new(backend_exe);
+    // e.g. ...\llm\caldera-tempest\bin\tempest.exe -> ...\llm\.rocm-win
+    for anc in exe_path.ancestors().take(4) {
+        let rocm = anc.join(".rocm-win");
+        if rocm.is_dir() {
+            candidates.push(rocm);
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        let fallback = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\.rocm-win");
+        if fallback.is_dir() {
+            candidates.push(fallback);
+        }
+    }
+    let rocm_root = candidates.into_iter().next()?;
+    let sp = rocm_root.join("Lib").join("site-packages");
+    let dirs = [
+        rocm_root.join("Scripts"),
+        sp.join("_rocm_sdk_core").join("bin"),
+        sp.join("_rocm_sdk_libraries").join("bin"),
+        sp.join("_rocm_sdk_libraries_custom").join("bin"),
+        sp.join("_rocm_sdk_devel").join("bin"),
+    ];
+    let existing: Vec<String> = dirs
+        .into_iter()
+        .filter(|d| d.is_dir())
+        .map(|d| d.to_string_lossy().to_string())
+        .collect();
+    if existing.is_empty() {
+        return None;
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let current = std::env::var("PATH").unwrap_or_default();
+    Some(format!("{}{sep}{current}", existing.join(sep)))
+}
+
+fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
+    if recipe.model_path.trim().is_empty() && recipe.config_path.is_none() {
+        return Err("No local model selected in Models tab".into());
+    }
+
+    let mut cmd = win_proc::hidden_tokio_cmd(&recipe.backend_exe);
+
+    // Prepend ROCm SDK bin directories so amdhip64_7.dll / hipblas.dll / libhipblaslt.dll resolve.
+    if let Some(new_path) = rocm_path_prefix(&recipe.backend_exe) {
+        cmd.env("PATH", new_path);
+    }
+
+    // Run from repo root when executable lives inside `<root>\bin\tempest.exe`.
+    let exe_path = std::path::Path::new(&recipe.backend_exe);
+    if let Some(parent) = exe_path.parent() {
+        let workdir = if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("bin"))
+            .unwrap_or(false)
+        {
+            parent.parent().unwrap_or(parent)
+        } else {
+            parent
+        };
+        if workdir.is_dir() {
+            cmd.current_dir(workdir);
+        }
+    }
+
+    for (k, v) in resolve_backend_env(recipe) {
+        cmd.env(k, v);
+    }
+
+    let effective_cfg = recipe
+        .config_path
+        .as_deref()
+        .map(|cfg| maybe_write_ctx_override_config(cfg, recipe.ctx_tokens));
+    cmd.args(build_serve_args(recipe, port, effective_cfg.as_deref()));
+
+    let log_dir = std::path::PathBuf::from(r"C:\Users\joash\Documents\llm\caldera-models\logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let stdout_cfg = std::fs::File::create(log_dir.join("server.out"))
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
+    let stderr_cfg = std::fs::File::create(log_dir.join("server.err"))
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Could not launch {}: {e}", recipe.backend_exe))
+}
+
+fn dedupe_models_for_api(catalog: &[LaunchRecipe]) -> Vec<serde_json::Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for r in catalog {
+        if seen.insert(r.model_id.to_ascii_lowercase()) {
+            out.push(serde_json::json!({
+                "id": r.model_id,
+                "object": "model",
+                "owned_by": "tempest",
+                "port": r.backend_port,
+            }));
+        }
+    }
+    out
+}
+
+pub fn apply_cli_overrides(recipe: &mut LaunchRecipe, ctx: Option<&str>, kv: Option<&str>, budget: Option<&str>, vision: Option<&str>, spec: Option<u32>) {
+    if let Some(c) = ctx {
+        let t = c.trim().to_ascii_uppercase();
+        if let Some(num) = t.strip_suffix('K') {
+            if let Ok(k) = num.trim().parse::<u64>() {
+                recipe.ctx_tokens = k * 1024;
+            }
+        } else if let Ok(v) = t.parse::<u64>() {
+            recipe.ctx_tokens = v;
+        }
+    }
+    if let Some(k) = kv {
+        recipe.kv_format = k.trim().to_string();
+    }
+    if let Some(b) = budget {
+        recipe.budget_gib = b.trim().to_string();
+    }
+    if let Some(v) = vision {
+        recipe.vision_mode = v.trim().to_string();
+    }
+    if let Some(s) = spec {
+        recipe.spec_tokens = s;
+    }
+}
+
+/// Checks if another Tempest instance already owns `:11434`. If so, asks it to either
+/// show its window or wake a model with CLI overrides, returning `true` if handled.
+pub fn notify_existing_instance(cli: &crate::settings::CliArgs) -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream as StdTcp};
+
+    let addr: SocketAddr = format!("127.0.0.1:{PUBLIC_PROXY_PORT}").parse().unwrap();
+    let Ok(mut stream) = StdTcp::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    if stream.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    if !resp.contains("\"router\":true") && !resp.contains("\"router\": true") {
+        return false;
+    }
+
+    if let Ok(mut s2) = StdTcp::connect_timeout(&addr, Duration::from_millis(400)) {
+        if cli.has_wake_request() {
+            let body = serde_json::json!({
+                "model": cli.model,
+                "ctx": cli.ctx,
+                "kv": cli.kv,
+                "budget": cli.budget,
+                "vision": cli.vision,
+                "spec": cli.spec,
+            })
+            .to_string();
+            let req = format!(
+                "POST /__tempest/wake HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s2.write_all(req.as_bytes());
+        } else if !cli.headless {
+            let _ = s2.write_all(b"POST /__tempest/show HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    }
+    true
+}
+
+fn should_wake_for_request(method: &str, path: &str) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    let clean = path.split('?').next().unwrap_or(path);
+    matches!(
+        clean,
+        "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/chat/completions"
+    )
+}
+
+fn extract_json_model(body: &[u8]) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    val.get("model")?.as_str().map(|s| s.to_string())
+}
+
+fn find_recipe_for_model(catalog: &[LaunchRecipe], fallback: &LaunchRecipe, model: Option<&str>) -> LaunchRecipe {
+    if let Some(m) = model {
+        let lower = m.to_ascii_lowercase();
+        if let Some(hit) = catalog.iter().find(|r| {
+            r.model_id.eq_ignore_ascii_case(m)
+                || r.model_name.to_ascii_lowercase() == lower
+                || r.model_name.to_ascii_lowercase().contains(&lower)
+        }) {
+            return hit.clone();
+        }
+    }
+    fallback.clone()
+}
+
+fn parse_request_line_and_length(head: &str) -> (String, String, usize) {
+    let mut lines = head.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    (method, path, content_length)
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> io::Result<(Vec<u8>, Vec<u8>, String, String)> {
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "client closed"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "headers too large"));
+        }
+    };
+    let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let (method, path, content_length) = parse_request_line_and_length(&head_str);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    let head = buf[..header_end].to_vec();
+    Ok((head, body, method, path))
+}
+
+async fn send_json_response(stream: &mut TcpStream, status: u16, reason: &str, value: serde_json::Value) {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.write_all(&body).await;
+    let _ = stream.flush().await;
+}
+
+async fn run_proxy_loop(handle: DaemonHandle) {
+    let addr = format!("127.0.0.1:{PUBLIC_PROXY_PORT}");
+    let listener = match TcpListener::bind(&addr).await {
+        Ok(l) => {
+            if let Ok(mut g) = handle.inner.lock() {
+                g.proxy_bound = true;
+                g.last_event = format!("Lazy router listening on {addr} (idle · 0 MiB VRAM)");
+            }
+            l
+        }
+        Err(e) => {
+            if let Ok(mut g) = handle.inner.lock() {
+                g.proxy_bound = false;
+                g.last_event = format!("Port {PUBLIC_PROXY_PORT} already in use ({e}) — monitoring directly");
+            }
+            return;
+        }
+    };
+
+    loop {
+        let Ok((mut client_stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let h = handle.clone();
+        tokio::spawn(async move {
+            let Ok((head, body, method, path)) = read_http_request(&mut client_stream).await else {
+                return;
+            };
+
+            if method == "OPTIONS" {
+                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = client_stream.write_all(resp.as_bytes()).await;
+                return;
+            }
+
+            // Non-waking health endpoint
+            if method == "GET" && path == "/health" {
+                let (phase, active_id) = {
+                    let g = h.inner.lock().unwrap();
+                    (g.phase, g.recipe.model_id.clone())
+                };
+                let active = if phase == DaemonPhase::Ready {
+                    vec![active_id]
+                } else {
+                    vec![]
+                };
+                send_json_response(
+                    &mut client_stream,
+                    200,
+                    "OK",
+                    serde_json::json!({ "status": "ok", "router": true, "active_models": active }),
+                )
+                .await;
+                return;
+            }
+
+            // Non-waking model list endpoint (deduped by model_id)
+            if method == "GET" && path == "/v1/models" {
+                let data = {
+                    let g = h.inner.lock().unwrap();
+                    dedupe_models_for_api(&g.catalog)
+                };
+                send_json_response(
+                    &mut client_stream,
+                    200,
+                    "OK",
+                    serde_json::json!({ "object": "list", "data": data }),
+                )
+                .await;
+                return;
+            }
+
+            // Single-instance IPC: restore/focus window
+            if path == "/__tempest/show" {
+                if let Ok(mut g) = h.inner.lock() {
+                    g.show_requested = true;
+                }
+                send_json_response(&mut client_stream, 200, "OK", serde_json::json!({ "ok": true })).await;
+                return;
+            }
+
+            // Single-instance IPC: wake a model with optional CLI overrides
+            if method == "POST" && path == "/__tempest/wake" {
+                let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let req_model = val.get("model").and_then(|x| x.as_str());
+                let mut target_recipe = {
+                    let g = h.inner.lock().unwrap();
+                    find_recipe_for_model(&g.catalog, &g.recipe, req_model)
+                };
+                apply_cli_overrides(
+                    &mut target_recipe,
+                    val.get("ctx").and_then(|x| x.as_str()),
+                    val.get("kv").and_then(|x| x.as_str()),
+                    val.get("budget").and_then(|x| x.as_str()),
+                    val.get("vision").and_then(|x| x.as_str()),
+                    val.get("spec").and_then(|x| x.as_u64()).map(|n| n as u32),
+                );
+                let need_switch = {
+                    let g = h.inner.lock().unwrap();
+                    g.phase == DaemonPhase::Ready && g.recipe.backend_port != target_recipe.backend_port
+                };
+                if need_switch {
+                    h.unload_now("switching model").await;
+                }
+                h.update_recipe(target_recipe);
+                let h_bg = h.clone();
+                tokio::spawn(async move {
+                    let _ = h_bg.ensure_ready().await;
+                });
+                send_json_response(&mut client_stream, 200, "OK", serde_json::json!({ "ok": true })).await;
+                return;
+            }
+
+            // Non-waking guard: ONLY POST inference requests may lazily wake/switch the GPU.
+            // Browser tabs polling GET /metrics, /, /favicon.ico, etc. must NEVER wake the model.
+            if !should_wake_for_request(&method, &path) {
+                let (phase, port) = {
+                    let g = h.inner.lock().unwrap();
+                    (g.phase, g.recipe.backend_port)
+                };
+                if phase == DaemonPhase::Ready || port_in_use(port) {
+                    let upstream_addr = format!("127.0.0.1:{port}");
+                    if let Ok(mut upstream) = TcpStream::connect(&upstream_addr).await {
+                        if upstream.write_all(&head).await.is_ok()
+                            && upstream.write_all(&body).await.is_ok()
+                            && upstream.flush().await.is_ok()
+                        {
+                            let _ = io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                            return;
+                        }
+                    }
+                }
+                send_json_response(
+                    &mut client_stream,
+                    503,
+                    "Service Unavailable",
+                    serde_json::json!({
+                        "error": { "message": "No model loaded (non-inference requests do not wake the GPU).", "type": "model_idle" }
+                    }),
+                )
+                .await;
+                return;
+            }
+
+            let requested_model = extract_json_model(&body);
+
+            let target_recipe = {
+                let g = h.inner.lock().unwrap();
+                find_recipe_for_model(&g.catalog, &g.recipe, requested_model.as_deref())
+            };
+
+            let need_switch = {
+                let g = h.inner.lock().unwrap();
+                g.phase == DaemonPhase::Ready && g.recipe.backend_port != target_recipe.backend_port
+            };
+            if need_switch {
+                h.unload_now("switching model").await;
+            }
+
+            h.update_recipe(target_recipe.clone());
+
+            {
+                if let Ok(mut g) = h.inner.lock() {
+                    g.active_requests += 1;
+                    g.last_activity = Instant::now();
+                }
+            }
+
+            match h.ensure_ready().await {
+                Ok(()) => {
+                    let upstream_addr = format!("127.0.0.1:{}", target_recipe.backend_port);
+                    if let Ok(mut upstream) = TcpStream::connect(&upstream_addr).await {
+                        if upstream.write_all(&head).await.is_ok()
+                            && upstream.write_all(&body).await.is_ok()
+                            && upstream.flush().await.is_ok()
+                        {
+                            let _ = io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+                        }
+                    } else {
+                        send_json_response(
+                            &mut client_stream,
+                            502,
+                            "Bad Gateway",
+                            serde_json::json!({
+                                "error": { "message": format!("Failed to connect to backend on :{}.", target_recipe.backend_port), "type": "bad_gateway" }
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    send_json_response(
+                        &mut client_stream,
+                        503,
+                        "Service Unavailable",
+                        serde_json::json!({
+                            "error": { "message": err, "type": "model_start_failed", "code": "model_start_failed" }
+                        }),
+                    )
+                    .await;
+                }
+            }
+
+            if let Ok(mut g) = h.inner.lock() {
+                g.active_requests = g.active_requests.saturating_sub(1);
+                g.last_activity = Instant::now();
+            }
+        });
+    }
+}
+
+async fn run_watchdog_loop(handle: DaemonHandle) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let should_unload = {
+            let mut g = handle.inner.lock().unwrap();
+            if g.phase == DaemonPhase::Ready {
+                if let Some(child) = g.child.as_mut() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        g.child = None;
+                        g.phase = DaemonPhase::Idle;
+                        let detail = read_last_error_line()
+                            .unwrap_or_else(|| format!("exited with status {status}"));
+                        g.last_event = format!("Backend stopped: {detail}");
+                        continue;
+                    }
+                }
+            }
+            g.phase == DaemonPhase::Ready
+                && g.idle_timeout_secs > 0
+                && g.active_requests == 0
+                && g.active_pi_sessions == 0
+                && g.last_activity.elapsed() >= Duration::from_secs(g.idle_timeout_secs)
+        };
+        if should_unload {
+            handle.unload_now("idle timeout").await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_post_inference_wakes_gpu() {
+        assert!(should_wake_for_request("POST", "/v1/chat/completions"));
+        assert!(should_wake_for_request("POST", "/v1/messages?stream=true"));
+        assert!(!should_wake_for_request("GET", "/metrics"));
+        assert!(!should_wake_for_request("GET", "/"));
+        assert!(!should_wake_for_request("GET", "/health"));
+        assert!(!should_wake_for_request("GET", "/v1/models"));
+        assert!(!should_wake_for_request("GET", "/favicon.ico"));
+    }
+
+    #[test]
+    fn dedupes_models_list_by_id() {
+        let g1 = LaunchRecipe { model_id: "muse-glimmer-1.5-30b".into(), model_name: "Base".into(), backend_port: GLIMMER_PORT, ..Default::default() };
+        let g2 = LaunchRecipe { model_id: "muse-glimmer-1.5-30b".into(), model_name: "Unbound".into(), backend_port: GLIMMER_PORT, ..Default::default() };
+        let q = LaunchRecipe { model_id: "qwen4-35b-a3b".into(), model_name: "Qwen".into(), backend_port: QWEN_PORT, ..Default::default() };
+        let list = dedupe_models_for_api(&[g1, g2, q]);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["id"], "muse-glimmer-1.5-30b");
+        assert_eq!(list[1]["id"], "qwen4-35b-a3b");
+    }
+
+    #[test]
+    fn applies_cli_overrides_to_recipe() {
+        let mut r = LaunchRecipe::default();
+        apply_cli_overrides(&mut r, Some("128K"), Some("int8"), Some("8"), Some("cpu"), Some(32));
+        assert_eq!(r.ctx_tokens, 131_072);
+        assert_eq!(r.kv_format, "int8");
+        assert_eq!(r.budget_gib, "8");
+        assert_eq!(r.vision_mode, "cpu");
+        assert_eq!(r.spec_tokens, 32);
+    }
+
+    #[test]
+    fn ports_do_not_collide_with_backends() {
+        assert_eq!(PUBLIC_PROXY_PORT, 11434);
+        assert_ne!(PUBLIC_PROXY_PORT, QWEN_PORT);
+        assert_ne!(PUBLIC_PROXY_PORT, GLIMMER_PORT);
+        assert_ne!(QWEN_PORT, GLIMMER_PORT);
+        assert_eq!(QWEN_PORT, 11435);
+        assert_eq!(GLIMMER_PORT, 11436);
+    }
+
+    #[test]
+    fn parses_http_request_head_and_model_field() {
+        let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:11434\r\nContent-Length: 42\r\n\r\n";
+        let (method, path, len) = parse_request_line_and_length(head);
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/chat/completions");
+        assert_eq!(len, 42);
+        assert_eq!(
+            extract_json_model(br#"{"model":"muse-glimmer-1.5-30b","messages":[]}"#).as_deref(),
+            Some("muse-glimmer-1.5-30b")
+        );
+    }
+
+    #[test]
+    fn routes_requested_model_to_matching_recipe() {
+        let qwen = LaunchRecipe { model_id: "qwen4-35b-a3b".into(), backend_port: QWEN_PORT, ..Default::default() };
+        let glimmer = LaunchRecipe { model_id: "muse-glimmer-1.5-30b".into(), backend_port: GLIMMER_PORT, ..Default::default() };
+        let catalog = vec![qwen.clone(), glimmer.clone()];
+        assert_eq!(find_recipe_for_model(&catalog, &qwen, Some("muse-glimmer-1.5-30b")).backend_port, GLIMMER_PORT);
+        assert_eq!(find_recipe_for_model(&catalog, &qwen, None).backend_port, QWEN_PORT);
+    }
+
+    #[test]
+    fn parses_health_states_accurately() {
+        assert_eq!(
+            parse_health_response(503, Some(&serde_json::json!({"message": "planning"}))),
+            HealthState::Loading("planning".into())
+        );
+        assert_eq!(
+            parse_health_response(200, Some(&serde_json::json!({"loaded": false, "message": "loading"}))),
+            HealthState::Loading("loading".into())
+        );
+        assert_eq!(
+            parse_health_response(200, Some(&serde_json::json!({"loaded": true}))),
+            HealthState::Loaded
+        );
+        assert_eq!(parse_health_response(200, None), HealthState::Loaded);
+        assert_eq!(parse_health_response(500, None), HealthState::Offline);
+    }
+
+    #[test]
+    fn extracts_last_error_line_from_server_log() {
+        let log = "[server] ready\n[server] error: --max-context 262144 needs 3437 MiB, 1842 MiB available; lower --max-context\n[server] stopped\n";
+        assert_eq!(
+            extract_last_error_line(log).as_deref(),
+            Some("--max-context 262144 needs 3437 MiB, 1842 MiB available; lower --max-context")
+        );
+        assert_eq!(extract_last_error_line("[server] ready\n[server] stopped\n"), None);
+    }
+
+    #[test]
+    fn builds_basalt_serve_args_matching_engine_cli() {
+        let qwen = LaunchRecipe::default();
+        let qargs = build_serve_args(&qwen, QWEN_PORT, Some(r"C:\cfg\qwen.json"));
+        assert_eq!(qargs[0], "serve");
+        assert!(qargs.windows(2).any(|w| w == ["--config", r"C:\cfg\qwen.json"]));
+        assert!(qargs.windows(2).any(|w| w == ["--port", "11435"]));
+        assert!(qargs.windows(2).any(|w| w == ["--health-loading", "503"]));
+        assert!(qargs.windows(2).any(|w| w == ["--kv", "nvfp4"]));
+        assert!(qargs.windows(2).any(|w| w == ["--vision", "dynamic"]));
+        assert!(qargs.windows(2).any(|w| w == ["--resident-budget-gib", "10"]));
+        assert!(!qargs.iter().any(|a| a == "--kv-format" || a == "--cpu-vision" || a == "--ctx"));
+
+        let glimmer = LaunchRecipe {
+            model_id: "muse-glimmer-1.5-30b".into(),
+            backend_port: GLIMMER_PORT,
+            spec_tokens: 16,
+            pass_budget: false,
+            ..Default::default()
+        };
+        let gargs = build_serve_args(&glimmer, GLIMMER_PORT, Some(r"C:\cfg\glimmer.json"));
+        assert!(gargs.windows(2).any(|w| w == ["--port", "11436"]));
+        assert!(gargs.windows(2).any(|w| w == ["--spec", "16"]));
+        assert!(!gargs.iter().any(|a| a == "--resident-budget-gib"));
+    }
+
+    #[test]
+    fn build_serve_args_respects_pass_budget_regardless_of_model() {
+        let mut non_glimmer_no_budget = LaunchRecipe::default();
+        non_glimmer_no_budget.pass_budget = false;
+        assert!(!build_serve_args(&non_glimmer_no_budget, QWEN_PORT, None).iter().any(|a| a == "--resident-budget-gib"));
+        let mut glimmer_with_budget = LaunchRecipe { model_id: "muse-glimmer-1.5-30b".into(), backend_port: GLIMMER_PORT, spec_tokens: 16, ..Default::default() };
+        glimmer_with_budget.pass_budget = true;
+        assert!(build_serve_args(&glimmer_with_budget, GLIMMER_PORT, None).windows(2).any(|w| w == ["--resident-budget-gib", "10"]));
+    }
+
+    #[test]
+    fn build_serve_args_appends_extra_args_in_order() {
+        let mut r = LaunchRecipe::default();
+        r.extra_args = vec!["--foo".into(), "bar".into(), "--baz".into()];
+        let args = build_serve_args(&r, QWEN_PORT, None);
+        assert_eq!(&args[args.len()-3..], &["--foo", "bar", "--baz"]);
+    }
+
+    #[test]
+    fn resolve_backend_env_returns_recipe_env_for_non_llamacpp_only() {
+        let mut r = LaunchRecipe::default();
+        r.env.insert("BASALT_KRATER_MOE".into(), "1".into());
+        assert_eq!(resolve_backend_env(&r), vec![("BASALT_KRATER_MOE".to_string(), "1".to_string())]);
+        r.backend_style = "llamacpp".into();
+        assert!(resolve_backend_env(&r).is_empty());
+    }
+
+    #[test]
+    fn rewrites_ctx_only_when_different() {
+        let raw = r#"{"models":[{"max-context":262144}]}"#;
+        assert!(rewrite_ctx_in_json(raw, 262_144).is_none());
+        let updated = rewrite_ctx_in_json(raw, 131_072).expect("should rewrite");
+        let parsed: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(parsed["models"][0]["max-context"], 131_072);
+    }
+
+    #[test]
+    fn formats_headroom_and_spill_notes() {
+        assert!(format_headroom_note(16.0, 1024.0, 10.0).starts_with("headroom OK"));
+        let tight = format_headroom_note(11.0, 4096.0, 10.0);
+        assert!(tight.contains("VRAM tight"));
+        assert!(tight.contains("RAM tight"));
+
+        assert!(format_spill_note("qwen4-35b-a3b", 0.0, 13_300.0).unwrap().starts_with("VRAM OK"));
+        assert!(format_spill_note("muse-glimmer-1.5-30b", 0.0, 3550.0).unwrap().starts_with("VRAM OK"));
+        assert!(format_spill_note("muse-glimmer-1.5-30b", 800.0, 3500.0).unwrap().starts_with("VRAM SPILL"));
+        assert!(format_spill_note("qwen4-35b-a3b", 1200.0, 13_000.0).unwrap().starts_with("VRAM SPILL"));
+    }
+}

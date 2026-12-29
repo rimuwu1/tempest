@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>Tempest</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <svg width="20" height="20" viewBox="0 0 24 24" aria-label="Tempest">
+    <polygon points="12,2 21,12 12,22 3,12" fill="#38BDF8"/>
+    <circle cx="12" cy="12" r="4" fill="#080B10"/>
+    <circle cx="12" cy="12" r="2" fill="#38BDF8"/>
+  </svg>
+  <span id="status-dot" class="dot"></span>
+  <strong id="model-name">—</strong>
+  <span id="phase" class="mono"></span>
+  <nav id="tabs">
+    <button data-tab="console" class="active">Console</button>
+    <button data-tab="agents">Agents</button>
+    <button data-tab="models">Models</button>
+    <button data-tab="memory">Memory</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <span class="spacer"></span>
+  <label>Idle
+    <select id="idle-select">
+      <option value="0">Off</option>
+      <option value="300" selected>5m</option>
+      <option value="900">15m</option>
+      <option value="1800">30m</option>
+    </select>
+  </label>
+  <button id="wake-btn" class="primary">Wake</button>
+  <button id="unload-btn" class="danger">Unload</button>
+</header>
+<main>
+  <section id="tab-console" class="tab active">
+    <iframe id="console-frame" src="console/index.html" data-src="console/index.html"></iframe>
+  </section>
+  <section id="tab-agents" class="tab">
+    <div class="paseo-bar">
+      <span id="paseo-status" class="mono">Checking Paseo…</span>
+      <span id="paseo-install" hidden><code>npm install -g @getpaseo/cli</code></span>
+      <span style="flex:1"></span>
+      <button id="paseo-action">Start Paseo</button>
+    </div>
+    <iframe id="paseo-frame" hidden></iframe>
+  </section>
+  <section id="tab-models" class="tab">
+    <div class="card">
+      <h2>Installed Models</h2>
+      <div id="model-list"></div>
+    </div>
+    <div class="card">
+      <h2>Recipe Defaults (JSON)</h2>
+      <div id="recipe-form" class="grid-form">
+        <label>Context <input id="f-ctx" placeholder="256K"></label>
+        <label>KV Cache <input id="f-kv" placeholder="nvfp4"></label>
+        <label>Budget (GiB) <input id="f-budget" placeholder="10"></label>
+        <label>Vision <input id="f-vision" placeholder="dynamic"></label>
+        <label>Spec Tokens <input id="f-spec" type="number"></label>
+        <label class="row"><input id="f-pass-budget" type="checkbox"> Pass --resident-budget-gib</label>
+        <label class="full">Environment (JSON) <textarea id="f-env" rows="4"></textarea></label>
+        <label class="full">Extra Args (one per line) <textarea id="f-extra-args" rows="3"></textarea></label>
+      </div>
+      <div class="actions">
+        <button id="save-defaults" class="primary">Save Default</button>
+        <span id="defaults-msg" class="mono"></span>
+      </div>
+    </div>
+  </section>
+  <section id="tab-memory" class="tab">
+    <div class="card">
+      <h2>Memory &amp; VRAM Cleaner</h2>
+      <p id="memory-summary" class="mono">Click Refresh to inspect GPU processes.</p>
+      <div class="actions">
+        <button id="memory-refresh" class="primary">Refresh</button>
+        <button id="memory-close" class="danger">Close Selected</button>
+      </div>
+      <table>
+        <thead><tr><th></th><th>Process</th><th>PID</th><th>VRAM (MiB)</th><th>Tier</th></tr></thead>
+        <tbody id="memory-rows"></tbody>
+      </table>
+      <div class="actions">
+        <input id="admin-cmd" readonly placeholder="Admin PowerShell command (if needed)">
+      </div>
+    </div>
+  </section>
+  <section id="tab-settings" class="tab">
+    <div class="card">
+      <h2>Preferences</h2>
+      <div class="grid-form">
+        <label>Theme
+          <select id="theme-select">
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+        </label>
+        <label>Close behavior
+          <select id="close-select">
+            <option value="Ask">Ask every time</option>
+            <option value="Minimize">Minimize to tray</option>
+            <option value="Quit">Quit Tempest</option>
+          </select>
+        </label>
+        <label>Idle timeout
+          <select id="idle-settings">
+            <option value="0">Off</option>
+            <option value="300">5m</option>
+            <option value="900">15m</option>
+            <option value="1800">30m</option>
+          </select>
+        </label>
+        <label class="full">Model Directories (one per line)
+          <textarea id="model-dirs" rows="3"></textarea>
+        </label>
+      </div>
+      <div class="actions">
+        <button id="rescan-btn">Rescan</button>
+        <button id="save-settings" class="primary">Save Settings</button>
+        <span id="settings-msg" class="mono"></span>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="close-modal" role="dialog">
+  <div class="modal-card">
+    <h2>Close Tempest?</h2>
+    <label><input id="dont-ask" type="checkbox"> Don't ask again</label>
+    <div class="actions">
+      <button id="modal-cancel">Cancel</button>
+      <button id="modal-tray" class="primary">Minimize to tray</button>
+      <button id="modal-quit" class="danger">Quit Tempest</button>
+    </div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

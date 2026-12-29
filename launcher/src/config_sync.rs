@@ -84,7 +84,7 @@ pub fn patch_pi_models_json(raw: &str, model_id: &str, context_len: u64, base_ur
             let is_local_url = pval
                 .get("baseUrl")
                 .and_then(|v| v.as_str())
-                .map(|s| s.contains("127.0.0.1:11434") || s.contains("localhost:11434"))
+                .map(|s| s.contains("127.0.0.1:11434") || s.contains("localhost:11434") || s.contains("127.0.0.1:11435") || s.contains("localhost:11435"))
                 .unwrap_or(false);
             if !is_local_url && pname != "local" && pname != "tempest" && pname != "rustingstrata" {
                 continue;

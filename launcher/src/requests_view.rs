@@ -123,7 +123,10 @@ pub fn poll_stream(
     my_gen: u32,
 ) -> impl Stream<Item = Event> {
     iced::stream::channel(8, move |mut tx| async move {
-        let client = reqwest::Client::new();
+        let Some(client) = api::shared_http_client() else {
+            let _ = tx.send(Event::Err("http client unavailable".into())).await;
+            return;
+        };
         let mut live = false;
         loop {
             if stop.load(Ordering::SeqCst) != my_gen {
@@ -134,7 +137,7 @@ pub fn poll_stream(
                 (c.base_url.clone(), c.api_key.clone())
             };
             let local = ApiConfig { base_url: base, api_key: key };
-            match api::monitor_list(&client, &local).await {
+            match api::monitor_list(client, &local).await {
                 Ok(v) => {
                     let recs = v["requests"].as_array().cloned().unwrap_or_default();
                     live = recs.iter().any(|r| {
@@ -177,8 +180,10 @@ pub fn detail_task(cfg: Arc<Mutex<ApiConfig>>, id: String) -> iced::Task<Message
                 (c.base_url.clone(), c.api_key.clone())
             };
             let local = ApiConfig { base_url: base, api_key: key };
-            let client = reqwest::Client::new();
-            api::monitor_detail(&client, &local, &id).await
+            let Some(client) = api::shared_http_client() else {
+                return Err("http client unavailable".into());
+            };
+            api::monitor_detail(client, &local, &id).await
         },
         |res| Message::Requests(MsgKind::Detail(res)),
     )
@@ -192,8 +197,10 @@ pub fn clear_task(cfg: Arc<Mutex<ApiConfig>>) -> iced::Task<Message> {
                 (c.base_url.clone(), c.api_key.clone())
             };
             let local = ApiConfig { base_url: base, api_key: key };
-            let client = reqwest::Client::new();
-            api::monitor_clear(&client, &local).await
+            let Some(client) = api::shared_http_client() else {
+                return Err("http client unavailable".into());
+            };
+            api::monitor_clear(client, &local).await
         },
         |res| match res {
             Ok(()) => Message::Requests(MsgKind::Cleared),

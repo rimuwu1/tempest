@@ -13,10 +13,25 @@ use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::stream;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11435";
+
+/// Shared pooled HTTP client for SSE streams and API calls (bounded idle pool, no total read timeout for SSE).
+pub(crate) fn shared_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .pool_max_idle_per_host(2)
+                .pool_idle_timeout(Duration::from_secs(30))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
 
 /// Deserialize a JSON string or null into `String` (empty on null).
 fn null_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -175,7 +190,10 @@ pub fn state_stream(
 ) -> impl Stream<Item = ApiEvent> {
     stream::channel(32, move |mut tx| async move {
         let my_gen = gen.load(Ordering::SeqCst);
-        let client = reqwest::Client::new();
+        let Some(client) = shared_http_client() else {
+            let _ = tx.send(ApiEvent::Status(StreamStatus::Offline)).await;
+            return;
+        };
         loop {
             if gen.load(Ordering::SeqCst) != my_gen {
                 return;
@@ -186,7 +204,7 @@ pub fn state_stream(
             };
             let _ = tx.send(ApiEvent::Status(StreamStatus::Connecting)).await;
             let url = format!("{}/api/state/stream", base.trim_end_matches('/'));
-            match sse_frames(&client, &url, &key).await {
+            match sse_frames(client, &url, &key).await {
                 Ok(frames) => {
                     let mut frames = Box::pin(frames);
                     let _ = tx.send(ApiEvent::Status(StreamStatus::Live)).await;
@@ -212,7 +230,7 @@ pub fn state_stream(
                     return; // waits for the key screen; the app respawns on submit
                 }
                 Err(_) => {
-                    if let Some(found) = discover_backend(&client).await {
+                    if let Some(found) = discover_backend(client).await {
                         if found != base {
                             cfg.lock().unwrap().base_url = found;
                             continue;
@@ -233,7 +251,10 @@ pub fn logs_stream(
 ) -> impl Stream<Item = ApiEvent> {
     stream::channel(32, move |mut tx| async move {
         let my_gen = gen.load(Ordering::SeqCst);
-        let client = reqwest::Client::new();
+        let Some(client) = shared_http_client() else {
+            let _ = tx.send(ApiEvent::Status(StreamStatus::Offline)).await;
+            return;
+        };
         loop {
             if gen.load(Ordering::SeqCst) != my_gen {
                 return;
@@ -259,7 +280,7 @@ pub fn logs_stream(
                 url.push('?');
                 url.push_str(&q.join("&"));
             }
-            match sse_frames(&client, &url, &key).await {
+            match sse_frames(client, &url, &key).await {
                 Ok(frames) => {
                     let mut frames = Box::pin(frames);
                     let _ = tx.send(ApiEvent::Status(StreamStatus::Live)).await;

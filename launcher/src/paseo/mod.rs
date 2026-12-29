@@ -21,6 +21,13 @@ use crate::models_catalog::{self, InstalledModel};
 use crate::theme;
 use crate::Message;
 
+fn resolve_model_id(selected: Option<&str>, models: &[InstalledModel]) -> Option<String> {
+    selected
+        .and_then(|label| models.iter().find(|m| m.display_name == label).map(|m| m.id.clone()))
+        .or_else(|| selected.map(|s| s.to_string()))
+        .or_else(|| models.first().map(|m| m.id.clone()))
+}
+
 #[derive(Debug, Clone)]
 pub enum PaseoMsg {
     Sidebar(sidebar::Msg),
@@ -218,7 +225,9 @@ fn dispatch(st: &mut PaseoState, msg: PaseoMsg) -> Task<PaseoMsg> {
                 };
                 a.timeline.rows.push(timeline::Row::User(prompt.clone()));
                 st.composer.busy = true;
-                agents::run(a, prompt).map(PaseoMsg::Agent)
+                let model_id = resolve_model_id(st.composer.model.as_deref(), &st.models);
+                let effort = st.composer.effort.clone();
+                agents::run(a, prompt, model_id, effort).map(PaseoMsg::Agent)
             }
             agents::AgentMsg::Stop => {
                 if let Some(a) = st.agents.active_mut() {
@@ -343,7 +352,7 @@ pub fn view(st: &PaseoState) -> Element<'_, Message> {
                     Space::with_height(Length::FillPortion(2)),
                     text("No agent selected — type in the composer to start one.")
                         .size(13)
-                        .color(theme::FG_3),
+                        .color(theme::fg_3()),
                     Space::with_height(Length::FillPortion(3)),
                 ]
                 .spacing(0),
@@ -378,4 +387,31 @@ pub fn view(st: &PaseoState) -> Element<'_, Message> {
     ]
     .spacing(0)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_displayed_first_model_when_none_selected() {
+        let models = vec![InstalledModel {
+            id: "muse-glimmer-1.5-30b".into(),
+            display_name: "Muse-Glimmer 1.5 30B (Base STQ-3.00)".into(),
+            file_name: "g.basalt".into(),
+            path: "g.basalt".into(),
+            size_gib: 13.0,
+            config_path: None,
+            port: 11436,
+            default_spec: 16,
+        }];
+        assert_eq!(
+            resolve_model_id(None, &models).as_deref(),
+            Some("muse-glimmer-1.5-30b")
+        );
+        assert_eq!(
+            resolve_model_id(Some("Muse-Glimmer 1.5 30B (Base STQ-3.00)"), &models).as_deref(),
+            Some("muse-glimmer-1.5-30b")
+        );
+    }
 }

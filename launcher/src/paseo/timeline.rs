@@ -28,7 +28,7 @@ pub enum Row {
 }
 
 /// One decoded agent stdout event, folded into [`State::rows`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     User(String),
     Assistant(String),
@@ -114,7 +114,7 @@ pub fn scroll_task<T>(follow: bool) -> Task<T> {
 
 fn row_view(row: &Row, i: usize) -> Element<'_, Message> {
     match row {
-        Row::User(t) => container(text(t.clone()).size(13).color(theme::FG))
+        Row::User(t) => container(text(t.clone()).size(13).color(theme::fg()))
             .width(Length::Fill)
             .padding([6, 8])
             .style(theme::bubble_style(true))
@@ -131,7 +131,7 @@ fn row_view(row: &Row, i: usize) -> Element<'_, Message> {
                     think = think.push(
                         text(thinking.clone())
                             .size(12)
-                            .color(theme::FG_3)
+                            .color(theme::fg_3())
                             .font(Font::MONOSPACE),
                     );
                 }
@@ -140,7 +140,7 @@ fn row_view(row: &Row, i: usize) -> Element<'_, Message> {
                         button(
                             text(if *think_open { "▾ thinking" } else { "▸ thinking" })
                                 .size(11)
-                                .color(theme::FG_3)
+                                .color(theme::fg_3())
                         )
                         .on_press(msg(PaseoMsg::Timeline(TimelineMsg::ToggleThink(i))))
                         .padding([0, 4])
@@ -150,14 +150,14 @@ fn row_view(row: &Row, i: usize) -> Element<'_, Message> {
                     .spacing(2),
                 );
             }
-            col = col.push(text(body.clone()).size(13).color(theme::FG));
+            col = col.push(text(body.clone()).size(13).color(theme::fg()));
             container(col)
                 .width(Length::Fill)
                 .padding([6, 8])
                 .style(theme::bubble_style(false))
                 .into()
         }
-        Row::System(t) => container(text(t.clone()).size(12).color(theme::FG_3))
+        Row::System(t) => container(text(t.clone()).size(12).color(theme::fg_3()))
             .width(Length::Fill)
             .padding([4, 8])
             .into(),
@@ -195,7 +195,7 @@ pub fn view(st: &State) -> Element<'_, Message> {
     }
 
     if shown == 0 {
-        list = list.push(text("No messages").size(12).color(theme::FG_3));
+        list = list.push(text("No messages").size(12).color(theme::fg_3()));
     }
 
     let mut head = column![].spacing(4);
@@ -206,13 +206,13 @@ pub fn view(st: &State) -> Element<'_, Message> {
                     .on_input(|s| msg(PaseoMsg::Timeline(TimelineMsg::SetFind(s))))
                     .size(12)
                     .padding([3, 6]),
-                button(text("✕").size(11).color(theme::FG_3))
+                button(text("✕").size(11).color(theme::fg_3()))
                     .on_press(msg(PaseoMsg::Timeline(TimelineMsg::ToggleFind)))
                     .padding([2, 6])
                     .style(theme::btn_quiet),
                 text(format!("{shown} match{}", if shown == 1 { "" } else { "es" }))
                     .size(11)
-                    .color(theme::FG_3),
+                    .color(theme::fg_3()),
                 Space::with_width(Length::Fill),
             ]
             .spacing(6)
@@ -222,7 +222,7 @@ pub fn view(st: &State) -> Element<'_, Message> {
         head = head.push(
             row![
                 Space::with_width(Length::Fill),
-                button(text("Find").size(11).color(theme::FG_3))
+                button(text("Find").size(11).color(theme::fg_3()))
                     .on_press(msg(PaseoMsg::Timeline(TimelineMsg::ToggleFind)))
                     .padding([2, 6])
                     .style(theme::btn_quiet),
