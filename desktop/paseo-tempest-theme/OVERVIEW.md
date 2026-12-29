@@ -1,0 +1,1 @@
+Tempest Theme adds Tempest Dark and Tempest Light color palettes to Paseo. It is a client-only theme plugin that registers the two palettes with Paseo and removes them when the plugin is unloaded, and it requires Paseo 0.23.0 or later.

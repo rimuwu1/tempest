@@ -198,54 +198,111 @@ pub fn match_preset(gpu_name: &str, vram_gib: u32, ram_gib: u32) -> GpuPreset {
     presets
         .into_iter()
         .find(|p| p.id == id)
-        .unwrap_or_else(|| preset_table().remove(0))
+        .unwrap_or_else(|| panic!("Preset '{id}' missing from hardware_presets::preset_table()"))
+}
+
+pub fn parse_hardware_line(line: &str) -> Option<DetectedHardware> {
+    let parts: Vec<&str> = line.trim().split('|').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let gpu_name = parts[0].trim().to_string();
+    let vram_gib = parts[1].trim().parse::<u32>().ok()?;
+    let ram_gib = parts[2].trim().parse::<u32>().ok()?;
+    if gpu_name.is_empty() || vram_gib == 0 || ram_gib == 0 {
+        return None;
+    }
+    let matched = match_preset(&gpu_name, vram_gib, ram_gib);
+    Some(DetectedHardware {
+        gpu_name,
+        vram_gib,
+        ram_gib,
+        matched_preset_id: matched.id,
+    })
 }
 
 #[cfg(windows)]
 pub fn detect_hardware() -> DetectedHardware {
+    // Win32_VideoController.AdapterRAM is a 32-bit uint capped at 4 GiB, which misreports
+    // 12–24 GB GPUs as <= 4 GB (falling into the 8 GB bucket). HKLM:\HARDWARE\DEVICEMAP\VIDEO
+    // lists only the currently active display adapters, and HardwareInformation.qwMemorySize
+    // stores the exact 64-bit dedicated VRAM size.
     let script = r#"
-$gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon|AMD' } | Sort-Object AdapterRAM -Descending | Select-Object -First 1
-$os = Get-CimInstance Win32_OperatingSystem
-$vram = if ($gpu -and $gpu.AdapterRAM -gt 0) { [math]::Round($gpu.AdapterRAM / 1GB) } else { 16 }
-$ram = if ($os) { [math]::Round($os.TotalVisibleMemorySize / 1MB) } else { 32 }
-$name = if ($gpu) { $gpu.Name } else { 'AMD Radeon GPU' }
-Write-Output "$name|$vram|$ram"
+$vmap = Get-ItemProperty "HKLM:\HARDWARE\DEVICEMAP\VIDEO" -ErrorAction SilentlyContinue
+$best = $null
+if ($vmap) {
+  $best = $vmap.PSObject.Properties |
+    Where-Object { $_.Name -match '^\\Device\\Video\d+$' } |
+    ForEach-Object {
+      $p = $_.Value -replace '^\\Registry\\Machine\\','HKLM:\'
+      Get-ItemProperty $p -ErrorAction SilentlyContinue
+    } |
+    Where-Object { $_.DriverDesc -match 'Radeon|AMD' -and $_.DriverDesc -notmatch 'Radeon\(TM\) Graphics' -and $_.'HardwareInformation.qwMemorySize' -gt 0 } |
+    Sort-Object { [uint64]$_.'HardwareInformation.qwMemorySize' } -Descending |
+    Select-Object -First 1
+}
+$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+$ram = if ($os) { [math]::Round($os.TotalVisibleMemorySize / 1MB) } else { "RAM-QUERY-FAILED" }
+if ($best) {
+  $vram = [math]::Round([uint64]$best.'HardwareInformation.qwMemorySize' / 1GB)
+  Write-Output "$($best.DriverDesc)|$vram|$ram"
+} else {
+  Write-Output "AMD Radeon GPU|0|$ram"
+}
 "#;
     let out = crate::win_proc::hidden_cmd("powershell")
         .args(["-NoProfile", "-Command", script])
         .output();
-    if let Ok(o) = out {
-        let s = String::from_utf8_lossy(&o.stdout);
-        let line = s.lines().rev().find(|l| l.contains('|')).unwrap_or("");
-        let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() == 3 {
-            let gpu_name = parts[0].trim().to_string();
-            let vram_gib = parts[1].trim().parse::<u32>().unwrap_or(16);
-            let ram_gib = parts[2].trim().parse::<u32>().unwrap_or(32);
-            let matched = match_preset(&gpu_name, vram_gib, ram_gib);
+    let o = match out {
+        Ok(o) => o,
+        Err(e) => {
             return DetectedHardware {
-                gpu_name,
-                vram_gib,
-                ram_gib,
-                matched_preset_id: matched.id,
+                gpu_name: format!("Hardware detection failed: {e}"),
+                vram_gib: 0,
+                ram_gib: 0,
+                matched_preset_id: String::new(),
             };
+        }
+    };
+    {
+        let s = String::from_utf8_lossy(&o.stdout);
+        if let Some(line) = s.lines().rev().find(|l| l.contains('|')) {
+            let parts: Vec<&str> = line.split('|').collect();
+            if parts.len() == 3 && parts[2].trim() == "RAM-QUERY-FAILED" {
+                if let Ok(vram_gib) = parts[1].trim().parse::<u32>() {
+                    if vram_gib > 0 && !parts[0].trim().is_empty() {
+                        return DetectedHardware {
+                            gpu_name: format!(
+                                "{} (RAM query failed: Win32_OperatingSystem unavailable)",
+                                parts[0].trim()
+                            ),
+                            vram_gib,
+                            ram_gib: 0,
+                            matched_preset_id: String::new(),
+                        };
+                    }
+                }
+            }
+            if let Some(hw) = parse_hardware_line(line) {
+                return hw;
+            }
         }
     }
     DetectedHardware {
-        gpu_name: "AMD Radeon RX 9070 XT".into(),
-        vram_gib: 16,
-        ram_gib: 32,
-        matched_preset_id: "rdna4-16g-32g".into(),
+        gpu_name: "Unknown AMD GPU (detection failed)".into(),
+        vram_gib: 0,
+        ram_gib: 0,
+        matched_preset_id: String::new(),
     }
 }
 
 #[cfg(not(windows))]
 pub fn detect_hardware() -> DetectedHardware {
     DetectedHardware {
-        gpu_name: "AMD Radeon GPU".into(),
-        vram_gib: 16,
-        ram_gib: 32,
-        matched_preset_id: "rdna4-16g-32g".into(),
+        gpu_name: "Hardware auto-detection not implemented on this OS".into(),
+        vram_gib: 0,
+        ram_gib: 0,
+        matched_preset_id: String::new(),
     }
 }
 
@@ -259,6 +316,16 @@ mod tests {
         assert_eq!(p.id, "rdna4-12g-32g");
         assert_eq!(p.kv_disk, "auto");
         assert_eq!(p.kv_resident, "auto");
+    }
+
+    #[test]
+    fn parse_hardware_line_handles_9070_xt_16g_and_rejects_zero_vram() {
+        let hw = parse_hardware_line("AMD Radeon RX 9070 XT|16|32").unwrap();
+        assert_eq!(hw.gpu_name, "AMD Radeon RX 9070 XT");
+        assert_eq!(hw.vram_gib, 16);
+        assert_eq!(hw.ram_gib, 32);
+        assert_eq!(hw.matched_preset_id, "rdna4-16g-32g");
+        assert!(parse_hardware_line("AMD Radeon GPU|0|32").is_none());
     }
 
     #[test]

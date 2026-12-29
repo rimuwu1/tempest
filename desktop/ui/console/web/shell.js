@@ -42,7 +42,15 @@ const BTShell = (function () {
   // a language switch: the page title is the shell's; each view and the bar redraw themselves from their own subscriptions
   BTI18N.onChange(() => { if (current) document.title = VIEWS[current].title(); });
 
+  function applyTheme(t) {
+    if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  }
+
   function init() {
+    applyTheme(new URLSearchParams(location.search).get("theme"));
+    window.addEventListener("message", e => {
+      if (e.data && e.data.type === "tempest-theme") applyTheme(e.data.theme);
+    });
     BTBar.init(document.getElementById("top"), viewOf(location.pathname));
     BTLock.init(() => { connect(); if (BTViews[current].unlocked) BTViews[current].unlocked(); });
     connect = BTBar.follow(data => { const v = BTViews[current]; if (v && v.state) v.state(data); });

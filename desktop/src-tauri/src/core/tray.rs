@@ -17,16 +17,18 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
-    pub fn start() -> Self {
+    pub fn start(proxy_port: u16) -> Self {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         #[cfg(windows)]
         {
             let q = queue.clone();
             std::thread::Builder::new()
                 .name("tempest-tray".into())
-                .spawn(move || win32::run_tray_thread(q))
+                .spawn(move || win32::run_tray_thread(q, proxy_port))
                 .ok();
         }
+        #[cfg(not(windows))]
+        let _ = proxy_port;
         Self { queue }
     }
 
@@ -316,7 +318,7 @@ mod win32 {
         }
     }
 
-    pub fn run_tray_thread(queue: Arc<Mutex<VecDeque<TrayCommand>>>) {
+    pub fn run_tray_thread(queue: Arc<Mutex<VecDeque<TrayCommand>>>, proxy_port: u16) {
         let _ = TRAY_QUEUE.set(queue);
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
@@ -352,11 +354,11 @@ mod win32 {
                 return;
             }
 
-            // Load embedded icon ID 1 (`assets/tempest.rc`), falling back to default app icon.
+            // Load embedded Tauri icon resource ID 32512 (`icons/tempest.ico` via tauri-build).
             #[allow(clippy::manual_dangling_ptr)]
-            let mut hicon = LoadIconW(hinst, 1usize as *const u16);
+            let hicon = LoadIconW(hinst, IDI_APPLICATION as *const u16);
             if hicon.is_null() {
-                hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION as *const u16);
+                eprintln!("Tempest tray: LoadIconW(hinst, 32512) returned null");
             }
 
             let mut nid: NotifyIconDataW = std::mem::zeroed();
@@ -366,7 +368,8 @@ mod win32 {
             nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.u_callback_message = WM_TRAYICON;
             nid.hicon = hicon;
-            for (dst, src) in nid.sz_tip.iter_mut().zip("Tempest (:11434)".encode_utf16()) {
+            let tip = format!("Tempest (:{proxy_port})");
+            for (dst, src) in nid.sz_tip.iter_mut().zip(tip.encode_utf16()) {
                 *dst = src;
             }
             Shell_NotifyIconW(NIM_ADD, &mut nid);

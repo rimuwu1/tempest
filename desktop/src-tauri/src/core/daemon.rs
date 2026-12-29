@@ -13,6 +13,8 @@ use tokio::process::Child;
 pub const PUBLIC_PROXY_PORT: u16 = 11434;
 pub const QWEN_PORT: u16 = 11435;
 pub const GLIMMER_PORT: u16 = 11436;
+pub const EMPTY_CATALOG_MSG: &str =
+    "No models installed — add a .basalt or .caldera pack in Models";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonPhase {
@@ -81,7 +83,9 @@ struct DaemonInner {
     active_requests: usize,
     active_pi_sessions: usize,
     idle_timeout_secs: u64,
+    attach_model_to_app: bool,
     last_activity: Instant,
+    proxy_port: u16,
     proxy_bound: bool,
     last_event: String,
     recipe: LaunchRecipe,
@@ -103,9 +107,11 @@ impl DaemonHandle {
                 active_requests: 0,
                 active_pi_sessions: 0,
                 idle_timeout_secs: 300, // 5 min default
+                attach_model_to_app: true,
                 last_activity: Instant::now(),
+                proxy_port: PUBLIC_PROXY_PORT,
                 proxy_bound: false,
-                last_event: "Lazy router armed on :11434 (0 MiB VRAM)".into(),
+                last_event: format!("Lazy router armed on :{PUBLIC_PROXY_PORT} (0 MiB VRAM)"),
                 catalog: vec![recipe.clone()],
                 show_requested: false,
                 recipe,
@@ -130,6 +136,12 @@ impl DaemonHandle {
         }
     }
 
+    pub fn set_proxy_port(&self, port: u16) {
+        let mut g = self.inner.lock().expect("DaemonHandle mutex poisoned");
+        g.proxy_port = port;
+        g.last_event = format!("Lazy router armed on :{port} (0 MiB VRAM)");
+    }
+
     pub fn update_recipe(&self, recipe: LaunchRecipe) {
         if let Ok(mut g) = self.inner.lock() {
             g.recipe = recipe;
@@ -146,6 +158,11 @@ impl DaemonHandle {
                 format!("Idle wind-down set to {} min", secs / 60)
             };
         }
+    }
+
+    pub fn set_attach_model_to_app(&self, enabled: bool) {
+        let mut g = self.inner.lock().expect("DaemonHandle mutex poisoned");
+        g.attach_model_to_app = enabled;
     }
 
     pub fn set_active_pi_sessions(&self, count: usize) {
@@ -269,10 +286,26 @@ impl DaemonHandle {
             }
 
             match spawn_backend(&r, target_port) {
-                Ok(child) => {
-                    if let Ok(mut g) = self.inner.lock() {
-                        g.child = Some(child);
+                Ok(mut child) => {
+                    let attach = self
+                        .inner
+                        .lock()
+                        .expect("DaemonHandle mutex poisoned")
+                        .attach_model_to_app;
+                    if attach {
+                        if let Err(e) = win_proc::attach_child_to_kill_job(&child) {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            let mut g = self.inner.lock().expect("DaemonHandle mutex poisoned");
+                            g.phase = DaemonPhase::Idle;
+                            g.last_event = format!("Job attach failed: {e}");
+                            return Err(format!(
+                                "Failed to attach model process to Tempest job object: {e}"
+                            ));
+                        }
                     }
+                    let mut g = self.inner.lock().expect("DaemonHandle mutex poisoned");
+                    g.child = Some(child);
                 }
                 Err(e) => {
                     if let Ok(mut g) = self.inner.lock() {
@@ -756,7 +789,7 @@ fn rocm_path_prefix(backend_exe: &str) -> Option<String> {
 
 fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
     if recipe.model_path.trim().is_empty() && recipe.config_path.is_none() {
-        return Err("No local model selected in Models tab".into());
+        return Err(EMPTY_CATALOG_MSG.into());
     }
 
     let mut cmd = win_proc::hidden_tokio_cmd(&recipe.backend_exe);
@@ -930,20 +963,51 @@ fn extract_json_model(body: &[u8]) -> Option<String> {
 
 fn find_recipe_for_model(
     catalog: &[LaunchRecipe],
-    fallback: &LaunchRecipe,
+    current: &LaunchRecipe,
     model: Option<&str>,
-) -> LaunchRecipe {
-    if let Some(m) = model {
-        let lower = m.to_ascii_lowercase();
-        if let Some(hit) = catalog.iter().find(|r| {
-            r.model_id.eq_ignore_ascii_case(m)
-                || r.model_name.to_ascii_lowercase() == lower
-                || r.model_name.to_ascii_lowercase().contains(&lower)
-        }) {
-            return hit.clone();
-        }
+) -> Result<LaunchRecipe, String> {
+    if catalog.is_empty() {
+        return Err(EMPTY_CATALOG_MSG.to_string());
     }
-    fallback.clone()
+    let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(current.clone());
+    };
+    let lower = m.to_ascii_lowercase();
+    if current.model_id.eq_ignore_ascii_case(m) || current.model_name.to_ascii_lowercase() == lower
+    {
+        return Ok(current.clone());
+    }
+    if let Some(hit) = catalog
+        .iter()
+        .find(|r| r.model_id.eq_ignore_ascii_case(m))
+        .or_else(|| {
+            catalog
+                .iter()
+                .find(|r| r.model_name.to_ascii_lowercase() == lower)
+        })
+        .or_else(|| {
+            catalog
+                .iter()
+                .find(|r| r.model_name.to_ascii_lowercase().contains(&lower))
+        })
+    {
+        return Ok(hit.clone());
+    }
+    let mut available: Vec<&str> = catalog.iter().map(|r| r.model_id.as_str()).collect();
+    available.sort_unstable();
+    available.dedup();
+    Err(format!(
+        "Model '{m}' is not in the loaded catalog (available: {}). Refusing to fall back to '{}'.",
+        available.join(", "),
+        current.model_id
+    ))
+}
+
+fn needs_backend_switch(current: &LaunchRecipe, target: &LaunchRecipe) -> bool {
+    current.backend_port != target.backend_port
+        || (!current.model_path.is_empty()
+            && !target.model_path.is_empty()
+            && current.model_path != target.model_path)
 }
 
 fn parse_request_line_and_length(head: &str) -> (String, String, usize) {
@@ -1017,8 +1081,22 @@ async fn send_json_response(
     let _ = stream.flush().await;
 }
 
+fn format_proxy_bind_error(port: u16, e: &io::Error) -> String {
+    if e.kind() == io::ErrorKind::AddrInUse {
+        format!(
+            "Port {port} is already in use (e.g. by Ollama). Change it via TEMPEST_PORT or proxy_port in settings.json."
+        )
+    } else {
+        format!("Failed to bind proxy port {port}: {e}")
+    }
+}
+
 async fn run_proxy_loop(handle: DaemonHandle) {
-    let addr = format!("127.0.0.1:{PUBLIC_PROXY_PORT}");
+    let proxy_port = {
+        let g = handle.inner.lock().expect("DaemonHandle mutex poisoned");
+        g.proxy_port
+    };
+    let addr = format!("127.0.0.1:{proxy_port}");
     let listener = match TcpListener::bind(&addr).await {
         Ok(l) => {
             if let Ok(mut g) = handle.inner.lock() {
@@ -1028,10 +1106,11 @@ async fn run_proxy_loop(handle: DaemonHandle) {
             l
         }
         Err(e) => {
+            let msg = format_proxy_bind_error(proxy_port, &e);
+            eprintln!("Tempest proxy: {msg}");
             if let Ok(mut g) = handle.inner.lock() {
                 g.proxy_bound = false;
-                g.last_event =
-                    format!("Port {PUBLIC_PROXY_PORT} already in use ({e}) — monitoring directly");
+                g.last_event = msg;
             }
             return;
         }
@@ -1109,9 +1188,24 @@ async fn run_proxy_loop(handle: DaemonHandle) {
             if method == "POST" && path == "/__tempest/wake" {
                 let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
                 let req_model = val.get("model").and_then(|x| x.as_str());
-                let mut target_recipe = {
+                let target_res = {
                     let g = h.inner.lock().unwrap();
                     find_recipe_for_model(&g.catalog, &g.recipe, req_model)
+                };
+                let mut target_recipe = match target_res {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        send_json_response(
+                            &mut client_stream,
+                            404,
+                            "Not Found",
+                            serde_json::json!({
+                                "error": { "message": msg, "type": "invalid_request_error", "code": "model_not_found" }
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
                 };
                 apply_cli_overrides(
                     &mut target_recipe,
@@ -1123,8 +1217,7 @@ async fn run_proxy_loop(handle: DaemonHandle) {
                 );
                 let need_switch = {
                     let g = h.inner.lock().unwrap();
-                    g.phase == DaemonPhase::Ready
-                        && g.recipe.backend_port != target_recipe.backend_port
+                    g.phase == DaemonPhase::Ready && needs_backend_switch(&g.recipe, &target_recipe)
                 };
                 if need_switch {
                     h.unload_now("switching model").await;
@@ -1177,14 +1270,29 @@ async fn run_proxy_loop(handle: DaemonHandle) {
 
             let requested_model = extract_json_model(&body);
 
-            let target_recipe = {
+            let target_res = {
                 let g = h.inner.lock().unwrap();
                 find_recipe_for_model(&g.catalog, &g.recipe, requested_model.as_deref())
+            };
+            let target_recipe = match target_res {
+                Ok(r) => r,
+                Err(msg) => {
+                    send_json_response(
+                        &mut client_stream,
+                        404,
+                        "Not Found",
+                        serde_json::json!({
+                            "error": { "message": msg, "type": "invalid_request_error", "code": "model_not_found" }
+                        }),
+                    )
+                    .await;
+                    return;
+                }
             };
 
             let need_switch = {
                 let g = h.inner.lock().unwrap();
-                g.phase == DaemonPhase::Ready && g.recipe.backend_port != target_recipe.backend_port
+                g.phase == DaemonPhase::Ready && needs_backend_switch(&g.recipe, &target_recipe)
             };
             if need_switch {
                 h.unload_now("switching model").await;
@@ -1357,23 +1465,78 @@ mod tests {
     fn routes_requested_model_to_matching_recipe() {
         let qwen = LaunchRecipe {
             model_id: "qwen4-35b-a3b".into(),
+            model_name: "Swift-Qwen4-35B-A3B NVFP4".into(),
+            model_path: "qwen.basalt".into(),
             backend_port: QWEN_PORT,
             ..Default::default()
         };
-        let glimmer = LaunchRecipe {
+        let glimmer_base = LaunchRecipe {
             model_id: "muse-glimmer-1.5-30b".into(),
+            model_name: "Muse-Glimmer 1.5 30B (Base STQ-3.00)".into(),
+            model_path: "glimmer-base.basalt".into(),
             backend_port: GLIMMER_PORT,
             ..Default::default()
         };
-        let catalog = vec![qwen.clone(), glimmer.clone()];
+        let glimmer_unbound = LaunchRecipe {
+            model_id: "muse-glimmer-1.5-30b".into(),
+            model_name: "Muse-Glimmer 1.5 30B (Unbound STQ-3.00)".into(),
+            model_path: "glimmer-unbound.basalt".into(),
+            backend_port: GLIMMER_PORT,
+            ..Default::default()
+        };
+        let catalog = vec![glimmer_base.clone(), glimmer_unbound.clone(), qwen.clone()];
+
         assert_eq!(
-            find_recipe_for_model(&catalog, &qwen, Some("muse-glimmer-1.5-30b")).backend_port,
+            find_recipe_for_model(&catalog, &glimmer_base, Some("qwen4-35b-a3b"))
+                .unwrap()
+                .backend_port,
+            QWEN_PORT
+        );
+        assert_eq!(
+            find_recipe_for_model(&catalog, &qwen, Some("muse-glimmer-1.5-30b"))
+                .unwrap()
+                .backend_port,
             GLIMMER_PORT
         );
         assert_eq!(
-            find_recipe_for_model(&catalog, &qwen, None).backend_port,
+            find_recipe_for_model(&catalog, &glimmer_unbound, Some("muse-glimmer-1.5-30b"))
+                .unwrap()
+                .model_path,
+            "glimmer-unbound.basalt"
+        );
+        assert_eq!(
+            find_recipe_for_model(&catalog, &qwen, None)
+                .unwrap()
+                .backend_port,
             QWEN_PORT
         );
+
+        let err = find_recipe_for_model(
+            std::slice::from_ref(&glimmer_base),
+            &glimmer_base,
+            Some("qwen4-35b-a3b"),
+        )
+        .unwrap_err();
+        assert!(err.contains("qwen4-35b-a3b"));
+        assert!(err.contains("Refusing to fall back"));
+
+        assert!(needs_backend_switch(&glimmer_base, &qwen));
+        assert!(needs_backend_switch(&glimmer_base, &glimmer_unbound));
+        assert!(!needs_backend_switch(&glimmer_base, &glimmer_base));
+
+        let empty_err =
+            find_recipe_for_model(&[], &LaunchRecipe::default(), Some("x")).unwrap_err();
+        assert_eq!(empty_err, EMPTY_CATALOG_MSG);
+        assert!(!empty_err.contains("qwen4"));
+
+        let in_use = format_proxy_bind_error(
+            11434,
+            &io::Error::new(io::ErrorKind::AddrInUse, "address in use"),
+        );
+        assert!(in_use.contains("11434"));
+        assert!(in_use.contains("TEMPEST_PORT"));
+        assert!(in_use.contains("settings.json"));
+        assert!(in_use.contains("Ollama"));
     }
 
     #[test]

@@ -26,16 +26,34 @@ pub struct AppState {
     pub live: Mutex<LiveBackend>,
 }
 
+const MIN_CTX_TOKENS: u64 = 4_096;
+const MAX_CTX_TOKENS: u64 = 2_097_152;
+
 fn parse_ctx_tokens(label: &str) -> Result<u64, String> {
-    match label.trim().to_ascii_uppercase().as_str() {
-        "64K" => Ok(65_536),
-        "128K" => Ok(131_072),
-        "256K" => Ok(262_144),
-        "384K" => Ok(393_216),
-        "512K" => Ok(524_288),
-        "1M" => Ok(1_048_576),
-        other => Err(format!(
-            "Unsupported context size '{other}' (expected 64K, 128K, 256K, 384K, 512K, or 1M)"
+    let norm = label.trim().to_ascii_uppercase();
+    if norm.is_empty() {
+        return Err("Context size cannot be empty (expected e.g. 16K, 256K, 1M, or 65536)".into());
+    }
+    let tokens = if let Some(num) = norm.strip_suffix('K') {
+        num.trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|v| v.checked_mul(1_024))
+    } else if let Some(num) = norm.strip_suffix('M') {
+        num.trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|v| v.checked_mul(1_048_576))
+    } else {
+        norm.parse::<u64>().ok()
+    };
+    match tokens {
+        Some(v) if (MIN_CTX_TOKENS..=MAX_CTX_TOKENS).contains(&v) => Ok(v),
+        Some(v) => Err(format!(
+            "Context size {v} out of range (expected {MIN_CTX_TOKENS}..={MAX_CTX_TOKENS} tokens)"
+        )),
+        None => Err(format!(
+            "Invalid context size '{label}' (expected <int>K, <int>M, or raw tokens)"
         )),
     }
 }
@@ -66,7 +84,7 @@ pub fn build_launch_recipe(
     cli: Option<&CliArgs>,
 ) -> Result<LaunchRecipe, String> {
     let mut def = settings.defaults_for(
-        m.map(|x| x.id.as_str()).unwrap_or("qwen4-35b-a3b"),
+        m.map(|x| x.id.as_str()).unwrap_or(""),
         m.map(|x| x.default_spec).unwrap_or(8),
     );
     if let Some(cli) = cli {
@@ -90,12 +108,10 @@ pub fn build_launch_recipe(
     Ok(LaunchRecipe {
         backend_exe: backend.executable.clone(),
         backend_style: backend.style.clone(),
-        model_id: m
-            .map(|x| x.id.clone())
-            .unwrap_or_else(|| "qwen4-35b-a3b".into()),
+        model_id: m.map(|x| x.id.clone()).unwrap_or_default(),
         model_name: m
             .map(|x| x.display_name.clone())
-            .unwrap_or_else(|| "Select model".into()),
+            .unwrap_or_else(|| "No models installed".into()),
         model_path: m.map(|x| x.path.clone()).unwrap_or_default(),
         config_path: m.and_then(|x| x.config_path.clone()),
         ctx_tokens,
@@ -110,8 +126,204 @@ pub fn build_launch_recipe(
     })
 }
 
+pub fn build_catalog_recipes(
+    backend: &backends::BackendSpec,
+    models: &[InstalledModel],
+    settings: &TempestSettings,
+) -> Result<Vec<LaunchRecipe>, String> {
+    models
+        .iter()
+        .map(|m| build_launch_recipe(backend, Some(m), settings, None))
+        .collect()
+}
+
 fn snapshot_json(s: &daemon::DaemonSnapshot) -> serde_json::Value {
     serde_json::json!({ "phase": format!("{:?}", s.phase), "model_name": s.model_name, "last_event": s.last_event, "backend_port": s.backend_port, "idle_timeout_secs": s.idle_timeout_secs, "seconds_until_unload": s.seconds_until_unload, "proxy_bound": s.proxy_bound, "active_requests": s.active_requests })
+}
+
+fn build_paseo_init_script(paseo_port: u16) -> String {
+    let template = r#"(function () {
+  if (window === window.top) return;
+  function isExternalHttp(raw) {
+    try {
+      var u = new URL(raw, location.href);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+      if (u.origin === location.origin) return null;
+      return u.href;
+    } catch (_) {
+      return null;
+    }
+  }
+  function forwardExternal(url) {
+    try {
+      window.parent.postMessage({ type: "tempest-open-external", url: url }, "*");
+    } catch (err) {
+      console.error("Failed to forward external URL:", err);
+    }
+  }
+  var origOpen = window.open;
+  window.open = function (url, target, features) {
+    var ext = typeof url === "string" ? isExternalHttp(url) : null;
+    if (ext) {
+      forwardExternal(ext);
+      return null;
+    }
+    return origOpen ? origOpen.call(window, url, target, features) : null;
+  };
+  document.addEventListener("click", function (ev) {
+    var a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+    if (!a) return;
+    var href = a.getAttribute("href") || "";
+    var ext = isExternalHttp(href);
+    if (ext) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      forwardExternal(ext);
+    }
+  }, true);
+  if (location.port === "__PASEO_PORT__") {
+    window.addEventListener("message", function (e) {
+      if (e.source !== window.parent) return;
+      if (!e.data || e.data.type !== "tempest-theme") return;
+      var t = e.data.theme;
+      if (t !== "dark" && t !== "light") return;
+      var wantId = t === "light" ? "paseo-tempest-theme/theme/tempest-light" : "paseo-tempest-theme/theme/tempest-dark";
+      var cur = {};
+      try {
+        var raw = localStorage.getItem("@paseo:app-settings");
+        if (raw) cur = JSON.parse(raw) || {};
+      } catch (err) {
+        console.error("Failed to read Paseo app settings:", err);
+        return;
+      }
+      if (cur.theme !== "plugin" || cur.pluginThemeId !== wantId) {
+        cur.theme = "plugin";
+        cur.pluginThemeId = wantId;
+        cur.pluginThemeSnapshot = null;
+        try {
+          localStorage.setItem("@paseo:app-settings", JSON.stringify(cur));
+        } catch (err) {
+          console.error("Failed to save Paseo app settings:", err);
+          return;
+        }
+        location.reload();
+      }
+    });
+  }
+})();"#;
+    template.replace("__PASEO_PORT__", &paseo_port.to_string())
+}
+
+fn apply_start_with_windows(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const VALUE_NAME: &str = "Tempest";
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to resolve Tempest executable path: {e}"))?;
+            let exe_arg = format!("\"{}\"", exe.display());
+            let out = win_proc::hidden_cmd("reg")
+                .args([
+                    "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &exe_arg, "/f",
+                ])
+                .output()
+                .map_err(|e| format!("Failed to run reg.exe: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("Failed to enable Start with Windows: {err}"));
+            }
+        } else {
+            let query = win_proc::hidden_cmd("reg")
+                .args(["query", RUN_KEY, "/v", VALUE_NAME])
+                .output()
+                .map_err(|e| format!("Failed to run reg.exe: {e}"))?;
+            if query.status.success() {
+                let out = win_proc::hidden_cmd("reg")
+                    .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
+                    .output()
+                    .map_err(|e| format!("Failed to run reg.exe: {e}"))?;
+                if !out.status.success() {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(format!("Failed to disable Start with Windows: {err}"));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Start with Windows is only supported on Windows".into())
+    }
+}
+
+fn validate_external_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains invalid characters".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(format!("Refusing to open non-http(s) URL: {trimmed}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let valid = validate_external_url(&url)?;
+    #[cfg(windows)]
+    {
+        // explorer.exe may return exit code 1 even on success, so use
+        // rundll32 FileProtocolHandler and check its exit status instead.
+        let status = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &valid])
+            .status()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        if !status.success() {
+            return Err(format!("Failed to open URL (exit status {status})"));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&valid)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&valid)
+            .spawn()
+            .map_err(|e| format!("Failed to open URL: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn get_hardware_presets() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let detected = core::hardware_presets::detect_hardware();
+        let presets = core::hardware_presets::preset_table();
+        serde_json::json!({
+            "detected": {
+                "gpu_name": detected.gpu_name,
+                "vram_gib": detected.vram_gib,
+                "ram_gib": detected.ram_gib,
+                "matched_preset_id": detected.matched_preset_id,
+            },
+            "presets": presets,
+        })
+    })
+    .await
+    .map_err(|e| format!("Hardware preset detection failed: {e}"))
 }
 
 #[tauri::command]
@@ -165,14 +377,21 @@ fn select_model(state: State<'_, AppState>, index: usize) -> Result<(), String> 
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 fn save_settings(
     state: State<'_, AppState>,
     theme: Option<String>,
     close_action: Option<String>,
     idle_timeout_secs: Option<u64>,
     model_dirs: Option<Vec<String>>,
-) {
+    start_with_windows: Option<bool>,
+    attach_model_to_app: Option<bool>,
+    topbar_collapsed: Option<bool>,
+) -> Result<(), String> {
+    if let Some(enabled) = start_with_windows {
+        apply_start_with_windows(enabled)?;
+    }
     let mut s = state.settings.lock().unwrap();
     if let Some(t) = theme {
         s.theme = if t == "light" {
@@ -182,7 +401,7 @@ fn save_settings(
         };
     }
     if let Some(c) = close_action {
-        s.close_action = CloseAction::from_label(&c);
+        s.close_action = CloseAction::from_label(&c)?;
     }
     if let Some(v) = idle_timeout_secs {
         s.idle_timeout_mins = v / 60;
@@ -191,10 +410,21 @@ fn save_settings(
     if let Some(d) = model_dirs {
         s.model_dirs = d;
     }
-    settings::save_settings(&s);
+    if let Some(enabled) = start_with_windows {
+        s.start_with_windows = enabled;
+    }
+    if let Some(attach) = attach_model_to_app {
+        s.attach_model_to_app = attach;
+        state.daemon.set_attach_model_to_app(attach);
+    }
+    if let Some(collapsed) = topbar_collapsed {
+        s.topbar_collapsed = collapsed;
+    }
+    settings::save_settings(&s)?;
+    Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 #[allow(clippy::too_many_arguments)]
 fn save_model_defaults(
     state: State<'_, AppState>,
@@ -208,7 +438,7 @@ fn save_model_defaults(
     extra_args: Vec<String>,
 ) -> Result<(), String> {
     let _ = parse_ctx_tokens(&ctx)?;
-    let recipe = {
+    let (catalog, recipe) = {
         let mut s = state.settings.lock().unwrap();
         let models = state.models.lock().unwrap();
         let idx = clamp_selected_idx(*state.selected_model_idx.lock().unwrap(), models.len());
@@ -229,9 +459,13 @@ fn save_model_defaults(
                 },
             );
         }
-        settings::save_settings(&s);
-        build_launch_recipe(&backend, sel, &s, None)?
+        settings::save_settings(&s)?;
+        (
+            build_catalog_recipes(&backend, &models, &s)?,
+            build_launch_recipe(&backend, sel, &s, None)?,
+        )
     };
+    state.daemon.set_catalog(catalog);
     state.daemon.update_recipe(recipe);
     Ok(())
 }
@@ -240,11 +474,12 @@ fn save_model_defaults(
 fn rescan_models(state: State<'_, AppState>) -> Result<Vec<InstalledModel>, String> {
     let dirs = state.settings.lock().unwrap().model_dir_paths();
     let found = models_catalog::scan_installed_models(&dirs);
-    let recipe = {
+    let (catalog, recipe) = {
         let mut idx_guard = state.selected_model_idx.lock().unwrap();
         *idx_guard = clamp_selected_idx(*idx_guard, found.len());
         let backend = state.backend.lock().unwrap().clone();
         let settings = state.settings.lock().unwrap();
+        let catalog = build_catalog_recipes(&backend, &found, &settings)?;
         let r = if found.is_empty() {
             None
         } else {
@@ -256,8 +491,9 @@ fn rescan_models(state: State<'_, AppState>) -> Result<Vec<InstalledModel>, Stri
             )?)
         };
         *state.models.lock().unwrap() = found.clone();
-        r
+        (catalog, r)
     };
+    state.daemon.set_catalog(catalog);
     if let Some(r) = recipe {
         state.daemon.update_recipe(r);
     }
@@ -325,12 +561,29 @@ fn main() {
         let _ = std::fs::write(log_dir.join("desktop-panic.log"), format!("{info}\n"));
     }));
     let settings = settings::load_settings();
+    let proxy_port = settings
+        .resolve_proxy_port(std::env::var("TEMPEST_PORT").ok().as_deref())
+        .unwrap_or_else(|e| {
+            let log_dir = settings::tempest_log_dir();
+            let _ = std::fs::create_dir_all(&log_dir);
+            let _ = std::fs::write(log_dir.join("desktop-panic.log"), format!("{e}\n"));
+            panic!("{e}");
+        });
     let backends = backends::load_or_init_backends();
     let backend = backends
         .first()
         .cloned()
         .unwrap_or_else(|| backends::default_backends().into_iter().next().unwrap());
     let models = models_catalog::scan_installed_models(&settings.model_dir_paths());
+    let catalog = build_catalog_recipes(&backend, &models, &settings).unwrap_or_else(|e| {
+        let log_dir = settings::tempest_log_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        let _ = std::fs::write(
+            log_dir.join("desktop-panic.log"),
+            format!("Invalid catalog launch recipe: {e}\n"),
+        );
+        panic!("Invalid catalog launch recipe: {e}");
+    });
     let recipe =
         build_launch_recipe(&backend, models.first(), &settings, None).unwrap_or_else(|e| {
             let log_dir = settings::tempest_log_dir();
@@ -342,7 +595,10 @@ fn main() {
             panic!("Invalid initial launch recipe: {e}");
         });
     let daemon = DaemonHandle::new(recipe);
+    daemon.set_proxy_port(proxy_port);
+    daemon.set_catalog(catalog);
     daemon.set_idle_timeout(settings.idle_timeout_mins * 60);
+    daemon.set_attach_model_to_app(settings.attach_model_to_app);
     let state = AppState {
         daemon,
         settings: Mutex::new(settings),
@@ -367,9 +623,29 @@ fn main() {
             quit_app,
             get_paseo_status,
             start_paseo,
-            stop_paseo
+            stop_paseo,
+            open_external_url,
+            get_hardware_presets
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            let win_cfg = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "tempest")
+                .cloned()
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "Missing 'tempest' window config in tauri.conf.json",
+                    )
+                })?;
+            let _win = tauri::WebviewWindowBuilder::from_config(app.handle(), &win_cfg)?
+                .initialization_script_for_all_frames(build_paseo_init_script(
+                    paseo_mgr::resolve_port(),
+                ))
+                .build()?;
             {
                 let d = app.state::<AppState>().daemon.clone();
                 tauri::async_runtime::spawn(async move {
@@ -400,7 +676,7 @@ fn main() {
                     }
                 });
             }
-            let tray = tray::TrayHandle::start();
+            let tray = tray::TrayHandle::start(proxy_port);
             app.manage(tray.clone());
             {
                 let handle = app.handle().clone();
@@ -452,7 +728,7 @@ fn main() {
                             }
                             CloseAction::Ask => {
                                 api.prevent_close();
-                                let _ = w2.emit("tempest-close-requested", ());
+                                let _ = handle.emit("tempest-close-requested", ());
                             }
                         }
                     }
@@ -499,14 +775,56 @@ mod tests {
     }
 
     #[test]
-    fn parse_ctx_tokens_supports_1m_and_fails_loudly_on_invalid() {
-        assert_eq!(parse_ctx_tokens("64K"), Ok(65_536));
-        assert_eq!(parse_ctx_tokens("128K"), Ok(131_072));
+    fn build_catalog_recipes_includes_all_installed_models() {
+        let settings = TempestSettings::default();
+        let backend = backends::default_backends().into_iter().next().unwrap();
+        let models = vec![
+            InstalledModel {
+                id: "muse-glimmer-1.5-30b".into(),
+                display_name: "Muse-Glimmer 1.5 30B (Base STQ-3.00)".into(),
+                file_name: "glimmer.basalt".into(),
+                path: "glimmer.basalt".into(),
+                size_gib: 13.8,
+                config_path: None,
+                port: 11436,
+                default_spec: 16,
+            },
+            InstalledModel {
+                id: "qwen4-35b-a3b".into(),
+                display_name: "Swift-Qwen4-35B-A3B NVFP4".into(),
+                file_name: "qwen.basalt".into(),
+                path: "qwen.basalt".into(),
+                size_gib: 32.0,
+                config_path: None,
+                port: 11435,
+                default_spec: 8,
+            },
+        ];
+        let catalog = build_catalog_recipes(&backend, &models, &settings).unwrap();
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog[0].model_id, "muse-glimmer-1.5-30b");
+        assert_eq!(catalog[0].backend_port, 11436);
+        assert_eq!(catalog[1].model_id, "qwen4-35b-a3b");
+        assert_eq!(catalog[1].backend_port, 11435);
+    }
+
+    #[test]
+    fn parse_ctx_tokens_supports_general_sizes_and_bounds() {
+        assert_eq!(parse_ctx_tokens("16K"), Ok(16_384));
+        assert_eq!(parse_ctx_tokens("32K"), Ok(32_768));
+        assert_eq!(parse_ctx_tokens(" 128k "), Ok(131_072));
+        assert_eq!(parse_ctx_tokens("65536"), Ok(65_536));
         assert_eq!(parse_ctx_tokens("256K"), Ok(262_144));
         assert_eq!(parse_ctx_tokens("384K"), Ok(393_216));
         assert_eq!(parse_ctx_tokens("512K"), Ok(524_288));
         assert_eq!(parse_ctx_tokens("1M"), Ok(1_048_576));
         assert_eq!(parse_ctx_tokens("1m"), Ok(1_048_576));
+        assert_eq!(parse_ctx_tokens("2M"), Ok(2_097_152));
+        assert!(parse_ctx_tokens("0").is_err());
+        assert!(parse_ctx_tokens("2048").is_err());
+        assert!(parse_ctx_tokens("4M").is_err());
+        assert!(parse_ctx_tokens("-16K").is_err());
+        assert!(parse_ctx_tokens("99999999999999999999M").is_err());
         assert!(parse_ctx_tokens("bogus").is_err());
         assert!(parse_ctx_tokens("").is_err());
     }
@@ -529,5 +847,37 @@ mod tests {
     fn tempest_log_dir_uses_appdata_tempest_logs() {
         let dir = settings::tempest_log_dir();
         assert!(dir.ends_with(std::path::Path::new("tempest").join("logs")));
+    }
+
+    #[test]
+    fn validate_external_url_allows_only_http_and_https() {
+        assert_eq!(
+            validate_external_url("https://antigravity.google/download"),
+            Ok("https://antigravity.google/download".into())
+        );
+        assert_eq!(
+            validate_external_url("http://127.0.0.1:8080/foo"),
+            Ok("http://127.0.0.1:8080/foo".into())
+        );
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_external_url("https://example.com\n&calc").is_err());
+        assert!(validate_external_url("").is_err());
+    }
+
+    #[test]
+    fn paseo_init_script_bridges_external_links_without_css_override() {
+        let script = build_paseo_init_script(6767);
+        assert!(script.contains("tempest-open-external"));
+        assert!(script.contains("window.open"));
+        assert!(script.contains("@paseo:app-settings"));
+        assert!(script.contains(r#"location.port === "6767""#));
+        assert!(script.contains("paseo-tempest-theme/theme/tempest-dark"));
+        assert!(script.contains("paseo-tempest-theme/theme/tempest-light"));
+        assert!(!script.contains("tempest-paseo-theme"));
+
+        let custom = build_paseo_init_script(7777);
+        assert!(custom.contains(r#"location.port === "7777""#));
+        assert!(!custom.contains(r#"location.port === "6767""#));
     }
 }

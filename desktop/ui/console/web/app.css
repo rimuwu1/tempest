@@ -1,5 +1,5 @@
-@font-face { font-family: "Geist"; font-weight: 100 900; font-display: swap; src: url(../fonts/geist-latin-wght.woff2) format("woff2"); }
-@font-face { font-family: "Geist Mono"; font-weight: 100 900; font-display: swap; src: url(../fonts/geist-mono-latin-wght.woff2) format("woff2"); }
+@font-face { font-family: "Geist"; font-weight: 100 900; font-display: swap; src: url(fonts/geist-latin-wght.woff2) format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-weight: 100 900; font-display: swap; src: url(fonts/geist-mono-latin-wght.woff2) format("woff2"); }
 
 :root {
   --vw: 1vw; --vh: 1vh;   /* one percent of the screen's height, also under the zoom steps for very wide windows (see the end) */
@@ -35,6 +35,48 @@
   --gut: 40px; --head: 64px; --foot: 36px;
   color-scheme: dark;
 }
+
+:root[data-theme="light"] {
+  --basalt-950: #F4F7FA; --basalt-900: #FFFFFF; --basalt-800: #EEF2F7; --basalt-700: #DCE4EE; --basalt-500: #64748B; --basalt-300: #334155;
+  --ember: #0284C7; --ember-hot: #0369A1; --ember-deep: #075985;
+  --olivine: #15803D; --sulfur: #A16207; --garnet: #BE123C; --glass: #4F46E5;
+  --heat: linear-gradient(90deg, #E2E8F0 0%, #BAE6FD 32%, #7DD3FC 54%, #38BDF8 74%, #0284C7 88%, #075985 100%);
+  --bg: var(--basalt-950);
+  --surface: var(--basalt-900);
+  --raised: var(--basalt-700);
+  --line: #CBD5E1;
+  --line-soft: #E2E8F0;
+  --fg: #0F172A;
+  --fg-2: #334155;
+  --fg-3: #475569;
+  --accent: #0284C7;
+  --accent-line: rgba(2, 132, 199, .38);
+  --t-vram: #0F172A; --t-peer: #4F46E5; --t-cpu: #94A3B8;
+  color-scheme: light;
+}
+:root[data-theme="light"] .top { background: rgba(244, 247, 250, .96); }
+:root[data-theme="light"] .tail { background: rgba(244, 247, 250, .96); border-top-color: var(--line); }
+:root[data-theme="light"] .pp { background: var(--surface); border-color: var(--line); box-shadow: 0 18px 36px -10px rgba(15, 23, 42, .18); }
+:root[data-theme="light"] .pp .fld { background: var(--basalt-800); border-color: var(--line); }
+:root[data-theme="light"] body.locked .top,
+:root[data-theme="light"] .lock,
+:root[data-theme="light"] .lock .foot { background: var(--bg); border-color: var(--line); }
+:root[data-theme="light"] .lock .inp { background: var(--surface); border-color: var(--line); }
+:root[data-theme="light"] .map polygon.t2:not(.flat),
+:root[data-theme="light"] .map polygon.t3:not(.flat) { fill: #DCE4EE; stroke: #94A3B8; }
+:root[data-theme="light"] .price { box-shadow: 0 28px 72px rgba(15, 23, 42, .18); }
+:root[data-theme="light"] .price::backdrop { background: rgba(15, 23, 42, .32); }
+:root[data-theme="light"] .scrim { background: rgba(244, 247, 250, .82); }
+:root[data-theme="light"] .shr .sc1 { background: radial-gradient(ellipse at 100% 0, rgba(244, 247, 250, .85), rgba(244, 247, 250, 0) 70%); }
+:root[data-theme="light"] .shr .bs::before { background: linear-gradient(to left, #F4F7FA 0, #F4F7FA calc(100% - 96px), rgba(244, 247, 250, 0) 100%); }
+:root[data-theme="light"] .shr .bs .btn,
+:root[data-theme="light"] .shr .bs .btn.q { background: var(--surface); }
+:root[data-theme="light"] #chat { box-shadow: -18px 0 36px -14px rgba(15, 23, 42, .16); }
+:root[data-theme="light"] #chat .bb th,
+:root[data-theme="light"] #chat .bb code,
+:root[data-theme="light"] #chat .cc { background: var(--basalt-800); }
+:root[data-theme="light"] #chat .tch .ti { background: var(--surface); }
+:root[data-theme="light"] #chat .tr { background: var(--surface); }
 
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }

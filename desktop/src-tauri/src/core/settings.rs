@@ -39,11 +39,12 @@ impl CloseAction {
         }
     }
 
-    pub fn from_label(s: &str) -> Self {
-        match s {
-            "Minimize to tray" => CloseAction::Minimize,
-            "Quit Tempest" => CloseAction::Quit,
-            _ => CloseAction::Ask,
+    pub fn from_label(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ask" | "ask every time" => Ok(CloseAction::Ask),
+            "minimize" | "minimize to tray" => Ok(CloseAction::Minimize),
+            "quit" | "quit tempest" => Ok(CloseAction::Quit),
+            _ => Err(format!("Unknown close action: {s}")),
         }
     }
 }
@@ -90,14 +91,32 @@ pub struct TempestSettings {
     pub close_action: CloseAction,
     #[serde(default = "default_idle_mins")]
     pub idle_timeout_mins: u64,
+    #[serde(default)]
+    pub start_with_windows: bool,
+    #[serde(default = "default_attach_model_to_app")]
+    pub attach_model_to_app: bool,
+    #[serde(default)]
+    pub topbar_collapsed: bool,
+    #[serde(default = "default_proxy_port")]
+    pub proxy_port: u16,
     #[serde(default = "default_model_dirs")]
     pub model_dirs: Vec<String>,
     #[serde(default = "default_model_defaults")]
     pub model_defaults: BTreeMap<String, ModelDefaults>,
 }
 
+pub const DEFAULT_PROXY_PORT: u16 = 11434;
+
+fn default_proxy_port() -> u16 {
+    DEFAULT_PROXY_PORT
+}
+
 fn default_idle_mins() -> u64 {
     5
+}
+
+fn default_attach_model_to_app() -> bool {
+    true
 }
 
 fn default_model_dirs() -> Vec<String> {
@@ -149,6 +168,10 @@ impl Default for TempestSettings {
             theme: ThemeMode::Dark,
             close_action: CloseAction::Ask,
             idle_timeout_mins: default_idle_mins(),
+            start_with_windows: false,
+            attach_model_to_app: default_attach_model_to_app(),
+            topbar_collapsed: false,
+            proxy_port: default_proxy_port(),
             model_dirs: default_model_dirs(),
             model_defaults: default_model_defaults(),
         }
@@ -164,6 +187,22 @@ impl TempestSettings {
                 spec: fallback_spec,
                 ..ModelDefaults::default()
             })
+    }
+
+    pub fn resolve_proxy_port(&self, env_override: Option<&str>) -> Result<u16, String> {
+        if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+            let port = raw
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid TEMPEST_PORT '{raw}' (expected 1..=65535)"))?;
+            if port == 0 {
+                return Err("Invalid TEMPEST_PORT '0' (expected 1..=65535)".into());
+            }
+            return Ok(port);
+        }
+        if self.proxy_port == 0 {
+            return Err("Invalid proxy_port '0' in settings.json (expected 1..=65535)".into());
+        }
+        Ok(self.proxy_port)
     }
 
     pub fn idle_label(&self) -> String {
@@ -207,14 +246,21 @@ pub fn load_settings() -> TempestSettings {
     TempestSettings::default()
 }
 
-pub fn save_settings(settings: &TempestSettings) {
+pub fn save_settings(settings: &TempestSettings) -> Result<(), String> {
     let path = settings_file();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create settings directory {}: {e}",
+                parent.display()
+            )
+        })?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(&path, json);
-    }
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+    std::fs::write(&path, json)
+        .map_err(|e| format!("Failed to write settings file {}: {e}", path.display()))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -304,6 +350,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn close_action_from_label_accepts_short_and_full_labels() {
+        assert_eq!(CloseAction::from_label("Ask"), Ok(CloseAction::Ask));
+        assert_eq!(
+            CloseAction::from_label("Ask every time"),
+            Ok(CloseAction::Ask)
+        );
+        assert_eq!(
+            CloseAction::from_label("Minimize"),
+            Ok(CloseAction::Minimize)
+        );
+        assert_eq!(
+            CloseAction::from_label("Minimize to tray"),
+            Ok(CloseAction::Minimize)
+        );
+        assert_eq!(CloseAction::from_label("quit"), Ok(CloseAction::Quit));
+        assert_eq!(
+            CloseAction::from_label("Quit Tempest"),
+            Ok(CloseAction::Quit)
+        );
+        assert!(CloseAction::from_label("invalid").is_err());
+    }
+
+    #[test]
     fn settings_roundtrip_and_defaults() {
         let s = TempestSettings::default();
         assert_eq!(s.theme, ThemeMode::Dark);
@@ -324,6 +393,24 @@ mod tests {
         assert!(d.pass_budget);
         assert!(d.env.is_empty());
         assert!(d.extra_args.is_empty());
+        assert!(!s.start_with_windows);
+        assert!(s.attach_model_to_app);
+        assert!(!s.topbar_collapsed);
+        assert_eq!(s.proxy_port, DEFAULT_PROXY_PORT);
+    }
+
+    #[test]
+    fn resolve_proxy_port_prefers_env_and_validates() {
+        let mut s = TempestSettings::default();
+        assert_eq!(s.resolve_proxy_port(None), Ok(11434));
+        assert_eq!(s.resolve_proxy_port(Some("")), Ok(11434));
+        s.proxy_port = 11500;
+        assert_eq!(s.resolve_proxy_port(None), Ok(11500));
+        assert_eq!(s.resolve_proxy_port(Some("12345")), Ok(12345));
+        assert!(s.resolve_proxy_port(Some("0")).is_err());
+        assert!(s.resolve_proxy_port(Some("abc")).is_err());
+        s.proxy_port = 0;
+        assert!(s.resolve_proxy_port(None).is_err());
     }
 
     #[test]

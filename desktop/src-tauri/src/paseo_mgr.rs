@@ -53,33 +53,47 @@ pub fn resolve_port() -> u16 {
         .unwrap_or(DEFAULT_PASEO_PORT)
 }
 
-pub fn build_start_spec(binary: &str, port: u16) -> (String, Vec<String>, Vec<(String, String)>) {
+pub fn build_config_commands(binary: &str, port: u16) -> Vec<(String, Vec<String>)> {
+    let sets = [
+        ("daemon.listen", format!("127.0.0.1:{port}")),
+        ("features.webUi.enabled", "true".to_string()),
+    ];
+    sets.into_iter()
+        .map(|(k, v)| {
+            #[cfg(windows)]
+            if !binary.to_ascii_lowercase().ends_with(".exe") {
+                return (
+                    "cmd".into(),
+                    vec![
+                        "/C".into(),
+                        binary.into(),
+                        "daemon".into(),
+                        "config".into(),
+                        "set".into(),
+                        k.into(),
+                        v,
+                    ],
+                );
+            }
+            (
+                binary.into(),
+                vec!["daemon".into(), "config".into(), "set".into(), k.into(), v],
+            )
+        })
+        .collect()
+}
+
+pub fn build_start_spec(binary: &str, _port: u16) -> (String, Vec<String>, Vec<(String, String)>) {
     let env = vec![("PASEO_WEB_UI_ENABLED".to_string(), "true".to_string())];
     #[cfg(windows)]
     if !binary.to_ascii_lowercase().ends_with(".exe") {
         return (
             "cmd".into(),
-            vec![
-                "/C".into(),
-                binary.into(),
-                "daemon".into(),
-                "run".into(),
-                "--listen".into(),
-                format!("127.0.0.1:{port}"),
-            ],
+            vec!["/C".into(), binary.into(), "daemon".into(), "run".into()],
             env,
         );
     }
-    (
-        binary.into(),
-        vec![
-            "daemon".into(),
-            "run".into(),
-            "--listen".into(),
-            format!("127.0.0.1:{port}"),
-        ],
-        env,
-    )
+    (binary.into(), vec!["daemon".into(), "run".into()], env)
 }
 
 pub fn start_paseo() -> Result<PaseoStatus, String> {
@@ -89,6 +103,17 @@ pub fn start_paseo() -> Result<PaseoStatus, String> {
     }
     let binary = detect_paseo_binary(&["paseo"])
         .ok_or_else(|| "Install Paseo first: npm install -g @getpaseo/cli".to_string())?;
+    for (cfg_prog, cfg_args) in build_config_commands(&binary, port) {
+        let mut cfg_cmd = crate::win_proc::hidden_cmd(&cfg_prog);
+        cfg_cmd.args(&cfg_args);
+        let out = cfg_cmd
+            .output()
+            .map_err(|e| format!("Failed to configure Paseo: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("Paseo config failed: {err}"));
+        }
+    }
     let (prog, args, env) = build_start_spec(&binary, port);
     let log_dir = crate::settings::tempest_log_dir();
     let _ = std::fs::create_dir_all(&log_dir);
@@ -188,14 +213,24 @@ mod tests {
         assert_eq!(DEFAULT_PASEO_PORT, 6767);
     }
     #[test]
-    fn build_start_spec_sets_web_ui_env_and_listen_arg() {
+    fn build_start_spec_uses_daemon_run_without_removed_listen_flag() {
         let (prog, args, env) = build_start_spec("paseo", DEFAULT_PASEO_PORT);
         assert_eq!(
             env,
             vec![("PASEO_WEB_UI_ENABLED".to_string(), "true".to_string())]
         );
         assert!(args.contains(&"daemon".to_string()) && args.contains(&"run".to_string()));
-        assert!(args.windows(2).any(|w| w == ["--listen", "127.0.0.1:6767"]));
+        assert!(!args.iter().any(|a| a == "--listen"));
+        let cfgs = build_config_commands("paseo", DEFAULT_PASEO_PORT);
+        assert_eq!(cfgs.len(), 2);
+        assert!(cfgs[0]
+            .1
+            .windows(2)
+            .any(|w| w == ["daemon.listen", "127.0.0.1:6767"]));
+        assert!(cfgs[1]
+            .1
+            .windows(2)
+            .any(|w| w == ["features.webUi.enabled", "true"]));
         #[cfg(windows)]
         assert!(prog == "cmd" || prog.ends_with(".exe"));
         #[cfg(not(windows))]

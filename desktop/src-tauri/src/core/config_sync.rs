@@ -103,7 +103,7 @@ pub fn patch_pi_models_json(
                         || s.contains("localhost:11435")
                 })
                 .unwrap_or(false);
-            if !is_local_url && pname != "local" && pname != "tempest" && pname != "rustingstrata" {
+            if !is_local_url && pname != "local" && pname != "tempest" {
                 continue;
             }
             if let Some(obj) = pval.as_object_mut() {
@@ -135,6 +135,14 @@ pub fn sync_opencode(model_id: &str, context_len: u64, base_url: &str) -> SyncRe
     let path = opencode_config_path();
     let raw = match std::fs::read_to_string(&path) {
         Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return SyncReport {
+                target: "OpenCode".into(),
+                path: path.to_string_lossy().into(),
+                summary: "Not installed (skipped)".into(),
+                ok: true,
+            }
+        }
         Err(e) => {
             return SyncReport {
                 target: "OpenCode".into(),
@@ -172,6 +180,14 @@ pub fn sync_pi(model_id: &str, context_len: u64, base_url: &str) -> SyncReport {
     let path = pi_models_path();
     let raw = match std::fs::read_to_string(&path) {
         Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return SyncReport {
+                target: "pi".into(),
+                path: path.to_string_lossy().into(),
+                summary: "Not installed (skipped)".into(),
+                ok: true,
+            }
+        }
         Err(e) => {
             return SyncReport {
                 target: "pi".into(),
@@ -245,7 +261,7 @@ mod tests {
     fn patches_pi_context_window() {
         let sample = r#"{
             "providers": {
-                "rustingstrata": {
+                "custom-local": {
                     "baseUrl": "http://127.0.0.1:11434/v1",
                     "models": [
                         { "id": "qwen4-35b-a3b", "contextWindow": 131072, "maxTokens": 16384 },
@@ -263,11 +279,11 @@ mod tests {
         .unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
-            v["providers"]["rustingstrata"]["models"][1]["contextWindow"],
+            v["providers"]["custom-local"]["models"][1]["contextWindow"],
             262144
         );
         assert_eq!(
-            v["providers"]["rustingstrata"]["models"][0]["contextWindow"],
+            v["providers"]["custom-local"]["models"][0]["contextWindow"],
             131072
         );
     }

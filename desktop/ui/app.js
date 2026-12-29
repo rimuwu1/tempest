@@ -11,6 +11,8 @@ let state = null;
 let loadedModelKey = null;
 let settingsLoaded = false;
 let paseoAutoStarted = false;
+let lastSyncedPaseoTheme = null;
+let hwPresetsData = null;
 
 document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
   const tab = b.dataset.tab;
@@ -18,6 +20,7 @@ document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + tab));
   if (tab === "agents") ensurePaseo(true);
   if (tab === "memory") refreshMemory();
+  if (tab === "models") loadHardwarePresets();
 });
 
 async function refresh() {
@@ -44,28 +47,124 @@ async function refresh() {
   const frame = $("console-frame");
   const wantSrc = online && activePort
     ? `http://127.0.0.1:${activePort}/`
-    : "console/index.html";
+    : "/console/index.html";
   if (frame.getAttribute("data-src") !== wantSrc) {
-    frame.setAttribute("data-src", wantSrc);
-    frame.src = wantSrc;
+    // Replace the iframe element instead of mutating src in place: WebView2 retains
+    // the previous dead origin (e.g. :11436) for subresource fetches on src swaps.
+    const next = document.createElement("iframe");
+    next.id = "console-frame";
+    next.setAttribute("data-src", wantSrc);
+    next.addEventListener("load", () => {
+      syncFrameTheme("console-frame", document.documentElement.dataset.theme || "dark");
+    });
+    next.src = wantSrc;
+    frame.replaceWith(next);
   }
 
   if (state.settings?.theme) {
     document.documentElement.dataset.theme = state.settings.theme;
     $("theme-select").value = state.settings.theme;
+    syncConsoleTheme(state.settings.theme);
   }
-  $("idle-select").value = String((state.settings?.idle_timeout_mins ?? 5) * 60);
+  applyTopbarCollapsed(Boolean(state.settings?.topbar_collapsed));
+  syncIdleControls(state.settings?.idle_timeout_mins ?? 5, !settingsLoaded);
 
   if (!settingsLoaded && state.settings) {
     settingsLoaded = true;
-    $("close-select").value = state.settings.close_action || "Ask";
-    $("idle-settings").value = String((state.settings.idle_timeout_mins ?? 5) * 60);
+    const ca = String(state.settings.close_action || "ask").toLowerCase();
+    $("close-select").value = ca === "minimize" ? "Minimize" : ca === "quit" ? "Quit" : "Ask";
+    $("startup-toggle").checked = Boolean(state.settings.start_with_windows);
+    $("attach-model-toggle").checked = state.settings.attach_model_to_app !== false;
     if (Array.isArray(state.settings.model_dirs)) {
       $("model-dirs").value = state.settings.model_dirs.join("\n");
     }
   }
-  if (state.models) renderModels(state.models, false);
+  if (state.models) {
+    renderModels(state.models, false);
+    renderModelPickerMenu(state.models);
+  }
 }
+
+function applyTopbarCollapsed(collapsed) {
+  document.body.classList.toggle("topbar-collapsed", collapsed);
+  const btn = $("topbar-toggle");
+  if (btn) {
+    btn.textContent = collapsed ? "Expand ▾" : "Pill ▴";
+    btn.title = collapsed ? "Expand full top bar" : "Collapse to floating pill";
+    btn.setAttribute("aria-label", btn.title);
+  }
+}
+
+function renderModelPickerMenu(models) {
+  const menu = $("model-picker-menu");
+  if (!menu) return;
+  const idx = state?.selected_model_idx || 0;
+  menu.replaceChildren();
+  if (!models.length) {
+    const empty = document.createElement("div");
+    empty.style.cssText = "padding:8px 10px;color:var(--fg-3);font-size:12px";
+    empty.textContent = "No models found";
+    menu.append(empty);
+    return;
+  }
+  models.forEach((m, i) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "option");
+    b.setAttribute("aria-selected", i === idx ? "true" : "false");
+    if (i === idx) b.className = "selected";
+    const name = document.createElement("span");
+    name.textContent = m.display_name;
+    name.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+    const meta = document.createElement("span");
+    meta.className = "meta mono";
+    meta.textContent = `:${m.port}`;
+    b.append(name, meta);
+    b.onclick = async () => {
+      closeModelPickerMenu();
+      try {
+        await invoke("select_model", { index: i });
+        loadedModelKey = null;
+        await refresh();
+        if (state?.models) renderModels(state.models, true);
+      } catch (err) {
+        $("phase").textContent = `error: ${err}`;
+        $("status-dot").className = "dot error";
+      }
+    };
+    menu.append(b);
+  });
+}
+
+function closeModelPickerMenu() {
+  const menu = $("model-picker-menu");
+  const btn = $("model-picker-btn");
+  if (menu) menu.hidden = true;
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+$("model-picker-btn").onclick = e => {
+  e.stopPropagation();
+  const menu = $("model-picker-menu");
+  const open = menu.hidden;
+  menu.hidden = !open;
+  $("model-picker-btn").setAttribute("aria-expanded", String(open));
+};
+document.addEventListener("click", e => {
+  if (!e.target.closest?.(".model-picker")) closeModelPickerMenu();
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") closeModelPickerMenu();
+});
+$("topbar-toggle").onclick = async () => {
+  const next = !document.body.classList.contains("topbar-collapsed");
+  applyTopbarCollapsed(next);
+  try {
+    await invoke("save_settings", { topbar_collapsed: next });
+  } catch (err) {
+    $("phase").textContent = `error: ${err}`;
+  }
+};
 
 function renderModels(models, forceForm) {
   const idx = state?.selected_model_idx || 0;
@@ -111,20 +210,100 @@ function renderModels(models, forceForm) {
 }
 
 $("wake-btn").onclick = async () => {
+  const btn = $("wake-btn");
+  btn.disabled = true;
+  btn.textContent = "Waking…";
   $("phase").textContent = "starting…";
+  $("status-dot").className = "dot starting";
   try {
     await invoke("wake_model");
   } catch (err) {
     $("phase").textContent = `error: ${err}`;
     $("status-dot").className = "dot error";
+    btn.title = String(err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Wake";
   }
-  refresh();
+  await refresh();
 };
 $("unload-btn").onclick = async () => {
-  await invoke("unload_model");
-  refresh();
+  const btn = $("unload-btn");
+  btn.disabled = true;
+  btn.textContent = "Stopping…";
+  try {
+    await invoke("unload_model");
+  } catch (err) {
+    $("phase").textContent = `unload error: ${err}`;
+    $("status-dot").className = "dot error";
+    btn.title = String(err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Unload";
+  }
+  await refresh();
 };
-$("idle-select").onchange = e => invoke("save_settings", { idle_timeout_secs: +e.target.value });
+function syncIdleControls(mins, syncSettingsForm) {
+  const secs = String(Math.round(mins) * 60);
+  const presets = new Set(["0", "300", "900", "1800"]);
+  const isPreset = presets.has(secs);
+  const topSel = $("idle-select");
+  const topCust = $("idle-custom-top");
+  if (document.activeElement !== topCust) {
+    topSel.value = isPreset ? secs : "custom";
+    topCust.hidden = isPreset;
+    if (!isPreset) topCust.value = String(mins);
+  }
+  if (syncSettingsForm) {
+    const sSel = $("idle-settings");
+    const sCust = $("idle-custom-settings");
+    sSel.value = isPreset ? secs : "custom";
+    sCust.hidden = isPreset;
+    if (!isPreset) sCust.value = String(mins);
+  }
+}
+
+function parseCustomIdleMins(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  const mins = Number(raw.trim());
+  if (!Number.isFinite(mins) || !Number.isInteger(mins) || mins < 0 || mins > 1440) return null;
+  return mins;
+}
+
+$("idle-select").onchange = async e => {
+  const cust = $("idle-custom-top");
+  if (e.target.value === "custom") {
+    cust.hidden = false;
+    if (!cust.value) cust.value = String(state?.settings?.idle_timeout_mins ?? 5);
+    cust.focus();
+    cust.select();
+    return;
+  }
+  cust.hidden = true;
+  await invoke("save_settings", { idle_timeout_secs: +e.target.value });
+  await refresh();
+};
+$("idle-custom-top").onchange = async e => {
+  const mins = parseCustomIdleMins(e.target.value);
+  if (mins === null) {
+    $("phase").textContent = "Invalid idle timeout: enter whole minutes 0-1440";
+    $("status-dot").className = "dot error";
+    return;
+  }
+  e.target.value = String(mins);
+  await invoke("save_settings", { idle_timeout_secs: mins * 60 });
+  await refresh();
+};
+$("idle-settings").onchange = e => {
+  const cust = $("idle-custom-settings");
+  if (e.target.value === "custom") {
+    cust.hidden = false;
+    if (!cust.value) cust.value = String(state?.settings?.idle_timeout_mins ?? 5);
+    cust.focus();
+  } else {
+    cust.hidden = true;
+  }
+};
 
 $("save-defaults").onclick = async () => {
   let env;
@@ -149,6 +328,131 @@ $("save-defaults").onclick = async () => {
   } catch (err) {
     $("defaults-msg").textContent = `Save failed: ${err}`;
   }
+};
+
+async function loadHardwarePresets() {
+  if (hwPresetsData) {
+    updatePresetButtons();
+    return hwPresetsData;
+  }
+  try {
+    hwPresetsData = await invoke("get_hardware_presets");
+    const det = hwPresetsData?.detected;
+    if (det && det.vram_gib > 0 && det.matched_preset_id) {
+      $("preset-note").textContent = `Detected: ${det.gpu_name} (${det.vram_gib} GB VRAM / ${det.ram_gib} GB RAM). Pick VRAM & RAM size, then context level.`;
+    } else if (det) {
+      $("preset-note").textContent = `Could not detect GPU VRAM (${det.gpu_name}). Select VRAM and RAM manually below.`;
+    }
+    updatePresetButtons();
+  } catch (err) {
+    $("preset-note").textContent = `Could not detect hardware presets: ${err}`;
+  }
+  return hwPresetsData;
+}
+
+function findPresetForVram(vramChoice, ramChoice) {
+  const presets = hwPresetsData?.presets || [];
+  if (!presets.length) return null;
+  const det = hwPresetsData?.detected;
+  if (vramChoice === "auto" && (!ramChoice || ramChoice === "auto")) {
+    if (!det?.matched_preset_id) return null;
+    return presets.find(p => p.id === det.matched_preset_id) || null;
+  }
+  const v = vramChoice === "auto" ? det?.vram_gib : Number(vramChoice);
+  const r = (!ramChoice || ramChoice === "auto") ? det?.ram_gib : Number(ramChoice);
+  if (!v || !r) return null;
+  // Strict VRAM+RAM-tier match only. 64 GB+ uses the 32 GB tier preset (no 64 GB presets exist).
+  const ramTier = r >= 24 ? 32 : 16;
+  return presets.find(p => p.vram_gib === v && p.ram_gib === ramTier) || null;
+}
+
+function ctxLabelFromTokens(tokens) {
+  if (tokens >= 524288) return "512K";
+  if (tokens >= 262144) return "256K";
+  if (tokens >= 131072) return "128K";
+  return "64K";
+}
+
+function updatePresetButtons() {
+  const preset = findPresetForVram($("preset-vram").value, $("preset-ram").value);
+  if (!preset) return;
+  const recCtx = ctxLabelFromTokens(preset.recommended_ctx);
+  const currentCtx = $("f-ctx").value.trim().toUpperCase();
+  document.querySelectorAll("#preset-ctx-group button").forEach(b => {
+    const c = b.dataset.ctx;
+    b.classList.toggle("recommended", c === recCtx);
+    b.classList.toggle("active", c === currentCtx);
+    b.title = c === recCtx ? `Recommended for ${preset.vram_gib} GB VRAM / ${preset.ram_gib} GB RAM` : `Apply ${c} recipe for ${preset.vram_gib} GB VRAM / ${preset.ram_gib} GB RAM`;
+  });
+}
+
+function stripKvDiskFlags(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--kv-disk" || args[i] === "--kv-resident") {
+      if (args[i + 1] && !args[i + 1].startsWith("--")) i++;
+      continue;
+    }
+    out.push(args[i]);
+  }
+  return out;
+}
+
+function applyPreset(vramChoice, ramChoice, ctxChoice) {
+  const preset = findPresetForVram(vramChoice, ramChoice);
+  if (!preset) {
+    $("preset-note").textContent = "No matching preset — select VRAM and RAM manually.";
+    return;
+  }
+  const ctx = ctxChoice || ctxLabelFromTokens(preset.recommended_ctx);
+  const selModel = (state?.models || [])[state?.selected_model_idx || 0];
+  const isGlimmer = String(selModel?.id || "").toLowerCase().includes("glimmer");
+
+  const existingArgs = $("f-extra-args").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  let extraArgs = stripKvDiskFlags(existingArgs);
+  let kv = preset.kv_format;
+  let spec = isGlimmer ? preset.spec_glimmer : preset.spec_qwen;
+
+  if (ctx === "512K") {
+    kv = preset.vram_gib >= 24 ? "nvfp4" : "q4_0";
+    spec = isGlimmer ? Math.min(preset.spec_glimmer, 16) : Math.min(preset.spec_qwen, 8);
+    if (preset.vram_gib < 24) {
+      extraArgs.push("--kv-disk", "auto", "--kv-resident", "auto");
+    }
+  }
+
+  $("f-ctx").value = ctx;
+  $("f-kv").value = kv;
+  $("f-budget").value = String(preset.resident_budget_gib);
+  $("f-vision").value = preset.vision_mode;
+  $("f-spec").value = String(spec);
+  $("f-pass-budget").checked = !isGlimmer;
+  $("f-extra-args").value = extraArgs.join("\n");
+  $("preset-note").textContent = `${preset.label} · ${ctx} (${kv}, budget ${preset.resident_budget_gib} GiB, spec ${spec}) — Unsaved, click Save Default to persist.`;
+  $("defaults-msg").textContent = "Preset applied (unsaved)";
+  updatePresetButtons();
+}
+
+function onHardwarePresetSelectChange() {
+  updatePresetButtons();
+  const preset = findPresetForVram($("preset-vram").value, $("preset-ram").value);
+  if (preset) {
+    $("preset-note").textContent = `${preset.label} · Recommended: ${ctxLabelFromTokens(preset.recommended_ctx)}. ${preset.notes}`;
+  }
+}
+$("preset-vram").onchange = onHardwarePresetSelectChange;
+$("preset-ram").onchange = onHardwarePresetSelectChange;
+document.querySelectorAll("#preset-ctx-group button").forEach(b => {
+  b.onclick = async () => {
+    await loadHardwarePresets();
+    applyPreset($("preset-vram").value, $("preset-ram").value, b.dataset.ctx);
+  };
+});
+$("preset-auto-btn").onclick = async () => {
+  await loadHardwarePresets();
+  $("preset-vram").value = "auto";
+  $("preset-ram").value = "auto";
+  applyPreset("auto", "auto", null);
 };
 
 async function refreshMemory() {
@@ -197,11 +501,13 @@ $("memory-close").onclick = async () => {
 };
 
 async function ensurePaseo(autoStart) {
+  const barEl = document.querySelector("#tab-agents .paseo-bar");
   const stEl = $("paseo-status");
   const btn = $("paseo-action");
   const frame = $("paseo-frame");
   const install = $("paseo-install");
   stEl.classList.remove("err");
+  barEl?.classList.add("has-issue");
   let p;
   try {
     p = await invoke("get_paseo_status");
@@ -236,6 +542,7 @@ async function ensurePaseo(autoStart) {
     btn.disabled = false;
   }
   if (p.running) {
+    barEl?.classList.remove("has-issue");
     stEl.textContent = `Paseo running at ${p.web_url}`;
     if (frame.getAttribute("data-src") !== p.web_url) {
       frame.setAttribute("data-src", p.web_url);
@@ -261,18 +568,107 @@ async function ensurePaseo(autoStart) {
   }
 }
 
-$("theme-select").onchange = e => {
+function syncFrameTheme(id, theme) {
+  const f = $(id);
+  if (!f) return;
+  try {
+    f.contentWindow?.postMessage({ type: "tempest-theme", theme }, "*");
+  } catch (err) {
+    console.error("Failed to sync frame theme:", err);
+  }
+}
+function syncConsoleTheme(theme) {
+  syncFrameTheme("console-frame", theme);
+  const paseoFrame = $("paseo-frame");
+  if (paseoFrame && !paseoFrame.hidden && theme !== lastSyncedPaseoTheme) {
+    lastSyncedPaseoTheme = theme;
+    syncFrameTheme("paseo-frame", theme);
+  }
+}
+$("console-frame").addEventListener("load", () => {
+  syncFrameTheme("console-frame", document.documentElement.dataset.theme || "dark");
+});
+$("paseo-frame").addEventListener("load", () => { const t = document.documentElement.dataset.theme || "dark"; lastSyncedPaseoTheme = t; syncFrameTheme("paseo-frame", t); });
+window.addEventListener("message", e => {
+  if (e.source !== $("paseo-frame")?.contentWindow && e.source !== $("console-frame")?.contentWindow) return;
+  if (!e.data || typeof e.data !== "object") return;
+  if (e.data.type === "tempest-open-external" && typeof e.data.url === "string") {
+    invoke("open_external_url", { url: e.data.url }).catch(err => {
+      const stEl = $("paseo-status");
+      if (stEl) {
+        stEl.textContent = `Open link failed: ${err}`;
+        stEl.classList.add("err");
+      }
+    });
+  }
+});
+$("theme-select").onchange = async e => {
+  const prev = document.documentElement.dataset.theme || "dark";
   document.documentElement.dataset.theme = e.target.value;
-  invoke("save_settings", { theme: e.target.value });
+  syncConsoleTheme(e.target.value);
+  try {
+    await invoke("save_settings", { theme: e.target.value });
+    $("settings-msg").textContent = "Saved";
+  } catch (err) {
+    document.documentElement.dataset.theme = prev;
+    e.target.value = prev;
+    syncConsoleTheme(prev);
+    $("settings-msg").textContent = `Failed: ${err}`;
+  }
+};
+$("close-select").onchange = async e => {
+  try {
+    await invoke("save_settings", { close_action: e.target.value });
+    $("settings-msg").textContent = "Saved";
+    await refresh();
+  } catch (err) {
+    $("settings-msg").textContent = `Failed: ${err}`;
+  }
+};
+$("startup-toggle").onchange = async e => {
+  const want = e.target.checked;
+  try {
+    await invoke("save_settings", { start_with_windows: want });
+    $("settings-msg").textContent = "Saved";
+    await refresh();
+  } catch (err) {
+    e.target.checked = !want;
+    $("settings-msg").textContent = `Failed: ${err}`;
+  }
+};
+$("attach-model-toggle").onchange = async e => {
+  const want = e.target.checked;
+  try {
+    await invoke("save_settings", { attach_model_to_app: want });
+    $("settings-msg").textContent = "Saved";
+    await refresh();
+  } catch (err) {
+    e.target.checked = !want;
+    $("settings-msg").textContent = `Failed: ${err}`;
+  }
 };
 $("save-settings").onclick = async () => {
   try {
+    let idleSecs;
+    if ($("idle-settings").value === "custom") {
+      const mins = parseCustomIdleMins($("idle-custom-settings").value);
+      if (mins === null) {
+        $("settings-msg").textContent = "Invalid idle timeout: enter whole minutes 0-1440";
+        return;
+      }
+      idleSecs = mins * 60;
+    } else {
+      idleSecs = +$("idle-settings").value;
+    }
     await invoke("save_settings", {
       close_action: $("close-select").value,
-      idle_timeout_secs: +$("idle-settings").value,
+      idle_timeout_secs: idleSecs,
+      start_with_windows: $("startup-toggle").checked,
+      attach_model_to_app: $("attach-model-toggle").checked,
       model_dirs: $("model-dirs").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
     });
     $("settings-msg").textContent = "Saved";
+    await refresh();
   } catch (err) {
     $("settings-msg").textContent = `Failed: ${err}`;
   }
@@ -282,6 +678,14 @@ $("rescan-btn").onclick = async () => {
   loadedModelKey = null;
   refresh();
 };
+const getCurrentWin = () => window.__TAURI__?.window?.getCurrentWindow?.();
+$("win-min")?.addEventListener("click", () => getCurrentWin()?.minimize());
+$("win-max")?.addEventListener("click", () => getCurrentWin()?.toggleMaximize());
+$("win-close")?.addEventListener("click", () => getCurrentWin()?.close());
+$("titlebar")?.addEventListener("dblclick", e => {
+  if (!e.target.closest?.("button")) getCurrentWin()?.toggleMaximize();
+});
+
 $("modal-cancel").onclick = () => $("close-modal").classList.remove("open");
 $("modal-tray").onclick = async () => {
   if ($("dont-ask").checked) await invoke("save_settings", { close_action: "Minimize" });
@@ -292,7 +696,9 @@ $("modal-quit").onclick = async () => {
   if ($("dont-ask").checked) await invoke("save_settings", { close_action: "Quit" });
   await invoke("quit_app");
 };
-listen("tempest-close-requested", () => $("close-modal").classList.add("open"));
+if (listen) {
+  listen("tempest-close-requested", () => $("close-modal").classList.add("open"));
+}
 let pollTimer = null;
 function startPolling() {
   if (pollTimer !== null) return;

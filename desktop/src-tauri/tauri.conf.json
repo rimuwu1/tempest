@@ -5,7 +5,7 @@
   "build": { "frontendDist": "../ui" },
   "app": {
     "withGlobalTauri": true,
-    "windows": [{ "label": "tempest", "title": "Tempest", "width": 1280, "height": 820 }],
+    "windows": [{ "label": "tempest", "title": "Tempest", "width": 1280, "height": 820, "decorations": false, "create": false }],
     "security": { "csp": null }
   },
   "bundle": { "icon": ["icons/tempest.ico"] }

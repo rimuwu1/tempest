@@ -6,14 +6,36 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header>
-  <svg width="20" height="20" viewBox="0 0 24 24" aria-label="Tempest">
+<div id="titlebar" data-tauri-drag-region>
+  <div class="tb-left" data-tauri-drag-region>
+    <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+      <polygon points="12,2 21,12 12,22 3,12" fill="#38BDF8"/>
+      <circle cx="12" cy="12" r="4" fill="#080B10"/>
+      <circle cx="12" cy="12" r="2" fill="#38BDF8"/>
+    </svg>
+    <span class="tb-title" data-tauri-drag-region>Tempest</span>
+  </div>
+  <div class="tb-controls">
+    <button id="win-min" type="button" title="Minimize" aria-label="Minimize">─</button>
+    <button id="win-max" type="button" title="Maximize" aria-label="Maximize">□</button>
+    <button id="win-close" type="button" title="Close" aria-label="Close">×</button>
+  </div>
+</div>
+<div id="topbar-hotspot" aria-hidden="true"><span></span></div>
+<header id="topbar">
+  <svg class="brand-mark" width="20" height="20" viewBox="0 0 24 24" aria-label="Tempest">
     <polygon points="12,2 21,12 12,22 3,12" fill="#38BDF8"/>
     <circle cx="12" cy="12" r="4" fill="#080B10"/>
     <circle cx="12" cy="12" r="2" fill="#38BDF8"/>
   </svg>
-  <span id="status-dot" class="dot"></span>
-  <strong id="model-name">—</strong>
+  <div class="model-picker">
+    <button id="model-picker-btn" type="button" aria-haspopup="listbox" aria-expanded="false">
+      <span id="status-dot" class="dot"></span>
+      <strong id="model-name">—</strong>
+      <span class="chev" aria-hidden="true">▾</span>
+    </button>
+    <div id="model-picker-menu" role="listbox" hidden></div>
+  </div>
   <span id="phase" class="mono"></span>
   <nav id="tabs">
     <button data-tab="console" class="active">Console</button>
@@ -23,20 +45,23 @@
     <button data-tab="settings">Settings</button>
   </nav>
   <span class="spacer"></span>
-  <label>Idle
+  <label class="idle-ctl">Idle
     <select id="idle-select">
       <option value="0">Off</option>
       <option value="300" selected>5m</option>
       <option value="900">15m</option>
       <option value="1800">30m</option>
+      <option value="custom">Custom…</option>
     </select>
+    <input id="idle-custom-top" type="number" min="0" max="1440" placeholder="m" hidden>
   </label>
   <button id="wake-btn" class="primary">Wake</button>
   <button id="unload-btn" class="danger">Unload</button>
+  <button id="topbar-toggle" type="button" title="Collapse to floating pill" aria-label="Collapse to floating pill">Pill ▴</button>
 </header>
 <main>
   <section id="tab-console" class="tab active">
-    <iframe id="console-frame" src="console/index.html" data-src="console/index.html"></iframe>
+    <iframe id="console-frame" src="/console/index.html" data-src="/console/index.html"></iframe>
   </section>
   <section id="tab-agents" class="tab">
     <div class="paseo-bar">
@@ -53,16 +78,70 @@
       <div id="model-list"></div>
     </div>
     <div class="card">
-      <h2>Recipe Defaults (JSON)</h2>
+      <h2>Recipe Defaults</h2>
+      <div class="preset-bar">
+        <div class="preset-group">
+          <span class="preset-label mono">VRAM</span>
+          <select id="preset-vram">
+            <option value="auto">Auto (Detected)</option>
+            <option value="8">8 GB</option>
+            <option value="12">12 GB</option>
+            <option value="16">16 GB</option>
+            <option value="24">24 GB+</option>
+          </select>
+        </div>
+        <div class="preset-group">
+          <span class="preset-label mono">RAM</span>
+          <select id="preset-ram">
+            <option value="auto">Auto (Detected)</option>
+            <option value="16">16 GB</option>
+            <option value="32">32 GB</option>
+            <option value="64">64 GB+</option>
+          </select>
+        </div>
+        <div class="preset-group" id="preset-ctx-group">
+          <span class="preset-label mono">Context</span>
+          <button type="button" data-ctx="64K">64K</button>
+          <button type="button" data-ctx="128K">128K</button>
+          <button type="button" data-ctx="256K">256K</button>
+          <button type="button" data-ctx="512K">512K</button>
+        </div>
+        <button type="button" id="preset-auto-btn" class="primary">Auto Preset</button>
+      </div>
+      <p id="preset-note" class="preset-note mono">Select a VRAM size, then pick a context level. One-click Auto never overwrites saved defaults.</p>
       <div id="recipe-form" class="grid-form">
-        <label>Context <input id="f-ctx" placeholder="256K"></label>
-        <label>KV Cache <input id="f-kv" placeholder="nvfp4"></label>
-        <label>Budget (GiB) <input id="f-budget" placeholder="10"></label>
-        <label>Vision <input id="f-vision" placeholder="dynamic"></label>
-        <label>Spec Tokens <input id="f-spec" type="number"></label>
-        <label class="row"><input id="f-pass-budget" type="checkbox"> Pass --resident-budget-gib</label>
-        <label class="full">Environment (JSON) <textarea id="f-env" rows="4"></textarea></label>
-        <label class="full">Extra Args (one per line) <textarea id="f-extra-args" rows="3"></textarea></label>
+        <label>
+          <span class="lbl-row">Context <span class="tip" tabindex="0" data-tip="How much conversation, code, and files the model can remember at once (128K ≈ 95K words, 256K ≈ 190K words, 512K ≈ 380K words). Higher uses more memory.">?</span></span>
+          <input id="f-ctx" placeholder="256K">
+        </label>
+        <label>
+          <span class="lbl-row">KV Cache <span class="tip" tabindex="0" data-tip="How conversation memory is compressed. nvfp4 is fastest & best at 256K on 16 GB. q4_0 compresses tighter so 512K fits on 16 GB. int8 is highest quality (best for 24 GB+).">?</span></span>
+          <input id="f-kv" placeholder="nvfp4">
+        </label>
+        <label>
+          <span class="lbl-row">Budget (GiB) <span class="tip" tabindex="0" data-tip="How much GPU VRAM the model reserves for active experts. Higher = faster replies; too high = Windows spills to slow RAM/SSD. Leave at preset unless other GPU apps are open.">?</span></span>
+          <input id="f-budget" placeholder="10">
+        </label>
+        <label>
+          <span class="lbl-row">Vision <span class="tip" tabindex="0" data-tip="Where image understanding runs. dynamic loads onto GPU only when you send an image (fast). cpu saves GPU VRAM on 8–12 GB cards at the cost of slower image reading.">?</span></span>
+          <input id="f-vision" placeholder="dynamic">
+        </label>
+        <label>
+          <span class="lbl-row">Spec Tokens <span class="tip" tabindex="0" data-tip="How many words the engine guesses ahead per step. Higher speeds up predictable output (code/JSON) but wastes work if guesses miss. 8 is the sweet spot for Qwen4; 16 for Glimmer.">?</span></span>
+          <input id="f-spec" type="number">
+        </label>
+        <label class="row">
+          <input id="f-pass-budget" type="checkbox">
+          <span class="lbl-row">Pass --resident-budget-gib <span class="tip" tabindex="0" data-tip="Sends the Budget value above to the engine. Keep ON for Qwen4 (expert cache sizing); keep OFF for Glimmer (dense model, sizes VRAM automatically).">?</span></span>
+        </label>
+        <label class="full">
+          <span class="lbl-row">Environment (JSON) <span class="tip" tabindex="0" data-tip="Advanced engine switches passed on startup (like BASALT_KRATER_MOE for RDNA 4 MoE fast paths). Leave as-is unless testing a specific flag.">?</span></span>
+          <textarea id="f-env" rows="4"></textarea>
+        </label>
+        <label class="full">
+          <span class="lbl-row">Extra Args (one per line) <span class="tip" tabindex="0" data-tip="Extra command-line flags appended to the engine launch command, one per line. 512K mode automatically adds --kv-disk auto and --kv-resident auto here.">?</span></span>
+          <textarea id="f-extra-args" rows="3"></textarea>
+        </label>
       </div>
       <div class="actions">
         <button id="save-defaults" class="primary">Save Default</button>
@@ -110,8 +189,12 @@
             <option value="300">5m</option>
             <option value="900">15m</option>
             <option value="1800">30m</option>
+            <option value="custom">Custom…</option>
           </select>
+          <input id="idle-custom-settings" type="number" min="0" max="1440" placeholder="Minutes (0 = Off)" hidden>
         </label>
+        <label class="row"><input id="startup-toggle" type="checkbox"> Start with Windows</label>
+        <label class="row"><input id="attach-model-toggle" type="checkbox"> Close local model with Tempest (even on force-kill)</label>
         <label class="full">Model Directories (one per line)
           <textarea id="model-dirs" rows="3"></textarea>
         </label>
