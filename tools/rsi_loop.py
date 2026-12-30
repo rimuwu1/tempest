@@ -83,14 +83,19 @@ TSV_HEADER = [
     "summary",
 ]
 
+# Swift-Qwen4 has no "medium" template (server returns HTTP 400); reject it via argparse choices.
+VALID_REASONING_EFFORTS = ("high", "low", "xhigh", "none")
+MAX_CONSECUTIVE_PARSE_FAILS = 5
+
 SYSTEM_PROMPT = (
     "You are an expert AMD RDNA4 (gfx1201, Wave32) HIP kernel optimization engineer. "
     "You optimize a single self-contained HIP `.cu` file while preserving exact numerical "
     "semantics, API signatures, and thread-safety invariants. "
-    "Always respond with:\n"
+    "Do NOT rewrite the entire file. Always respond with:\n"
     "1. One line: `SUMMARY: <concise description of the single optimization>`\n"
-    "2. One complete fenced code block (` ```cpp ` ... ` ``` `) containing the ENTIRE "
-    "replacement content for the target file (no ellipses, no omitted code, no other files)."
+    "2. Either one or more compact SEARCH/REPLACE blocks:\n"
+    "<<<SEARCH\n<exact existing lines>\n===\n<replacement lines>\n>>>REPLACE\n"
+    "OR one standard unified diff fenced block (` ```diff ` ... ` ``` `) targeting only that file."
 )
 
 
@@ -225,15 +230,92 @@ def port_is_open(host: str, port: int, timeout: float = 0.5) -> bool:
 
 
 def parse_endpoint_host_port(endpoint: str) -> tuple[str, int]:
-    m = re.match(r"^https?://([^/:]+):(\d+)", endpoint)
+    m = re.match(r"^(https?)://([^/:]+):(\d+)", endpoint)
     if not m:
         raise ValueError(f"Cannot parse host:port from endpoint: {endpoint}")
-    return m.group(1), int(m.group(2))
+    return m.group(2), int(m.group(3))
 
 
-def http_get_json(url: str, timeout: float = 5.0) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+def parse_endpoint_base_url(endpoint: str) -> str:
+    m = re.match(r"^(https?://[^/:]+:\d+)", endpoint)
+    if not m:
+        raise ValueError(f"Cannot parse base URL from endpoint: {endpoint}")
+    return m.group(1)
+
+
+def http_get_status_json(url: str, timeout: float = 5.0) -> tuple[int, Any]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            try:
+                return int(resp.status), json.loads(raw)
+            except json.JSONDecodeError:
+                return int(resp.status), None
+    except urllib.error.HTTPError as exc:
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        try:
+            body = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            body = None
+        return int(exc.code), body
+
+
+def probe_server_ready(
+    endpoint: str,
+    use_health: bool = True,
+    timeout: float = 3.0,
+    get_fn: Any = http_get_status_json,
+) -> tuple[bool, bool, str]:
+    """Check whether Tempest HTTP server is ready.
+
+    Returns (ready, next_use_health, detail). Falls back to `<endpoint>/models`
+    if `/health` returns HTTP 404 so readiness polling never hangs.
+    """
+    if use_health:
+        base_url = parse_endpoint_base_url(endpoint)
+        health_url = f"{base_url}/health"
+        try:
+            status, body = get_fn(health_url, timeout=timeout)
+        except Exception as exc:
+            return False, True, f"/health error: {exc}"
+        if status == 404:
+            return False, False, "/health returned 404; falling back to /models"
+        if status == 200:
+            if isinstance(body, dict):
+                if body.get("loading") is True:
+                    return False, True, "/health 200 but loading=true"
+                if "loaded" in body and body.get("loaded") is not True:
+                    return False, True, "/health 200 but loaded!=true"
+            return True, True, "/health 200 ready"
+        return False, True, f"/health returned HTTP {status}"
+
+    models_url = f"{endpoint.rstrip('/')}/models"
+    try:
+        status, _ = get_fn(models_url, timeout=timeout)
+    except Exception as exc:
+        return False, False, f"/models error: {exc}"
+    if status == 200:
+        return True, False, "/models 200 ready"
+    return False, False, f"/models returned HTTP {status}"
+
+
+class ParseFailBreaker:
+    """Circuit breaker that trips after `limit` consecutive PARSE_FAIL outcomes."""
+
+    def __init__(self, limit: int = MAX_CONSECUTIVE_PARSE_FAILS):
+        self.limit = max(1, int(limit))
+        self.consecutive = 0
+
+    def record(self, status: str) -> bool:
+        if status == "PARSE_FAIL":
+            self.consecutive += 1
+        else:
+            self.consecutive = 0
+        return self.consecutive >= self.limit
 
 
 class ServerManager:
@@ -295,6 +377,8 @@ class ServerManager:
         )
         deadline = time.monotonic() + self.args.server_start_timeout
         loaded = False
+        use_health = True
+        logged_404 = False
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 rc = self.proc.returncode
@@ -306,11 +390,15 @@ class ServerManager:
             if "weights  loaded" in txt:
                 loaded = True
                 if port_is_open(self.host, self.port):
-                    try:
-                        http_get_json(f"{self.args.endpoint.rstrip('/')}/models", timeout=3.0)
+                    ready, use_health, detail = probe_server_ready(
+                        self.args.endpoint, use_health=use_health, timeout=3.0
+                    )
+                    if not use_health and not logged_404:
+                        log(f"readiness probe: {detail}")
+                        logged_404 = True
+                    if ready:
+                        log(f"readiness probe: {detail}")
                         break
-                    except Exception:
-                        pass
             time.sleep(1.5)
         else:
             self.stop()
@@ -437,9 +525,17 @@ Optimization Rules:
 - Do NOT break `single_in_place` semantics or the `g_gdn_key_done` atomic counter reset when `vr = h_v / h_k > 1`.
 - Promising ideas to consider: lowering VGPRs below a 24-VGPR occupancy step (146 -> 120 or 144), eliminating redundant `__syncthreads()`, caching `sm.kn[t]` / `sm.qn[t]` in registers across loops, avoiding unnecessary `red_kv`/`red_o` LDS traffic using Wave32 `__shfl_xor_sync` or vectorized `float4` state load/store, hoisting loop-invariant math, reducing divergence in conv1d/L2 norm, or tuning `__launch_bounds__` / unroll pragmas.
 
-Output format (strict):
+Output format (strict — do NOT rewrite the entire file):
 1. First line: `SUMMARY: <short 1-line description of your change>`
-2. Then ONE fenced C++ code block (` ```cpp ` ... ` ``` `) containing the ENTIRE replacement file for `{target_rel}`. No other text or code blocks.
+2. Then emit ONE of:
+   - Compact SEARCH/REPLACE block(s) (preferred):
+     <<<SEARCH
+     <exact existing lines from {target_rel}>
+     ===
+     <replacement lines>
+     >>>REPLACE
+   - OR one standard unified diff fenced block (` ```diff ` ... ` ``` `) targeting only `{target_rel}` with `--- a/{target_rel}` and `+++ b/{target_rel}`.
+No full-file rewrite, no other files, no extra commentary.
 
 Current `{target_rel}`:
 ```cpp
@@ -455,6 +551,10 @@ def call_llm(
     max_tokens: int,
     reasoning_effort: str,
     timeout_sec: int,
+    max_503_retries: int = 2,
+    backoff_base_sec: float = 5.0,
+    backoff_mult: float = 3.0,
+    sleep_fn: Any = time.sleep,
 ) -> tuple[bool, str, str, dict[str, Any]]:
     payload: dict[str, Any] = {
         "model": model,
@@ -469,17 +569,50 @@ def call_llm(
     if reasoning_effort and reasoning_effort != "default":
         payload["reasoning_effort"] = reasoning_effort
     url = f"{endpoint.rstrip('/')}/chat/completions"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
+    body_bytes = json.dumps(payload).encode("utf-8")
+    total_attempts = 1 + max(0, int(max_503_retries))
     t0 = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            obj = json.loads(resp.read().decode("utf-8", "replace"))
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
-        return False, "", f"LLM request failed after {time.perf_counter()-t0:.1f}s: {exc}", {}
+    obj: Any = None
+    attempt = 0
+
+    for attempt in range(1, total_attempts + 1):
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                obj = json.loads(resp.read().decode("utf-8", "replace"))
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 503 and attempt < total_attempts:
+                delay = backoff_base_sec * (backoff_mult ** (attempt - 1))
+                log(
+                    f"LLM returned HTTP 503 (attempt {attempt}/{total_attempts}); "
+                    f"retrying in {delay:.1f}s"
+                )
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                sleep_fn(delay)
+                continue
+            return (
+                False,
+                "",
+                f"LLM request failed after {time.perf_counter()-t0:.1f}s "
+                f"(attempt {attempt}/{total_attempts}): {exc}",
+                {},
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return (
+                False,
+                "",
+                f"LLM request failed after {time.perf_counter()-t0:.1f}s: {exc}",
+                {},
+            )
+
     elapsed = time.perf_counter() - t0
     choices = obj.get("choices") or []
     if not choices:
@@ -491,6 +624,7 @@ def call_llm(
     usage = obj.get("usage") or {}
     meta = {
         "elapsed_s": round(elapsed, 2),
+        "attempts": attempt,
         "finish_reason": finish,
         "prompt_tokens": usage.get("prompt_tokens", 0),
         "completion_tokens": usage.get("completion_tokens", 0),
@@ -500,56 +634,267 @@ def call_llm(
     return True, content, "", meta
 
 
+def _normalize_patch_path(raw: str) -> str:
+    path = raw.split("\t", 1)[0].strip().strip('"')
+    path = path.replace("\\", "/")
+    if path.startswith("./"):
+        path = path[2:]
+    if path.startswith("a/") or path.startswith("b/"):
+        path = path[2:]
+    return path
+
+
+def _strip_outer_fence(text: str) -> list[str]:
+    lines = text.replace("\r\n", "\n").splitlines()
+    return [ln for ln in lines if not re.match(r"^\s*```", ln)]
+
+
+def _apply_search_replace(content: str, current_src: str, target_rel: str) -> tuple[bool, str]:
+    target_norm = _normalize_patch_path(target_rel)
+    lines = _strip_outer_fence(content)
+    blocks: list[tuple[list[str], list[str]]] = []
+    state = "outside"
+    cur_search: list[str] = []
+    cur_replace: list[str] = []
+
+    for ln in lines:
+        stripped = ln.strip()
+        if state == "outside":
+            if stripped == "<<<SEARCH":
+                state = "search"
+                cur_search = []
+                cur_replace = []
+            elif stripped == ">>>REPLACE":
+                return False, "stray >>>REPLACE without matching <<<SEARCH"
+            else:
+                # Reject any file header outside blocks that points at a non-target file.
+                m_file = re.match(r"^(?:FILE|PATH):\s*(\S+)", stripped, re.IGNORECASE)
+                if m_file:
+                    p = _normalize_patch_path(m_file.group(1))
+                    if p != target_norm:
+                        return False, f"SEARCH/REPLACE targets disallowed file: {p}"
+                m_hdr = re.match(r"^(?:---|\+\+\+)\s+(\S+)", stripped)
+                if m_hdr:
+                    p = _normalize_patch_path(m_hdr.group(1))
+                    if p != target_norm:
+                        return False, f"patch header targets disallowed file: {p}"
+                m_git = re.match(r"^diff --git\s+(\S+)\s+(\S+)", stripped)
+                if m_git:
+                    for raw_p in (m_git.group(1), m_git.group(2)):
+                        p = _normalize_patch_path(raw_p)
+                        if p != target_norm:
+                            return False, f"diff header targets disallowed file: {p}"
+        elif state == "search":
+            if stripped == "===":
+                state = "replace"
+            elif stripped in ("<<<SEARCH", ">>>REPLACE"):
+                return False, f"malformed SEARCH/REPLACE block: unexpected {stripped}"
+            else:
+                cur_search.append(ln)
+        elif state == "replace":
+            if stripped == ">>>REPLACE":
+                if not cur_search:
+                    return False, "empty SEARCH block is not allowed"
+                blocks.append((cur_search, cur_replace))
+                state = "outside"
+            elif stripped in ("<<<SEARCH", "==="):
+                return False, f"malformed SEARCH/REPLACE block: unexpected {stripped}"
+            else:
+                cur_replace.append(ln)
+
+    if state != "outside":
+        return False, "unclosed <<<SEARCH block (missing === or >>>REPLACE)"
+    if not blocks:
+        return False, "no SEARCH/REPLACE blocks found"
+
+    src_lf = current_src.replace("\r\n", "\n")
+    had_trailing_nl = src_lf.endswith("\n")
+    working = src_lf.splitlines()
+
+    for idx, (search_lines, replace_lines) in enumerate(blocks, 1):
+        n = len(search_lines)
+        matches = [
+            i for i in range(len(working) - n + 1)
+            if working[i : i + n] == search_lines
+        ]
+        if len(matches) == 0:
+            return False, f"SEARCH block #{idx} did not match target file"
+        if len(matches) > 1:
+            return False, f"SEARCH block #{idx} is ambiguous ({len(matches)} matches)"
+        pos = matches[0]
+        working[pos : pos + n] = replace_lines
+
+    result = "\n".join(working) + ("\n" if had_trailing_nl and working else "")
+    return True, result
+
+
+def _apply_unified_diff(diff_txt: str, current_src: str, target_rel: str) -> tuple[bool, str]:
+    target_norm = _normalize_patch_path(target_rel)
+    lines = diff_txt.replace("\r\n", "\n").splitlines()
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+    saw_header = False
+    hunks: list[tuple[int, int, int, int, list[str]]] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        m_git = re.match(r"^diff --git\s+(\S+)\s+(\S+)", ln)
+        if m_git:
+            for raw_p in (m_git.group(1), m_git.group(2)):
+                p = _normalize_patch_path(raw_p)
+                if p != target_norm:
+                    return False, f"diff touches disallowed file: {p}"
+            saw_header = True
+            i += 1
+            continue
+        if ln.startswith("--- ") or ln.startswith("+++ "):
+            raw_p = ln[4:]
+            p = _normalize_patch_path(raw_p)
+            if p != target_norm:
+                return False, f"diff touches disallowed file: {p}"
+            saw_header = True
+            i += 1
+            continue
+        m_h = hunk_re.match(ln)
+        if m_h:
+            old_start = int(m_h.group(1))
+            old_count = int(m_h.group(2)) if m_h.group(2) is not None else 1
+            new_start = int(m_h.group(3))
+            new_count = int(m_h.group(4)) if m_h.group(4) is not None else 1
+            i += 1
+            hunk_body: list[str] = []
+            seen_old = 0
+            seen_new = 0
+            while i < len(lines) and (seen_old < old_count or seen_new < new_count):
+                hl = lines[i]
+                if hl.startswith("\\"):
+                    i += 1
+                    continue
+                if hl.startswith(" "):
+                    seen_old += 1
+                    seen_new += 1
+                    hunk_body.append(hl)
+                elif hl.startswith("-"):
+                    seen_old += 1
+                    hunk_body.append(hl)
+                elif hl.startswith("+"):
+                    seen_new += 1
+                    hunk_body.append(hl)
+                else:
+                    return False, f"malformed unified diff hunk line: {hl[:60]}"
+                i += 1
+            if seen_old != old_count or seen_new != new_count:
+                return (
+                    False,
+                    f"unified diff hunk count mismatch: expected -{old_count}/+{new_count}, "
+                    f"got -{seen_old}/+{seen_new}",
+                )
+            # Skip trailing "\ No newline at end of file" immediately after hunk.
+            while i < len(lines) and lines[i].startswith("\\"):
+                i += 1
+            hunks.append((old_start, old_count, new_start, new_count, hunk_body))
+            continue
+        i += 1
+
+    if not saw_header:
+        return False, "unified diff missing ---/+++ target file headers"
+    if not hunks:
+        return False, "unified diff contains no @@ hunks"
+
+    src_lf = current_src.replace("\r\n", "\n")
+    had_trailing_nl = src_lf.endswith("\n")
+    working = src_lf.splitlines()
+    offset = 0
+
+    for idx, (old_start, old_count, _new_start, _new_count, body) in enumerate(hunks, 1):
+        old_lines = [hl[1:] for hl in body if hl[0] in (" ", "-")]
+        new_lines = [hl[1:] for hl in body if hl[0] in (" ", "+")]
+        n_old = len(old_lines)
+        if n_old == 0:
+            pos = max(0, min(len(working), old_start + offset))
+            working[pos:pos] = new_lines
+            offset += len(new_lines)
+            continue
+
+        expected = (old_start - 1) + offset
+        if 0 <= expected <= len(working) - n_old and working[expected : expected + n_old] == old_lines:
+            pos = expected
+        else:
+            matches = [
+                k for k in range(len(working) - n_old + 1)
+                if working[k : k + n_old] == old_lines
+            ]
+            if len(matches) == 0:
+                return False, f"unified diff hunk #{idx} context did not match target file"
+            if len(matches) > 1:
+                return False, f"unified diff hunk #{idx} context is ambiguous ({len(matches)} matches)"
+            pos = matches[0]
+        working[pos : pos + n_old] = new_lines
+        offset += len(new_lines) - n_old
+
+    result = "\n".join(working) + ("\n" if had_trailing_nl and working else "")
+    return True, result
+
+
 def extract_candidate(content: str, current_src: str, target_rel: str) -> tuple[bool, str, str]:
-    """Return (ok, summary, candidate_code_or_error)."""
+    """Parse a compact SEARCH/REPLACE block or unified diff and apply it to `current_src`.
+
+    Returns (ok, summary, candidate_code_or_error).
+    """
     summary = ""
     sm = re.search(r"^\s*SUMMARY:\s*(.+)$", content, re.MULTILINE)
     if sm:
         summary = sm.group(1).strip()[:120]
 
-    # Prefer full-file fenced C++/CUDA block.
-    blocks = re.findall(r"```(?:cpp|c\+\+|cuda|hip|cu)?\s*\n(.*?)```", content, re.DOTALL | re.IGNORECASE)
-    if not blocks:
-        return False, summary, "no fenced code block found in response"
+    # 1. Prefer compact SEARCH/REPLACE blocks if any marker appears.
+    if re.search(r"^\s*(?:<<<SEARCH|>>>REPLACE)\s*$", content, re.MULTILINE):
+        ok, res = _apply_search_replace(content, current_src, target_rel)
+        if not ok:
+            return False, summary, res
+        return True, summary or "candidate edit", res
 
-    # Check if a unified diff was emitted instead of a full file.
-    diff_blocks = re.findall(r"```diff\s*\n(.*?)```", content, re.DOTALL | re.IGNORECASE)
-    if diff_blocks and len(blocks) == len(diff_blocks):
-        diff_txt = diff_blocks[-1]
-        touched = re.findall(r"^\+\+\+\s+(?:b/)?(\S+)", diff_txt, re.MULTILINE)
-        if not touched:
-            return False, summary, "diff block missing +++ target path"
-        for tf in touched:
-            norm = tf.replace("\\", "/")
-            if norm != target_rel:
-                return False, summary, f"diff touches disallowed file: {norm}"
-        return False, summary, "unified diff received without git apply context (expected full file)"
+    # 2. Otherwise accept a unified diff (fenced ```diff/```patch or raw ---/+++/@@).
+    diff_blocks = re.findall(r"```(?:diff|patch)\s*\n(.*?)```", content, re.DOTALL | re.IGNORECASE)
+    if diff_blocks:
+        diff_txt = "\n".join(diff_blocks)
+        ok, res = _apply_unified_diff(diff_txt, current_src, target_rel)
+        if not ok:
+            return False, summary, res
+        return True, summary or "candidate edit", res
 
-    # Pick the largest non-diff block as the full replacement.
-    cand = max(blocks, key=len)
-    if len(cand.strip()) < 200:
-        return False, summary, f"code block too small ({len(cand.strip())} chars)"
-    return True, summary or "candidate edit", cand
+    if re.search(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", content, re.MULTILINE):
+        # Also unwrap any generic code fence around a raw unified diff.
+        unwrapped = "\n".join(_strip_outer_fence(content))
+        ok, res = _apply_unified_diff(unwrapped, current_src, target_rel)
+        if not ok:
+            return False, summary, res
+        return True, summary or "candidate edit", res
+
+    return False, summary, "no SEARCH/REPLACE block or unified diff found in response"
 
 
 def validate_candidate(cand: str, current_src: str, target_rel: str) -> tuple[bool, str]:
-    required = [
-        "namespace basalt::kernels",
-        "dec_gdn_rec_hip_supported",
-        "dec_gdn_rec_hip",
-        "g_gdn_key_done",
-        "basalt/models/qwen4exp/kernels/gdn_dec_hip.hpp",
-    ]
-    for tok in required:
-        if tok not in cand:
-            return False, f"missing required symbol/header: {tok}"
+    target_norm = _normalize_patch_path(target_rel)
+    if target_norm in PROTECTED_PATHS:
+        return False, f"refusing to edit protected hot path: {target_norm}"
+    if target_norm == "src/models/qwen4exp/kernels/gdn_dec_hip.cu":
+        required = [
+            "namespace basalt::kernels",
+            "dec_gdn_rec_hip_supported",
+            "dec_gdn_rec_hip",
+            "g_gdn_key_done",
+            "basalt/models/qwen4exp/kernels/gdn_dec_hip.hpp",
+        ]
+        for tok in required:
+            if tok not in cand:
+                return False, f"missing required symbol/header: {tok}"
     if cand.strip() == current_src.strip():
         return False, "candidate is identical to current file"
     for pat in FORBIDDEN_CODE_PATTERNS:
         if re.search(pat, cand):
             return False, f"contains forbidden pattern: {pat}"
     for prot in PROTECTED_PATHS:
-        if prot != target_rel and prot in cand:
+        if prot != target_norm and prot in cand:
             return False, f"references protected file: {prot}"
     # Reject adding unexpected #include lines pointing at arbitrary external paths.
     cur_incs = set(re.findall(r'^\s*#include\s+[<"][^>"]+[>"]', current_src, re.MULTILINE))
@@ -678,7 +1023,7 @@ def gmean_speedup_pct(b_med: dict[int, float], c_med: dict[int, float]) -> tuple
     return (gm - 1.0) * 100.0, per_t
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Single-GPU RSI optimization loop for HIP kernels")
     ap.add_argument("--max-iters", type=int, default=3)
     ap.add_argument("--target", default="src/models/qwen4exp/kernels/gdn_dec_hip.cu")
@@ -701,11 +1046,16 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--resident-budget-gib", type=int, default=12)
     ap.add_argument("--spec", type=int, default=8)
     ap.add_argument("--max-tokens", type=int, default=16384)
-    ap.add_argument("--reasoning-effort", default="xhigh")
+    ap.add_argument(
+        "--reasoning-effort",
+        default="high",
+        choices=VALID_REASONING_EFFORTS,
+        help="Reasoning effort (Swift-Qwen4 has no 'medium' template; use high/low/xhigh/none)",
+    )
     ap.add_argument("--llm-timeout-sec", type=int, default=420)
     ap.add_argument("--server-start-timeout", type=int, default=180)
     ap.add_argument("--no-commit", action="store_true")
-    return ap.parse_args()
+    return ap.parse_args(argv)
 
 
 def main() -> int:
@@ -755,6 +1105,7 @@ def main() -> int:
         log(f"baseline bench compiled in {comp_s:.2f}s -> {best_exe.name}")
 
         srv = ServerManager(args, env, tmp)
+        breaker = ParseFailBreaker(MAX_CONSECUTIVE_PARSE_FAILS)
         try:
             for iter_idx in range(1, args.max_iters + 1):
                 ts = dt.datetime.now().isoformat(timespec="seconds")
@@ -775,6 +1126,9 @@ def main() -> int:
                 if not ok:
                     log(f"PARSE_FAIL: {err}")
                     append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, err])
+                    if breaker.record("PARSE_FAIL"):
+                        log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
+                        return 2
                     continue
                 log(f"LLM responded: {meta}")
 
@@ -782,12 +1136,19 @@ def main() -> int:
                 if not ok:
                     log(f"PARSE_FAIL ({summary}): {cand_or_err}")
                     append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {cand_or_err}"])
+                    if breaker.record("PARSE_FAIL"):
+                        log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
+                        return 2
                     continue
                 ok, val_err = validate_candidate(cand_or_err, current_src, target_rel)
                 if not ok:
                     log(f"PARSE_FAIL ({summary}): {val_err}")
                     append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {val_err}"])
+                    if breaker.record("PARSE_FAIL"):
+                        log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
+                        return 2
                     continue
+                breaker.record("ACCEPTED")
                 log(f"proposal accepted for CPU gate: SUMMARY={summary}")
 
                 # 2. CPU GATE (server stays warm on GPU!)
