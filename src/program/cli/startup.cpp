@@ -5,9 +5,13 @@
 
 #include "basalt_version.h"
 #include "basalt/core/model_file.hpp"
+#if defined(BASALT_BACKEND_HIP)
+#include "basalt/gpu/runtime.hpp"
+#endif
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -19,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace basalt::program::cli {
 
@@ -102,6 +107,68 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
     if (!names.video_pad.empty()) o.video_pad_id = id_of(names.video_pad);
 }
 
+#if defined(BASALT_BACKEND_HIP)
+// GPU_MAX_HW_QUEUES and GPU_PINNED_MIN_XFER_SIZE are read at the first HIP runtime initialization - the same call
+// that first reveals the device arch - so setting them after querying a gfx103 device is too late. On Linux gfx103,
+// default each unset variable and re-exec once (the markers stop the second process looping) so the new process reads
+// them during initialization. The pinned-transfer threshold keeps large pageable host-to-device copies out of KFD
+// userptr mappings, which host memory reclaim can otherwise suspend.
+void maybe_reexec_with_gfx103_defaults(int argc, char** argv) {
+    if (basalt::platform::is_windows()) return;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] != nullptr && (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0)) return;
+    }
+    const char* queue_marker = std::getenv("BASALT_HIP_QUEUE_REEXEC");
+    const char* pinned_marker = std::getenv("BASALT_HIP_PINNED_REEXEC");
+    const bool queue_defaulted = queue_marker != nullptr && std::strcmp(queue_marker, "1") == 0;
+    const bool pinned_defaulted = pinned_marker != nullptr && std::strcmp(pinned_marker, "1") == 0;
+    if (queue_defaulted || pinned_defaulted) {
+        if (queue_defaulted)
+            basalt::log::info("basalt", "gfx103: defaulting GPU_MAX_HW_QUEUES=1 (set it to override)");
+        if (pinned_defaulted)
+            basalt::log::info("basalt", "gfx103: defaulting GPU_PINNED_MIN_XFER_SIZE=1048576 (set it to override)");
+        return;
+    }
+    const char* queues = std::getenv("GPU_MAX_HW_QUEUES");
+    const char* pinned = std::getenv("GPU_PINNED_MIN_XFER_SIZE");
+    if (queues != nullptr && pinned != nullptr) return;
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    bool found = false;
+    for (int dev = 0; dev < count; ++dev) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        if (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) return;
+    if (queues == nullptr) {
+        basalt::platform::set_env("GPU_MAX_HW_QUEUES", "1");
+        basalt::platform::set_env("BASALT_HIP_QUEUE_REEXEC", "1");
+    }
+    if (pinned == nullptr) {
+        basalt::platform::set_env("GPU_PINNED_MIN_XFER_SIZE", "1048576");
+        basalt::platform::set_env("BASALT_HIP_PINNED_REEXEC", "1");
+    }
+    std::vector<std::string> args;
+    for (int i = 0; i < argc; ++i) args.emplace_back(argv[i] != nullptr ? argv[i] : "");
+    if (!args.empty()) {
+        const std::string self = basalt::platform::module_path();
+        if (!self.empty()) args[0] = self;
+    }
+    (void) basalt::platform::exec_replacing(args);
+    basalt::log::warn("basalt", "gfx103: could not re-exec with runtime defaults (GPU_MAX_HW_QUEUES=1, GPU_PINNED_MIN_XFER_SIZE=1048576)");
+}
+#endif
+
 }  // namespace
 
 std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& out, const model::ModelAdapter*& adapter) {
@@ -121,6 +188,9 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         return 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
+#if defined(BASALT_BACKEND_HIP)
+    maybe_reexec_with_gfx103_defaults(argc, argv);
+#endif
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
     basalt::platform::prefer_oom_victim();

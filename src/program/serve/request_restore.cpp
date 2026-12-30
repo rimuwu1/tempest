@@ -260,7 +260,7 @@ Flow Request::restore() {
             // would continue goes back to the cache, the live one stays as it is (a batch slot's request ends
             // in its prompt read, which hands the slot back)
             if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
-                if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+                if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.park_slots());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
                 basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
                                   waited() / 1000.0);
@@ -468,7 +468,7 @@ Flow Request::restore() {
             if (!untiered || runtime_.conversations->slot_size() == 0) {
                 const size_t recycle_limit = runtime_.conversations->has_recyclable_slot()
                     ? runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) runtime_.live.size())) : 0;
-                runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size(), recycle_limit);
+                runtime_.conversations->put_slot(std::move(*incoming), runtime_.park_slots(), recycle_limit);
             }
         } else (void) runtime_.conversations->put(std::move(*incoming));
     } else if (incoming) {
