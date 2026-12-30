@@ -236,9 +236,19 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
         const float g = __expf(sm.g[t]);
         const float be = sm.b[t];
 
+        float knv[32];
+#pragma unroll
+        for (int r = 0; r < 32; r += 4) {
+            const float4 k4 = *reinterpret_cast<const float4*>(&sm.kn[t][rg * 32 + r]);
+            knv[r] = k4.x;
+            knv[r + 1] = k4.y;
+            knv[r + 2] = k4.z;
+            knv[r + 3] = k4.w;
+        }
+
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < 32; ++r) kv = fmaf(s[r], sm.kn[t][rg * 32 + r], kv);
+        for (int r = 0; r < 32; ++r) kv = fmaf(s[r], knv[r], kv);
         sm.red_kv[rg][col] = kv;
         __syncthreads();
 
@@ -247,9 +257,16 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
 
         float o = 0.0f;
 #pragma unroll
-        for (int r = 0; r < 32; ++r) {
-            s[r] = fmaf(g, s[r], sm.kn[t][rg * 32 + r] * delta);
-            o = fmaf(s[r], sm.qn[t][rg * 32 + r], o);
+        for (int r = 0; r < 32; r += 4) {
+            const float4 q4 = *reinterpret_cast<const float4*>(&sm.qn[t][rg * 32 + r]);
+            s[r] = fmaf(g, s[r], knv[r] * delta);
+            s[r + 1] = fmaf(g, s[r + 1], knv[r + 1] * delta);
+            s[r + 2] = fmaf(g, s[r + 2], knv[r + 2] * delta);
+            s[r + 3] = fmaf(g, s[r + 3], knv[r + 3] * delta);
+            o = fmaf(s[r], q4.x, o);
+            o = fmaf(s[r + 1], q4.y, o);
+            o = fmaf(s[r + 2], q4.z, o);
+            o = fmaf(s[r + 3], q4.w, o);
         }
         sm.red_o[rg][col] = o;
         __syncthreads();
