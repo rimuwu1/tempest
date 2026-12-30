@@ -58,6 +58,8 @@ All live numbers below were measured on **1× AMD Radeon RX 9070 XT (`gfx1201`, 
 | **Async NVMe `ConversationStore::prefetch()`** (`Muse-Glimmer`) | `ctx=40960`, `--max-running 2`, `6 × 24,064`-tok cycle | `disk_read 43.1 ms` · `swap_admit 308.8 ms` · `31.0 t/s` | **`disk_read 20.0 ms` (`-53.6%`, `0.0 ms` on prefetched swaps)** · **`swap_admit 279.2 ms` (`-9.6%`)** · `31.3 t/s` (`+1.0%`) | `6/6` hits · `0` errors |
 | **Multi-Slot Aggregate** (`Qwen4` `Swift-NVFP4`) | `16K` ctx, `nvfp4`, `budget=8 GiB` | `1×`: `120.1 t/s` | `2×`: **`219.7 t/s`** (`1.83×`) · `4×`: **`471.7 t/s`** (`3.93×`) | Verified |
 
+*Apples-to-apples BetterBench (`v0.1.2` vs stock Caldera `v0.7.3`, `Swift-Qwen4-35B-A3B-NVFP4.basalt`, `256K` `nvfp4` `spec=8`, `0.0 GiB` SSD spill, 10 passes):* weighted decode **`193.8`** vs `192.2 t/s` (`file_edit` **`+9.7%` SIG**), prefill `2K→64K` **`+24.5%` to `+88.9%`** (`64K`: **`7,132.0`** vs `3,775.2 t/s`), concurrency `1/2/4/8` **`166.6 / 161.1 / 141.5 / 137.8`** vs `165.5 / 160.4 / 138.1 / 135.4 t/s`, wall **`900.3s`** vs `1,047.3s`. See [docs/benchmarks/rx-9070-xt.md](docs/benchmarks/rx-9070-xt.md).
+
 ### 4. Dynamic VRAM Scaling (8 / 12 / 16 / 24 GB+ & Linux / Dual-GPU)
 
 Tempest ships formula-driven `os_wddm_headroom_mib` (`768 MiB` Windows / `256 MiB` Linux), `auto_museglimmer_reserve_mib`, and `--kv-disk auto` / `--kv-resident auto` (verified by `vram_auto_plan_test.exe`). **Only the 1× RX 9070 XT 16 GB row is hardware-measured**; the other tiers show the formula-driven `auto` sizing decisions.
