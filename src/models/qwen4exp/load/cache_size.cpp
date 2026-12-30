@@ -122,7 +122,8 @@ int cache_size(Context& context) {
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
         if (o.serve) basalt::core::Verifier::prepare_device();   // and the verify windows' kernel tables on this card
         size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const size_t caller_res_b = (size_t) std::max(0, o.vram_reserve_mib) << 20;
+        basalt::core::gpu_mem_info_for_reserve(&free_b, &total_b, caller_res_b);
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
@@ -376,7 +377,8 @@ int cache_size(Context& context) {
         // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
         size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const size_t caller_res_b = (size_t) std::max(0, o.vram_reserve_mib) << 20;
+        basalt::core::gpu_mem_info_for_reserve(&free_b, &total_b, caller_res_b);
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         int64_t reserve = ((int64_t) o.vram_reserve_mib + prefill_mib) << 20;
         int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) cache_slot_bytes, 0);
@@ -399,7 +401,8 @@ int cache_size(Context& context) {
     std::vector<int64_t> sized_slots;
     if (o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const size_t caller_res_b = (size_t) std::max(0, o.vram_reserve_mib) << 20;
+        basalt::core::gpu_mem_info_for_reserve(&free_b, &total_b, caller_res_b);
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * cache_slot_bytes;   // what the uniform sizing granted
         const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
@@ -500,13 +503,14 @@ int cache_size(Context& context) {
             cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
             cudaDeviceSynchronize();
             size_t free_b = 0, total_b = 0;
-            basalt::core::gpu_mem_info(&free_b, &total_b);
+            const size_t caller_res_b = (size_t) std::max(0, o.vram_reserve_mib) << 20;
+            basalt::core::gpu_mem_info_for_reserve(&free_b, &total_b, caller_res_b);
             const int64_t want = (int64_t) o.vram_reserve_mib << 20;
             // Give free-memory accounting time to settle before giving back resident expert slots.
             for (int settle = 0; settle < 3 && (int64_t) free_b < want - (64ll << 20); ++settle) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
                 size_t fb2 = 0, tb2 = 0;
-                basalt::core::gpu_mem_info(&fb2, &tb2);
+                basalt::core::gpu_mem_info_for_reserve(&fb2, &tb2, caller_res_b);
                 if (fb2 > free_b) free_b = fb2;
                 else if (settle > 0) break;
             }

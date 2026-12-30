@@ -315,11 +315,12 @@ int cache_fill(Context& context) {
             cudaMemset(st.cache.device_slot(0), 0, (size_t) st.cache.bytes());
             cudaDeviceSynchronize();
             size_t fb_after = 0, tb_after = 0;
-            basalt::core::gpu_mem_info(&fb_after, &tb_after);
+            const size_t caller_res_b = (size_t) std::max(0, o.vram_reserve_mib) << 20;
+            basalt::core::gpu_mem_info_for_reserve(&fb_after, &tb_after, caller_res_b);
             for (int settle = 0; settle < 3 && (int64_t) fb_after < want_free - (64ll << 20); ++settle) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
                 size_t fb2 = 0, tb2 = 0;
-                basalt::core::gpu_mem_info(&fb2, &tb2);
+                basalt::core::gpu_mem_info_for_reserve(&fb2, &tb2, caller_res_b);
                 if (fb2 > fb_after) fb_after = fb2;
                 else if (settle > 0) break;
             }

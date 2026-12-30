@@ -12,7 +12,7 @@ Tempest ships game-style GPU/RAM preset recipes in [`launcher/src/hardware_prese
 | Recommended pack | `Swift-Qwen4-35B-A3B-NVFP4.basalt` |
 | Context | `--max-context 262144` (full 256K) |
 | KV | `--kv nvfp4` |
-| Expert budget | `--resident-budget-gib 8` |
+| Expert budget | `--resident-budget-gib 12` |
 | Speculative decode | `--spec 8` (Qwen4) · `--spec 16` (Glimmer) |
 | Vision | `--vision dynamic` |
 
@@ -70,7 +70,7 @@ Extra VRAM allows INT8 KV at full 256K ctx for maximum draft acceptance.
 | Recommended pack | `Swift-Qwen4-35B-A3B-NVFP4.basalt` |
 | Context | `--max-context 262144` (full 256K) |
 | KV | `--kv nvfp4` |
-| Expert budget | `--resident-budget-gib 8` |
+| Expert budget | `--resident-budget-gib 12` |
 | Speculative decode | `--spec 8` (Qwen4) · `--spec 16` (Glimmer) |
 | Vision | `--vision dynamic` |
 
