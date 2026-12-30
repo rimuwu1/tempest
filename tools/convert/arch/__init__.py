@@ -86,6 +86,11 @@ def register(arch: Arch, *names: str) -> None:
 
 
 def for_architecture(name) -> Arch:
-    """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
+    """The rules for `general.architecture`; raises ValueError if the GGUF architecture is unsupported."""
     from . import qwen4exp, deepseek41, hy4flash, glm5next  # noqa: F401  (register themselves)
-    return REGISTRY.get(name) or REGISTRY["qwen4exp"]
+    if name in REGISTRY:
+        return REGISTRY[name]
+    supported = ", ".join(sorted((*REGISTRY, "inkling2", "inkling2_loop")))
+    if not name:
+        raise ValueError(f"missing GGUF general.architecture (supported by convert.py --gguf: {supported})")
+    raise ValueError(f"unsupported GGUF general.architecture {name!r} (supported by convert.py --gguf: {supported})")

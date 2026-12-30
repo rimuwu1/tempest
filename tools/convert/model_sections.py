@@ -125,7 +125,10 @@ class SourceModel:
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
         arch_name = self.files[0].metadata.get("general.architecture")
-        resolved_arch = for_architecture(arch_name).name
+        try:
+            resolved_arch = for_architecture(arch_name).name
+        except ValueError as e:
+            raise ConvertError(str(e)) from None
         allowed_prefixes = STANDARD_META_PREFIXES | {resolved_arch} | ({arch_name} if isinstance(arch_name, str) and arch_name else set())
         for p, g in zip(self.paths, self.files):
             unknown_keys = sorted(k for k in g.metadata if k.split(".", 1)[0] not in allowed_prefixes)

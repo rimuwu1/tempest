@@ -1024,7 +1024,10 @@ def convert(a) -> None:
         paths = source_paths(a.gguf)
     except S.ConvertError as e:
         die(str(e))
-    arch = A.for_architecture(source_architecture(paths[0]))
+    try:
+        arch = A.for_architecture(source_architecture(paths[0]))
+    except ValueError as e:
+        die(str(e))
     if not arch.side_sections:
         given = [o for o, v in (("--mmproj", a.mmproj and not arch.mmproj_only), ("--mtp-source", a.mtp_source), ("--mtp-dense", a.mtp_dense),
                                 ("--draft-vocab", a.draft_vocab))
@@ -2195,7 +2198,10 @@ def main():
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
         return
-    arch = A.for_architecture(src_arch)
+    try:
+        arch = A.for_architecture(src_arch)
+    except ValueError as e:
+        die(str(e))
     if arch.side_sections:
         a.name = a.name or arch.default_name(a.gguf[0], {}, bool(a.sections_from))
         if not a.no_vision and not a.mmproj and not a.sections_from:
