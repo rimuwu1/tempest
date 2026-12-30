@@ -63,8 +63,9 @@ public:
         // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
         // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
         const double off_card = session().off_card_expert_share();
-        policy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-        bpolicy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
+        const int policy_max_t = std::max(session().max_window(), session().max_lookup_window());
+        policy.emplace(policy_max_t, 0.03, session().timed_windows() && !o.reproducible, off_card);
+        bpolicy.emplace(policy_max_t, 0.03, session().timed_windows() && !o.reproducible, off_card);
         if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         if (o.batch > 0) {
             bs.resize((size_t) o.batch);
@@ -1390,6 +1391,7 @@ public:
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const bool constrained = ppl != nullptr || (gguard && gguard->on());
         const bool wide_ok = req_sp.greedy && !constrained && req_logprobs < 0 && !req_bias_present;
+        const bool rep_ok = !constrained && req_logprobs < 0 && !req_bias_present;
         const int most_base = (int) std::min<int64_t>(max_window(), most_rows());
         const int most = wide_ok ? (int) std::min<int64_t>(max_lookup_window(), most_rows()) : most_base;
         if (most < 2) return;
@@ -1421,16 +1423,21 @@ public:
                 }
             }
         }
-        const int rep_most = wide_ok ? std::min(most, 32) : most_base;
+        const int rep_most = wide_ok ? std::min(most, 32)
+            : rep_ok ? (int) std::min<int64_t>(std::min(16, max_lookup_window()), most_rows())
+                     : most_base;
         const int k = rt_.sfx->propose(rep_most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
+        const bool match_first = (n_draft_ == 0 || sbuf_[0] == drafts_[0]);
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
-        if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
+        if (k <= 0 || (!match_first && !allow_override)) return;
         const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
                                                         : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
         if (pk.lookup) {
-            T = std::min(pk.t, most);
+            // Non-greedy windows (own_drafts_=false -> exact direct Philox sampling) widen up to 16 when sbuf_[0] matches drafts_[0].
+            const int cap = (!wide_ok && !match_first) ? most_base : rep_most;
+            T = std::min(pk.t, cap);
             from_sfx = true;
         }
     }

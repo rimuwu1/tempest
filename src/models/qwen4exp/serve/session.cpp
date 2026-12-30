@@ -84,6 +84,13 @@ int Session::max_window() const {
     if ((e_.solo_off_ || e_.solo_short_noted_) && !e_.turns) return std::min(e_.S, basalt::kernels::kVerifySegMaxT);
     return e_.S;
 }
+int Session::max_lookup_window() const {
+    const int base = max_window();
+    if (base <= 1 || !e_.o.kv_disk.empty() || !e_.stages.empty()) return base;
+    if (!e_.solo() && (e_.solo_off_ || e_.solo_short_noted_ || ((e_.slots_running_ > 1 || e_.read_others_) && !e_.turns)))
+        return base;
+    return std::max(base, std::min(16, e_.ver.solo_max_t()));
+}
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {

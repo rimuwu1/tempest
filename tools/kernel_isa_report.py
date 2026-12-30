@@ -258,6 +258,7 @@ def compile_and_parse(compiler: str, rocm: pathlib.Path | None, arch: str, cu_pa
             "-D__HIP_ROCclr__=1",
             f"-I{REPO_ROOT / 'include'}",
             f"-I{REPO_ROOT / 'include' / 'basalt' / 'gpu' / 'hip_shim'}",
+            f"-I{REPO_ROOT / 'src'}",
         ]
         if rocm is not None:
             cmd.extend([

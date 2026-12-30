@@ -185,9 +185,10 @@ int cache_size(Context& context) {
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         {
-            const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
+            const int want = basalt::models::qwen4exp::lookup_window_want(o);
+            const int auto_spec = o.batch <= 1 ? std::max(o.spec, want) : o.spec;
             const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
-            const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu,
+            const int rows = auto_window_rows(o.batch, auto_spec, K, batch_windows, multi_gpu,
                                               (int64_t) free_b - fixed, (int64_t) expert_total_bytes, window_b);
             o.window_rows = rows;
             context.window_arena_planned = (uint64_t) arena_b(rows);

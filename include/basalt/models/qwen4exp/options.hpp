@@ -1,6 +1,7 @@
 // basalt/models/qwen4exp/options.hpp - Flash-Next's flags on top of the common ones.
 #pragma once
 
+#include <algorithm>
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -146,9 +147,17 @@ struct Options : CommonOptions {
     int kv_disk_stride = 1;
 };
 
+/// Solo/single-slot lookup target rows (widened to 16 without changing Options::spec or multi-slot batch windows).
+inline int lookup_window_want(const Options& o) {
+    const int r = basalt::kernels::verify_window_rows(o.batch, o.spec);
+    if (o.serve && o.batch <= 1 && o.spec >= 2 && o.kv_disk.empty())
+        return std::max(r, std::min(16, basalt::kernels::kVerifySoloMaxT));
+    return r;
+}
+
 /// The verifier's window rows (Options::window_rows once decided).
 inline int window_rows(const Options& o) {
-    return o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
+    return o.window_rows > 0 ? o.window_rows : lookup_window_want(o);
 }
 
 }  // namespace basalt::models::qwen4exp
