@@ -173,15 +173,18 @@ try {
   Push-Location $repoRoot
   $pushed = $true
 
+  $rocmPy = Join-Path (Split-Path -Parent $repoRoot) ".rocm-win\Scripts\python.exe"
+  $pyExe = if (Test-Path $rocmPy) { $rocmPy } else { "python" }
+
   $pyArgs = @(
     "tools\rsi_loop.py",
     "--proposer", $Proposer,
     "--preset", $Preset,
     "--max-iters", [string]$MaxIters
   )
-  Write-Log ("Running: python {0}" -f ($pyArgs -join " "))
+  Write-Log ("Running: {0} {1}" -f $pyExe, ($pyArgs -join " "))
 
-  & python @pyArgs 2>&1 | Tee-Object -FilePath $logPath -Append
+  & $pyExe @pyArgs 2>&1 | Tee-Object -FilePath $logPath -Append
   $exitCode = $LASTEXITCODE
   Write-Log ("rsi_loop.py exited with code {0}" -f $exitCode)
 } finally {
