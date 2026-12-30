@@ -16,3 +16,4 @@ __pycache__/
 /data/profiles/qwen4exp-dq6k.prof
 .DS_Store
 tools/rsi_results.tsv
+tools/overnight_rsi.log
