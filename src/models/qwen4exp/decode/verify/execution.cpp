@@ -104,6 +104,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    fl_.on_taps = nullptr;
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
@@ -229,13 +230,13 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         le = cudaGraphLaunch(g_ex, cs_);
     } else {
         // Run post-graph stream operations on the same thread right after hipGraphLaunch
-        // so kVerifyPost / early_sample / cudaStreamQuery / taps_hook_ never race on cs_
-        // or flush WDDM mid-graph.
-        std::function<void()> taps_fn;
+        // so kVerifyPost / early_sample / cudaStreamQuery never race on cs_ or flush WDDM mid-graph.
+        // Defer taps_hook_ until run_end once every ring is served, so driver calls on the drafter's
+        // stream cannot block behind an active doorbell wait (basalt b1a3c4d03).
         if (taps_hook_) {
-            taps_fn = std::move(taps_hook_);
+            std::function<void()> taps_fn = std::move(taps_hook_);
             taps_hook_ = nullptr;
-            if (df_taps_event() == nullptr) taps_fn = nullptr;
+            if (df_taps_event() != nullptr) fl_.on_taps = std::move(taps_fn);
         }
         hip_launch_done_.store(false, std::memory_order_release);
         const cudaStream_t g_cs = cs_;
@@ -243,7 +244,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         const bool rec_post = (next_ == nullptr);
         const int n_vocab_i = (int) n_vocab_;
         hip_launch_thr_ = std::thread([this, g_ex, g_cs, g_dev, rec_post, early_sample, probe, T, n_vocab_i,
-                                       sp_early, taps_fn = std::move(taps_fn)]() mutable {
+                                       sp_early]() mutable {
             (void) cudaSetDevice(g_dev);
             const cudaError_t e = cudaGraphLaunch(g_ex, g_cs);
             if (e != cudaSuccess) {
@@ -255,7 +256,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                                         probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, g_cs);
                 }
                 (void) cudaStreamQuery(g_cs);
-                if (taps_fn) taps_fn();
             }
             hip_launch_done_.store(true, std::memory_order_release);
         });
@@ -501,6 +501,11 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return false;
     }
 #endif
+    if (fl_.on_taps) {
+        std::function<void()> on_taps = std::move(fl_.on_taps);
+        fl_.on_taps = nullptr;
+        on_taps();
+    }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
