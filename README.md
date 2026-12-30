@@ -135,13 +135,18 @@ Launch the Tauri v2 desktop app from `desktop/src-tauri/` (`cargo run --release`
 
 ## Recommended Models & Packs
 
-Tempest supports both **`.basalt`** and **`.caldera`** packs (`BASALTMF` v2 container format) seamlessly:
+> **Pack format note:** Tempest loads **`.basalt` and `.caldera` packs only** (`BASALTMF` v2 container format). It cannot load `.gguf` (llama.cpp / Strata) or `.rad` (Radiance) files.
+
+- **Qwen4-35B-A3B** ([`Swift-Qwen4-35B-A3B-NVFP4.basalt`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-Basalt), 32.02 GiB, calibrated + DFlash-2) — recommended daily driver for 16 GB VRAM + 32 GB RAM.
+- **Base Qwen4-35B-A3B** ([`Qwen4-35B-A3B-NVFP4.basalt`](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)) — base NVFP4 checkpoint pack.
+- **Muse-Glimmer-1.5-30B** ([`Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt`](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt), 14.9 GB) — dense reasoning + dynamic GPU vision.
+- **More `.basalt` / `.caldera` packs** ([Caldera Models collection on Hugging Face](https://huggingface.co/collections/yassinsolim/caldera-models-6b207be73ce4a32cf3c4767b)) — includes 3-bit `STQ` packs for 16 GB VRAM / 16 GB RAM and tighter budgets.
 
 | Hardware Tier | Recommended Pack | Notes |
 | --- | --- | --- |
-| **16 GB VRAM + 32 GB RAM** | `Swift-Qwen4-35B-A3B-NVFP4.basalt` | Fastest daily driver for coding, specs, and audits (`256K`–`512K` with `--kv-disk auto`). |
-| **8–12 GB VRAM or 16 GB RAM** | `STQ-3.000bpw` / `UD-IQ4_XS` / `UD-IQ3_XXS` | Compact packs (`.caldera` or `.basalt`) that fit tighter VRAM/RAM budgets without heavy spill. |
-| **16 GB+ VRAM (dense / vision)** | `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt` | Strong reasoning + dynamic GPU vision (`256K`–`512K` lazy VMM, auto reserve). |
+| **16 GB VRAM + 32 GB RAM** | [`Swift-Qwen4-35B-A3B-NVFP4.basalt`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-Basalt) | Fastest daily driver for coding, specs, and audits (`256K`–`512K` with `--kv-disk auto`). |
+| **8–12 GB VRAM or 16 GB RAM** | [3-bit `STQ` / compact `.caldera` & `.basalt` packs](https://huggingface.co/collections/yassinsolim/caldera-models-6b207be73ce4a32cf3c4767b) | Compact packs (`STQ-3.000bpw` / `UD-IQ4_XS` / `UD-IQ3_XXS`) that fit tighter VRAM/RAM budgets without heavy spill. |
+| **16 GB+ VRAM (dense / vision)** | [`Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt`](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) | Strong reasoning + dynamic GPU vision (`256K`–`512K` lazy VMM, auto reserve). |
 
 ## Supported GPUs
 
