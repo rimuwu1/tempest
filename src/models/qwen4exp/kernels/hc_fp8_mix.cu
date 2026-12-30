@@ -43,6 +43,7 @@ constexpr int kHipRank = 256;
 constexpr int kHipMaxCols = 512;
 constexpr int kHipMaxParts = 16;
 constexpr int kHipTileT = 8;
+constexpr int kHipTileTGfx12 = 16;
 constexpr int kHipDownKSplit = 4;
 constexpr int kHipDownKSplitGfx11 = 4;
 
@@ -1110,12 +1111,12 @@ hip_hc_down_inject_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using v8bf16 = short __attribute__((ext_vector_type(8)));
     using v8f32  = float __attribute__((ext_vector_type(8)));
-    constexpr int kArr = (NT > 0) ? NT : kHipTileT;
+    constexpr int kArr = (NT > 0) ? NT : kHipTileTGfx12;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int t0 = (int) blockIdx.y * kHipTileT;
-    const int nt = (NT == 0) ? ((T - t0) < kHipTileT ? (T - t0) : kHipTileT) : NT;
+    const int t0 = (int) blockIdx.y * kHipTileTGfx12;
+    const int nt = (NT == 0) ? ((T - t0) < kHipTileTGfx12 ? (T - t0) : kHipTileTGfx12) : NT;
     const int b = (int) blockIdx.x;
     constexpr int kDownBlocks = (kHipRank / 16) * kHipDownKSplit;
 
@@ -1231,10 +1232,10 @@ hip_hc_up_mix_wmma_gfx12_kernel(const std::uint16_t* __restrict__ xn,
     using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
     using v8f32 = float __attribute__((ext_vector_type(8)));
     constexpr int COLS = 16;
-    constexpr int kArr = (NT > 0) ? NT : kHipTileT;
+    constexpr int kArr = (NT > 0) ? NT : kHipTileTGfx12;
     const int d0 = (int) blockIdx.x * COLS;
-    const int t0 = (int) blockIdx.y * kHipTileT;
-    const int nt = (NT > 0) ? NT : min(kHipTileT, T - t0);
+    const int t0 = (int) blockIdx.y * kHipTileTGfx12;
+    const int nt = (NT > 0) ? NT : min(kHipTileTGfx12, T - t0);
     if (nt <= 0) return;
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -1567,9 +1568,10 @@ void launch_hip_down_up(const HipScratch& sc, const HipFp8Copy& down, const HipF
     if (sc.is_gfx12) {
         const unsigned down_blocks =
             (unsigned) ((kHipRank / 16) * kHipDownKSplit + (a.w_inject != nullptr ? kHipStreams : 0));
-        hip_hc_down_inject_wmma_gfx12_kernel<NT><<<dim3(down_blocks, (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
+        const int n_tiles_gfx12 = (a.T + kHipTileTGfx12 - 1) / kHipTileTGfx12;
+        hip_hc_down_inject_wmma_gfx12_kernel<NT><<<dim3(down_blocks, (unsigned) n_tiles_gfx12, 1u), dim3(256u), 0, stream>>>(
             sc.xn, down.codes, a.w_inject, sc.lo_part, a.w_inject != nullptr ? a.inject_out : nullptr, a.T);
-        hip_hc_up_mix_wmma_gfx12_kernel<NT><<<dim3((unsigned) (kHipWidth / 16), (unsigned) n_tiles, 1u), dim3(256u), 0, stream>>>(
+        hip_hc_up_mix_wmma_gfx12_kernel<NT><<<dim3((unsigned) (kHipWidth / 16), (unsigned) n_tiles_gfx12, 1u), dim3(256u), 0, stream>>>(
             sc.xn, sc.lo_part, down.scales, up.codes, up.scales, a.mixed, a.T);
         return;
     }
