@@ -40,29 +40,36 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
                           *wsd = need(v, "ffn_down_shexp.weight", err);
     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
     // the router and the shared expert's scalar gate read the same rows: one launch when both are resident BF16
-    const bool gate_with_router = wr->i8 == nullptr && wr->kind == core::WeightKind::Bf16InF32 && wr->data &&
-                                  wgi->kind == core::WeightKind::Bf16InF32 && wgi->data && wr->ne0 == wgi->ne0;
-    if (gate_with_router) {
-        const Gemm::BF16Seg segs[2] = {{(const uint16_t*) wr->data, m.logits, wr->ne1 > 0 ? wr->ne1 : 1, 0},
-                                       {(const uint16_t*) wgi->data, m.sg, 1, 1}};
-        m.gemm.bf16_multi(m.mixed_bf, segs, 2, T, wr->ne0);
-    } else if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) {
-        return false;
-    }
-    route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
-    if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
-    if (!publish_route(l)) return false;
-    if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
-        const core::LayerView vn(*m.wt, l + 1);
-        const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
-        std::string e2;
-        if (wrn != nullptr && bf16_proj(m.gemm, wrn, m.mixed_bf, m.logits, T, vn.name("ffn_gate_inp.weight"), e2)) {
-            route(m.logits, m.guess_ids, m.guess_w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
-            copy_i32(m.guess_host_dev, m.guess_ids, T * K, m.cs);
-            guess_for = l + 1;
+    bool gate_with_router = false;
+    {
+        core::tempest_prof::ScopedPrefill tp_prep(tprof, core::tempest_prof::PrefillStage::MoePrep, m.cs);
+        gate_with_router = wr->i8 == nullptr && wr->kind == core::WeightKind::Bf16InF32 && wr->data &&
+                           wgi->kind == core::WeightKind::Bf16InF32 && wgi->data && wr->ne0 == wgi->ne0;
+        if (gate_with_router) {
+            const Gemm::BF16Seg segs[2] = {{(const uint16_t*) wr->data, m.logits, wr->ne1 > 0 ? wr->ne1 : 1, 0},
+                                           {(const uint16_t*) wgi->data, m.sg, 1, 1}};
+            m.gemm.bf16_multi(m.mixed_bf, segs, 2, T, wr->ne0);
+        } else if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) {
+            return false;
+        }
+        route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
+        if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
+        if (!publish_route(l)) return false;
+        if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
+            const core::LayerView vn(*m.wt, l + 1);
+            const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
+            std::string e2;
+            if (wrn != nullptr && bf16_proj(m.gemm, wrn, m.mixed_bf, m.logits, T, vn.name("ffn_gate_inp.weight"), e2)) {
+                route(m.logits, m.guess_ids, m.guess_w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
+                copy_i32(m.guess_host_dev, m.guess_ids, T * K, m.cs);
+                guess_for = l + 1;
+            }
         }
     }
-    if (!shared_expert(v, wgi, wsg, wsu, wsd, gate_with_router)) return false;
+    {
+        core::tempest_prof::ScopedPrefill tp_sh(tprof, core::tempest_prof::PrefillStage::SharedExpertHcWrite, m.cs);
+        if (!shared_expert(v, wgi, wsg, wsu, wsd, gate_with_router)) return false;
+    }
     Experts experts(*this, l);
     return experts.execute();
 }

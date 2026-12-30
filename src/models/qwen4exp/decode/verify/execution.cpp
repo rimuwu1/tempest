@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/tempest_prof.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
@@ -553,7 +554,10 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     if (commit_pending_ && cudaEventQuery(commit_done_) == cudaSuccess) commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     gm.mark(0);
-    if (prof_on_) collect_profile();   // the window's GPU stage stamps
+    if (prof_on_) {
+        if (tempest_prof::enabled()) tempest_prof::decode_note_window_tokens(T);
+        collect_profile();   // the window's GPU stage stamps
+    }
     gm.mark(1);
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to

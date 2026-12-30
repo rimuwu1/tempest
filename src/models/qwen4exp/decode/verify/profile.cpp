@@ -7,6 +7,8 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/tempest_prof.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <chrono>
@@ -68,6 +70,10 @@ std::string Verifier::profile_report() {
     dg.n_v2d = dg.n_d2v = 0;
     for (auto& r : prof_sum_) for (double& d : r) d = 0;
     prof_windows_ = 0;
+    if (tempest_prof::enabled()) {
+        std::lock_guard<std::mutex> lock(tempest_prof::decode_mutex());
+        tempest_prof::decode_agg().flush_and_report("flush");
+    }
     return out;
 }
 
@@ -300,6 +306,68 @@ void Verifier::collect_profile() {
     dg.draft_end = 0;
     dg.verify_end = at(L, 1);
     ++prof_windows_;
+    if (tempest_prof::enabled()) {
+        std::lock_guard<std::mutex> lock(tempest_prof::decode_mutex());
+        auto& agg = tempest_prof::decode_agg();
+        if (agg.active_bytes_per_tok == 0.0 && wt_ != nullptr) {
+            double dense_b = 0.0;
+            for (const auto& kv : wt_->all()) {
+                if (kv.first.find("token_embd") != std::string::npos || kv.first.find("ple") != std::string::npos)
+                    continue;
+                dense_b += (double) kv.second.bytes;
+            }
+            const auto& lay = basalt::kernels::cpu::expert_layout();
+            double exp_b = 0.0;
+            if (lay.native && g.n_expert_used > 0) {
+                for (int64_t l = 0; l < L && l < lay.n_layers; ++l)
+                    exp_b += (double) lay.fmt[(size_t) l].bytes * (double) g.n_expert_used;
+            }
+            agg.active_bytes_per_tok = dense_b + exp_b;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (agg.has_last_t) {
+            const double wdt = std::chrono::duration<double, std::milli>(now - agg.last_t).count();
+            if (wdt >= 0.0 && wdt < 5000.0) agg.wall_ms += wdt;   // skip idle pauses between requests
+        }
+        agg.last_t = now;
+        agg.has_last_t = true;
+        // Delta per layer for this window
+        double win_hc = 0, win_gdn = 0, win_qsa = 0, win_moe = 0, win_gap = 0;
+        for (int64_t l = 0; l < L; ++l) {
+            const int kind = is_qsa_layer(g, l) ? 1 : 0;
+            unsigned long long prev = at(l, 0);
+            double d[25] = {};
+            for (int i = 1; i <= 24; ++i) {
+                const unsigned long long x = at(l, i);
+                if (x == 0 || x < prev) continue;
+                d[i] = (double) (x - prev) * tick_ns;
+                prev = x;
+            }
+            win_hc += d[1] + d[17];
+            if (kind == 0) {
+                for (int i = 2; i <= 6; ++i) win_gdn += d[i];
+                win_gdn += d[16];
+            } else {
+                for (int i = 7; i <= 14; ++i) win_qsa += d[i];
+                win_qsa += d[16];
+            }
+            for (int i = 18; i <= 24; ++i) win_moe += d[i];
+            if (l + 1 < L) win_gap += gap(at(l + 1, 0), at(l, 24));
+        }
+        agg.hc_ns += win_hc;
+        agg.gdn_ns += win_gdn;
+        agg.qsa_ns += win_qsa;
+        agg.dec_moe_ns += win_moe;
+        agg.lm_head_ns += gap(at(L, 1), at(L, 0));
+        agg.gpu_gap_ns += win_gap + gap(at(0, 0), at(L, 2));
+        if (ms_launch >= agg.last_launch_ms_snap) agg.launch_ms += (ms_launch - agg.last_launch_ms_snap);
+        agg.last_launch_ms_snap = ms_launch;
+        ++agg.windows;
+        agg.tokens += agg.last_win_tokens;
+        if (agg.windows >= tempest_prof::decode_report_every()) {
+            agg.flush_and_report("window");
+        }
+    }
 }
 
 }  // namespace basalt::core

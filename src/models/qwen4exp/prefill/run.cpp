@@ -44,6 +44,10 @@ bool Prefill::Run::execute() {
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
+    if (core::tempest_prof::enabled()) {
+        if (!tprof) tprof = std::make_unique<core::tempest_prof::PrefillProf>();
+        tprof->reset();
+    }
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     if (ple_on && n > 0 && !ple_next.valid())
         ple_next = std::async(std::launch::async, [this] {
@@ -95,6 +99,7 @@ bool Prefill::Run::finish() {
     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;
     if (tp_check) log_two_pass_counts(m.cs);
+    if (tprof) tprof->flush_and_report(n, LE - LB);
     owner.stats_.ms_total += ms_since(t_start);
     return true;
 }

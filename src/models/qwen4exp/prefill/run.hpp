@@ -14,8 +14,10 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/tempest_prof.hpp"
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -69,6 +71,7 @@ struct Prefill::Run {
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    std::unique_ptr<core::tempest_prof::PrefillProf> tprof;
 };
 
 struct Prefill::Run::Chunk {
@@ -128,6 +131,7 @@ struct Prefill::Run::Chunk {
     decltype(Run::pos0)& pos0 = run.pos0;
     decltype(Run::err)& err = run.err;
     decltype(Run::owner)& owner = run.owner;
+    core::tempest_prof::PrefillProf* tprof = run.tprof.get();
     int64_t c0;
     const int64_t T, p0;
     bool ple_pending = ple_on;

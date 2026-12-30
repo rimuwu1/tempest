@@ -70,6 +70,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 (FP8) image for
         // the hc down product (BF16 matrices: their BF16 image)
+        {
+            core::tempest_prof::ScopedPrefill tp_hc(tprof, core::tempest_prof::PrefillStage::HcReadDownMix, m.cs);
         if (!normed) {
             if (f8)
                 hc_read_f8(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs,
@@ -129,16 +131,21 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                               m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
                               (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
         }
+        }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
+            core::tempest_prof::ScopedPrefill tp_gdn(tprof, core::tempest_prof::PrefillStage::Gdn, m.cs);
             if (!gdn(v)) return false;
         } else if (half == 0) {
+            core::tempest_prof::ScopedPrefill tp_qsa(tprof, core::tempest_prof::PrefillStage::Qsa, m.cs);
             if (!qsa(v)) return false;
         } else {
             if (!moe(l, v)) return false;
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
+        {
+            core::tempest_prof::ScopedPrefill tp_w(tprof, core::tempest_prof::PrefillStage::SharedExpertHcWrite, m.cs);
         const int64_t nl = half == 0 ? l : l + 1;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && basalt::kernels::cvec().covers(l));
@@ -173,6 +180,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
             r_narrow(m.Rb, T * D, m.cs);
         }
+        }
     }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions
@@ -184,6 +192,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
                                       *hu = m.wt->find("output_hc_up.weight");
                 if (nt > 0 && hn && hd && hu) {
+                    core::tempest_prof::ScopedPrefill tp_out(tprof, core::tempest_prof::PrefillStage::HcReadDownMix, m.cs);
                     const int64_t off = (T - nt) * D;
                     uint16_t* rb = m.Rb + off;
                     const bool f8 = hd->fp8_scales != nullptr;
