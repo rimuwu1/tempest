@@ -596,20 +596,24 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
         }
     };
     // the query rows as the A operand: 12 heads, rows 12..15 zero
-    uint32_t qa[HD / 16][4];
-#pragma unroll
-    for (int s = 0; s < HD / 16; ++s) {
+    // On RDNA4 (gfx12), #pragma unroll 2 keeps code compact; loading q on the fly avoids spilling qa[16][4] (256 B).
+    auto load_qa = [&](int s, uint32_t out[4]) {
         const int d0 = 16 * s + 2 * c4;
-        const float2 x0 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0);
-        const float2 x2 = *reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0 + 8);
+        const float2 x0 = __ldg(reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0));
+        const float2 x2 = __ldg(reinterpret_cast<const float2*>(q + (size_t) g8 * HD + d0 + 8));
         float2 x1 = make_float2(0.0f, 0.0f), x3 = x1;
         if (g8 + 8 < G) {
-            x1 = *reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0);
-            x3 = *reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0 + 8);
+            x1 = __ldg(reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0));
+            x3 = __ldg(reinterpret_cast<const float2*>(q + (size_t) (g8 + 8) * HD + d0 + 8));
         }
-        qa[s][0] = pack_h2(x0.x, x0.y); qa[s][1] = pack_h2(x1.x, x1.y);
-        qa[s][2] = pack_h2(x2.x, x2.y); qa[s][3] = pack_h2(x3.x, x3.y);
-    }
+        out[0] = pack_h2(x0.x, x0.y); out[1] = pack_h2(x1.x, x1.y);
+        out[2] = pack_h2(x2.x, x2.y); out[3] = pack_h2(x3.x, x3.y);
+    };
+#if !defined(BASALT_HIP_GFX12)
+    uint32_t qa[HD / 16][4];
+#pragma unroll
+    for (int s = 0; s < HD / 16; ++s) load_qa(s, qa[s]);
+#endif
     float o[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
@@ -653,7 +657,13 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
                 const ushort w1 = *reinterpret_cast<const ushort*>(kr + 16 * s + 2 * c4 + 8);
                 const uint32_t b0 = pack_h2((float) (int8_t) (w0 & 0xff) * scl, (float) (int8_t) (w0 >> 8) * scl);
                 const uint32_t b1 = pack_h2((float) (int8_t) (w1 & 0xff) * scl, (float) (int8_t) (w1 >> 8) * scl);
+#if defined(BASALT_HIP_GFX12)
+                uint32_t qa_s[4];
+                load_qa(s, qa_s);
+                mma_16816(sc, qa_s, b0, b1);
+#else
                 mma_16816(sc, qa[s], b0, b1);
+#endif
             }
         }
 #pragma unroll
@@ -1019,17 +1029,19 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         }
 #else
         // the query heads as the B operand (dimensions x heads), fp16
+        const float* q_ptr = a.q + ((size_t) row * (a.n_kv_heads * G) + kvh * G + gid) * HD + 2 * lid;
+#if !defined(BASALT_HIP_GFX11)
         uint32_t qf[HD / 16][2];
         {
-            const float* q = a.q + ((size_t) row * (a.n_kv_heads * G) + kvh * G + gid) * HD + 2 * lid;
 #pragma unroll
             for (int k = 0; k < HD / 16; ++k) {
-                const float2 x0 = __ldg(reinterpret_cast<const float2*>(q + 16 * k));
-                const float2 x1 = __ldg(reinterpret_cast<const float2*>(q + 16 * k + 8));
+                const float2 x0 = __ldg(reinterpret_cast<const float2*>(q_ptr + 16 * k));
+                const float2 x1 = __ldg(reinterpret_cast<const float2*>(q_ptr + 16 * k + 8));
                 qf[k][0] = pack_h2(x0.x, x0.y);
                 qf[k][1] = pack_h2(x1.x, x1.y);
             }
         }
+#endif
 #endif
         for (int j = t; j < ntiles * VT; j += NT) {
             const int e = e0 + j;
@@ -1182,6 +1194,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                     vf16_g12 av;
                     __builtin_memcpy(&av, vh, 16);
                     acc_g12[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, pf_g12, acc_g12[n]);
+                    if ((n & 3) == 3) __builtin_amdgcn_sched_barrier(0);
                 }
             }
 #else
@@ -1198,7 +1211,13 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 for (int k = 0; k < HD / 16; ++k) {
                     uint32_t af[4];
                     ldsm_x4(af, &sm.tile[w * 16 + (lane & 7) + ((lane >> 3) & 1) * 8][k * 16 + (lane >> 4) * 8]);
+#if defined(BASALT_HIP_GFX11)
+                    const float2 qx0 = __ldg(reinterpret_cast<const float2*>(q_ptr + 16 * k));
+                    const float2 qx1 = __ldg(reinterpret_cast<const float2*>(q_ptr + 16 * k + 8));
+                    mma_16816(sq[k & 3], af, pack_h2(qx0.x, qx0.y), pack_h2(qx1.x, qx1.y));
+#else
                     mma_16816(sq[k & 3], af, qf[k][0], qf[k][1]);
+#endif
                 }
                 float sc[4];
 #pragma unroll
@@ -1248,11 +1267,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 const uint32_t kmask_lo = (kb < n_ids ? 0x0000ffffu : 0u) | (kb + 1 < n_ids ? 0xffff0000u : 0u);
                 const uint32_t kmask_hi = (kb + 8 < n_ids ? 0x0000ffffu : 0u) | (kb + 9 < n_ids ? 0xffff0000u : 0u);
 #endif
-#if defined(BASALT_HIP_GFX11)
-#pragma unroll 1
-#else
 #pragma unroll
-#endif
                 for (int n = 0; n < HD / 16; ++n) {
                     acc[n][0] *= al[0];
                     acc[n][1] *= al[1];
@@ -1294,7 +1309,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         const float w0 = l_g12 > 0.0f ? v_ex2(m_g12 - mc) : 0.0f;
         const float w1 = l1 > 0.0f ? v_ex2(m1 - mc) : 0.0f;
         l_g12 = fmaf(l1, w1, l_g12 * w0);
-        float* part_acc = a.scratch + (size_t) row * (size_t) a.stride;
+        float* part_acc = a.scratch + (size_t) (r0 + (t >> 6)) * (size_t) a.stride;
         float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
         float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
         const int slot = kvh * a.n_chunks + span;
@@ -1344,7 +1359,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             w1[j] = l1 > 0.0f ? v_ex2(m1 - mc[j]) : 0.0f;
             l_run[j] = fmaf(l1, w1[j], l_run[j] * w0[j]);
         }
-        float* part_acc = a.scratch + (size_t) row * (size_t) a.stride;
+        float* part_acc = a.scratch + (size_t) (r0 + (t >> 6)) * (size_t) a.stride;
         float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
         float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
         const int slot = kvh * a.n_chunks + span;
@@ -1407,11 +1422,13 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
     float L = 0.0f, acc = 0.0f;
 #pragma unroll
     for (int j = 0; j < PRE; ++j) {
-        if (j >= nc) break;
-        const float w = s_w[j];
-        if (w == 0.0f) continue;
-        L = fmaf(s_l[j], w, L);
-        acc = fmaf(xp[j], w, acc);
+        if (j < nc) {
+            const float w = s_w[j];
+            if (w != 0.0f) {
+                L = fmaf(s_l[j], w, L);
+                acc = fmaf(xp[j], w, acc);
+            }
+        }
     }
     for (int c = PRE; c < nc; ++c) {
         const float w = s_w[c];
