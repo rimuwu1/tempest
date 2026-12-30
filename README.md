@@ -100,6 +100,20 @@ cmake -S . -B build-hip-win -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS="qwen4
 cmake --build build-hip-win --target basalt -j 8
 ```
 
+### Standalone Windows Release Zips
+
+Prebuilt Windows archives bundle `bin/tempest.exe`, `tempest-desktop.exe`, `data/profiles/`, `serve/` (with `tools/tokenizer.py`, `tools/model_file.py`, `tools/migrations/config_v1_to_v2.py`, and `requirements.txt`), and the 9 required ROCm/HIP runtime DLLs.
+
+- **RDNA 4 zip (`gfx1201`, `gfx1200`):** Also bundles `gfx1201` Tensile libraries (`bin/hipblaslt/library/gfx1201/` and `bin/rocblas/library/`), so RX 9070 XT runs out of the box without any ROCm SDK installation or environment variables.
+- **RDNA 3 / 3.5 zip (`gfx1100`–`gfx1151`) and `gfx1200`:** Per-arch Tensile libraries are not bundled in these builds. Install the AMD HIP / ROCm runtime for your GPU, and if `hipBLASLt` / `rocBLAS` warmup reports missing `TensileLibrary_lazy_gfx*.dat`, set `HIPBLASLT_TENSILE_LIBPATH` and `ROCBLAS_TENSILE_LIBPATH` to your GPU's `library\<arch>` directory.
+- **Python dependencies for `bin\tempest.exe serve`:** If your system Python does not already have `jinja2` / `numpy` etc., run `pip install -r requirements.txt` once (direct `bin\tempest.exe generate` / `--serve` needs no Python).
+
+Package locally with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version v0.1.1 -Arch rdna4 -EngineExe build-rdna4\tempest.exe
+```
+
 ### Build (Linux, ROCm 6.3+ / 7.x)
 
 ```sh

@@ -1,21 +1,39 @@
-param(
-  [string]$Version = "v0.1.0",
+﻿param(
+  [string]$Version = "v0.1.1",
+  [ValidateSet("rdna4", "rdna3")]
+  [string]$Arch = "rdna4",
+  [string]$EngineExe = "",
+  [string]$DesktopExe = "",
   [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
   [string]$RocmRoot = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) ".rocm-win"),
-  [string]$OutDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "dist")
+  [string]$OutDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "dist"),
+  [switch]$NoTensile
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$stageName = "tempest-$Version-windows-rdna4"
+$stageName = "tempest-$Version-windows-$Arch"
 $stageDir = Join-Path $OutDir $stageName
 $zipPath = Join-Path $OutDir "$stageName.zip"
 
-$tempestExe = Join-Path $RepoRoot "bin\tempest.exe"
-$desktopExe = Join-Path $RepoRoot "desktop\src-tauri\target\release\tempest-desktop.exe"
+if (-not $EngineExe) {
+  $EngineExe = Join-Path $RepoRoot "bin\tempest.exe"
+}
+if (-not $DesktopExe) {
+  $DesktopExe = Join-Path $RepoRoot "desktop\src-tauri\target\release\tempest-desktop.exe"
+}
 
-foreach ($req in @($tempestExe, $desktopExe, (Join-Path $RepoRoot "README.md"), (Join-Path $RepoRoot "LICENSE"))) {
+$profilesSrc = Join-Path $RepoRoot "data\profiles"
+$serveSrc = Join-Path $RepoRoot "serve"
+foreach ($req in @(
+  $EngineExe,
+  $DesktopExe,
+  (Join-Path $RepoRoot "README.md"),
+  (Join-Path $RepoRoot "LICENSE"),
+  (Join-Path $profilesSrc "qwen4exp-40x256.prof"),
+  (Join-Path $serveSrc "server.py")
+)) {
   if (-not (Test-Path $req)) { throw "Missing required file: $req" }
 }
 
@@ -23,12 +41,43 @@ if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
 if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "bin") | Out-Null
 
-Copy-Item -Force $tempestExe (Join-Path $stageDir "bin\tempest.exe")
-Copy-Item -Force $desktopExe (Join-Path $stageDir "tempest-desktop.exe")
+# Core binaries and docs
+Copy-Item -Force $EngineExe (Join-Path $stageDir "bin\tempest.exe")
+Copy-Item -Force $DesktopExe (Join-Path $stageDir "tempest-desktop.exe")
 Copy-Item -Force (Join-Path $RepoRoot "README.md") (Join-Path $stageDir "README.md")
 Copy-Item -Force (Join-Path $RepoRoot "LICENSE") (Join-Path $stageDir "LICENSE")
 
-# Bundle required ROCm/HIP runtime DLLs alongside bin/tempest.exe
+# Bundle expert profiles (tempest.exe resolves <install_root>/data/profiles relative to bin/)
+$profilesDst = Join-Path $stageDir "data\profiles"
+New-Item -ItemType Directory -Force -Path $profilesDst | Out-Null
+Copy-Item -Force (Join-Path $profilesSrc "*.prof") $profilesDst
+$profileCount = (Get-ChildItem $profilesDst -Filter "*.prof").Count
+Write-Host ("Bundled {0} expert profile(s) in data\profiles\" -f $profileCount)
+
+# Bundle serve/ Python package and its required tools/*.py helpers + requirements.txt
+$serveDst = Join-Path $stageDir "serve"
+Get-ChildItem $serveSrc -Recurse -File | Where-Object {
+  $_.FullName -notmatch '\\__pycache__\\' -and $_.Extension -ne ".pyc"
+} | ForEach-Object {
+  $rel = $_.FullName.Substring($serveSrc.Length).TrimStart('\', '/')
+  $dst = Join-Path $serveDst $rel
+  $dstDir = Split-Path -Parent $dst
+  if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
+  Copy-Item -Force $_.FullName $dst
+}
+foreach ($relTool in @("tools\tokenizer.py", "tools\model_file.py", "tools\migrations\config_v1_to_v2.py")) {
+  $srcTool = Join-Path $RepoRoot $relTool
+  if (-not (Test-Path $srcTool)) { throw "Missing required helper: $srcTool" }
+  $dstTool = Join-Path $stageDir $relTool
+  $dstToolDir = Split-Path -Parent $dstTool
+  if (-not (Test-Path $dstToolDir)) { New-Item -ItemType Directory -Force -Path $dstToolDir | Out-Null }
+  Copy-Item -Force $srcTool $dstTool
+}
+Copy-Item -Force (Join-Path $RepoRoot "requirements.txt") (Join-Path $stageDir "requirements.txt")
+$serveSizeMb = ((Get-ChildItem $serveDst -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB
+Write-Host ("Bundled serve\ ({0:N2} MiB) + tools\{{tokenizer,model_file,config_v1_to_v2}}.py + requirements.txt" -f $serveSizeMb)
+
+# Bundle required ROCm/HIP runtime DLLs alongside bin\tempest.exe
 $rocmBinDirs = @(
   (Join-Path $RocmRoot "Lib\site-packages\_rocm_sdk_core\bin"),
   (Join-Path $RocmRoot "Lib\site-packages\_rocm_sdk_libraries\bin"),
@@ -65,8 +114,62 @@ foreach ($must in @("amdhip64_7.dll", "hipblas.dll", "libhipblaslt.dll")) {
     throw "Required runtime DLL not found in $RocmRoot : $must"
   }
 }
-
 Write-Host ("Bundled {0} ROCm/HIP DLLs: {1}" -f $copied.Count, ($copied -join ", "))
-Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
-$sizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
-Write-Host ("Created {0} ({1} MiB)" -f $zipPath, $sizeMb)
+
+# Bundle matching Tensile libraries (auto-discovered relative to bin\libhipblaslt.dll & bin\rocblas.dll)
+if (-not $NoTensile) {
+  $targetArches = if ($Arch -eq "rdna4") { @("gfx1201", "gfx1200") } else { @("gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151") }
+  $libsBin = Join-Path $RocmRoot "Lib\site-packages\_rocm_sdk_libraries\bin"
+  $hipLtSrc = Join-Path $libsBin "hipblaslt\library"
+  $rocBlasSrc = Join-Path $libsBin "rocblas\library"
+
+  $bundledLt = @()
+  $missingLt = @()
+  foreach ($a in $targetArches) {
+    $archDir = Join-Path $hipLtSrc $a
+    if (Test-Path $archDir) {
+      $dst = Join-Path $stageDir "bin\hipblaslt\library\$a"
+      New-Item -ItemType Directory -Force -Path $dst | Out-Null
+      Copy-Item -Force (Join-Path $archDir "*") $dst
+      $bundledLt += $a
+    } else {
+      $missingLt += $a
+    }
+  }
+  if ($bundledLt.Count -gt 0) {
+    $ltSum = ((Get-ChildItem (Join-Path $stageDir "bin\hipblaslt\library") -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB
+    Write-Host ("Bundled hipblaslt\library for [{0}] ({1:N2} MiB)" -f ($bundledLt -join ", "), $ltSum)
+  }
+  if ($missingLt.Count -gt 0) {
+    Write-Host ("NOTE: hipblaslt\library missing locally for [{0}] — users on those GPUs need ROCm Tensile libs or HIPBLASLT_TENSILE_LIBPATH." -f ($missingLt -join ", ")) -ForegroundColor Yellow
+  }
+
+  $bundledRb = @()
+  foreach ($a in $targetArches) {
+    $hits = Get-ChildItem $rocBlasSrc -File -Filter "*$a*" -ErrorAction SilentlyContinue
+    if ($hits -and $hits.Count -gt 0) {
+      $dst = Join-Path $stageDir "bin\rocblas\library"
+      if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }
+      $hits | Copy-Item -Force -Destination $dst
+      $bundledRb += $a
+    }
+  }
+  if ($bundledRb.Count -gt 0) {
+    $rbSum = ((Get-ChildItem (Join-Path $stageDir "bin\rocblas\library") -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB
+    Write-Host ("Bundled rocblas\library for [{0}] ({1:N2} MiB)" -f ($bundledRb -join ", "), $rbSum)
+  }
+}
+
+# Build zip with System.IO.Compression (faster & avoids Compress-Archive quirks)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+  (Resolve-Path $stageDir).Path,
+  (Join-Path (Resolve-Path $OutDir).Path "$stageName.zip"),
+  [System.IO.Compression.CompressionLevel]::Optimal,
+  $false
+)
+
+$z = Get-Item $zipPath
+$e = Get-Item (Join-Path $stageDir "bin\tempest.exe")
+Write-Host ("EXE: {0} bytes ({1:N2} MiB)" -f $e.Length, ($e.Length / 1MB))
+Write-Host ("ZIP: {0} bytes ({1:N2} MiB) -> {2}" -f $z.Length, ($z.Length / 1MB), $z.FullName)
