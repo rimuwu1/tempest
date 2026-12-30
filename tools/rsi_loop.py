@@ -87,6 +87,34 @@ TSV_HEADER = [
 VALID_REASONING_EFFORTS = ("high", "low", "xhigh", "none")
 MAX_CONSECUTIVE_PARSE_FAILS = 5
 
+PRESETS: dict[str, dict[str, Any]] = {
+    "qwen": {
+        "model": "qwen4-35b-a3b",
+        "config": REPO_ROOT.parent / "scratch-bench" / "bb-swift-nvfp4.json",
+        "profile": REPO_ROOT / "data" / "profiles" / "qwen4exp-40x256.prof",
+        "kv": "nvfp4",
+        "resident_budget_gib": 12,
+        "spec": 8,
+        "vision": "dynamic",
+        "media_cache": True,
+        "reasoning_effort": "high",
+        "no_medium": True,
+    },
+    "muse": {
+        "model": "muse-glimmer-1.5-30b",
+        "model_path": REPO_ROOT.parent / "caldera-models" / "Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt",
+        "config": None,
+        "profile": None,
+        "kv": "nvfp4",
+        "resident_budget_gib": None,
+        "spec": 16,
+        "vision": None,
+        "media_cache": False,
+        "reasoning_effort": "high",
+        "no_medium": False,
+    },
+}
+
 SYSTEM_PROMPT = (
     "You are an expert AMD RDNA4 (gfx1201, Wave32) HIP kernel optimization engineer. "
     "You optimize a single self-contained HIP `.cu` file while preserving exact numerical "
@@ -304,18 +332,117 @@ def probe_server_ready(
 
 
 class ParseFailBreaker:
-    """Circuit breaker that trips after `limit` consecutive PARSE_FAIL outcomes."""
+    """Circuit breaker that trips after `limit` consecutive PARSE_FAIL/SCOPE_FAIL outcomes."""
 
     def __init__(self, limit: int = MAX_CONSECUTIVE_PARSE_FAILS):
         self.limit = max(1, int(limit))
         self.consecutive = 0
 
     def record(self, status: str) -> bool:
-        if status == "PARSE_FAIL":
+        if status in ("PARSE_FAIL", "SCOPE_FAIL"):
             self.consecutive += 1
         else:
             self.consecutive = 0
         return self.consecutive >= self.limit
+
+
+def apply_preset_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    """Resolve None CLI flags from PRESETS[args.preset] without mutating explicit overrides."""
+    preset_name = getattr(args, "preset", None) or "qwen"
+    if preset_name not in PRESETS:
+        raise ValueError(f"Unknown preset: {preset_name}")
+    preset_cfg = PRESETS[preset_name]
+    resolved = argparse.Namespace(**vars(args))
+    resolved.preset = preset_name
+
+    if getattr(resolved, "model", None) is None:
+        if preset_name == "qwen":
+            resolved.model = os.environ.get("TEMPEST_RSI_MODEL") or preset_cfg["model"]
+        else:
+            resolved.model = preset_cfg["model"]
+
+    if getattr(resolved, "config", None) is None:
+        if preset_name == "qwen":
+            env_cfg = os.environ.get("TEMPEST_RSI_CONFIG")
+            resolved.config = env_cfg if env_cfg else str(preset_cfg["config"])
+        else:
+            cfg_val = preset_cfg["config"]
+            resolved.config = str(cfg_val) if cfg_val is not None else None
+
+    if getattr(resolved, "profile", None) is None:
+        prof_val = preset_cfg["profile"]
+        resolved.profile = str(prof_val) if prof_val is not None else None
+
+    if getattr(resolved, "kv", None) is None:
+        resolved.kv = preset_cfg["kv"]
+
+    if getattr(resolved, "resident_budget_gib", None) is None:
+        resolved.resident_budget_gib = preset_cfg["resident_budget_gib"]
+
+    if getattr(resolved, "spec", None) is None:
+        resolved.spec = preset_cfg["spec"]
+
+    if getattr(resolved, "reasoning_effort", None) is None:
+        resolved.reasoning_effort = preset_cfg["reasoning_effort"]
+
+    return resolved
+
+
+def build_muse_config(
+    endpoint: str,
+    model_path: pathlib.Path | str,
+    model_alias: str,
+    reasoning_effort: str,
+) -> dict[str, Any]:
+    """Build a v2 tempest serve config matching `endpoint` host/port."""
+    host, port = parse_endpoint_host_port(endpoint)
+    return {
+        "version": 2,
+        "server": {
+            "host": host,
+            "port": port,
+        },
+        "models": [
+            {
+                "model": str(model_path),
+                "alias": model_alias,
+                "max-context": 262144,
+                "max-running": 1,
+                "reasoning-effort": reasoning_effort,
+            }
+        ],
+    }
+
+
+def build_server_cmd(
+    exe: pathlib.Path | str,
+    cfg_path: pathlib.Path | str,
+    profile_path: pathlib.Path | str | None,
+    preset_cfg: dict[str, Any],
+    args: argparse.Namespace,
+) -> list[str]:
+    """Build the `tempest.exe serve` argv list from resolved args and preset config."""
+    cmd = [
+        str(exe), "serve",
+        "--config", str(cfg_path),
+    ]
+    vision = preset_cfg.get("vision")
+    if vision:
+        cmd.extend(["--vision", str(vision)])
+    if preset_cfg.get("media_cache"):
+        cmd.append("--media-cache")
+    cmd.extend([
+        "--fit-max-tokens",
+        "--kv", str(args.kv),
+    ])
+    if getattr(args, "resident_budget_gib", None) is not None:
+        cmd.extend(["--resident-budget-gib", str(args.resident_budget_gib)])
+    cmd.extend(["--spec", str(args.spec)])
+    if profile_path is not None:
+        prof = pathlib.Path(profile_path)
+        if prof.is_file():
+            cmd.extend(["--expert-profile", str(prof)])
+    return cmd
 
 
 class ServerManager:
@@ -341,25 +468,30 @@ class ServerManager:
                 f"Port {self.host}:{self.port} is already in use by an external process; "
                 "stop it first so the RSI harness can safely unload/reload VRAM."
             )
+        preset_cfg = PRESETS[self.args.preset]
         exe = pathlib.Path(self.args.exe)
-        cfg = pathlib.Path(self.args.config)
-        prof = pathlib.Path(self.args.profile)
         if not exe.is_file():
             raise FileNotFoundError(f"tempest.exe not found: {exe}")
-        if not cfg.is_file():
-            raise FileNotFoundError(f"config JSON not found: {cfg}")
-        cmd = [
-            str(exe), "serve",
-            "--config", str(cfg),
-            "--vision", "dynamic",
-            "--media-cache",
-            "--fit-max-tokens",
-            "--kv", self.args.kv,
-            "--resident-budget-gib", str(self.args.resident_budget_gib),
-            "--spec", str(self.args.spec),
-        ]
-        if prof.is_file():
-            cmd.extend(["--expert-profile", str(prof)])
+
+        if self.args.config is not None:
+            cfg = pathlib.Path(self.args.config)
+            if not cfg.is_file():
+                raise FileNotFoundError(f"config JSON not found: {cfg}")
+        else:
+            model_path_raw = preset_cfg.get("model_path")
+            if model_path_raw is None:
+                raise FileNotFoundError(f"Preset '{self.args.preset}' has no config and no model_path")
+            model_path = pathlib.Path(model_path_raw)
+            if not model_path.is_file():
+                raise FileNotFoundError(f"model pack not found: {model_path}")
+            cfg_obj = build_muse_config(
+                self.args.endpoint, model_path, self.args.model, self.args.reasoning_effort
+            )
+            cfg = self.log_dir / f"srv_{tag}_config.json"
+            cfg.write_text(json.dumps(cfg_obj, indent=2), encoding="utf-8")
+
+        prof = pathlib.Path(self.args.profile) if self.args.profile else None
+        cmd = build_server_cmd(exe, cfg, prof, preset_cfg, self.args)
 
         self.out_path = self.log_dir / f"srv_{tag}.out"
         err_path = self.log_dir / f"srv_{tag}.err"
@@ -544,18 +676,47 @@ Current `{target_rel}`:
 """
 
 
-def call_llm(
-    endpoint: str,
+def build_pi_user_prompt(
+    target_rel: str,
+    isa_table: str,
+    recent_tsv: str,
+    iter_idx: int,
+    min_speedup_pct: float,
+) -> str:
+    return f"""Iteration {iter_idx}: Optimize `{target_rel}` for AMD RX 9070 XT (`gfx1201`, Wave32).
+
+Hardware & Kernel Context:
+- Target GPU: gfx1201 (Wave32, 1536 VGPRs/SIMD, 24 VGPR alloc granularity, 64 KiB LDS/CU, 128 KiB LDS/WGP, ~644 GB/s HBM, 64 MiB Infinity Cache).
+- Benchmark shapes: Qwen4-35B-A3B `kA3b`: `n_embd=2048` (`NJ=8`), `h_k=16`, `h_v=32`, `C=8192`, `state_dim=128`, `d_conv=4`, `eps=1e-6f`, `gate_act=GdnGate::Sigmoid`.
+- Evaluated at `T=1` (`single_in_place=true`), `T=4` (`single_in_place=false`), `T=8` (`single_in_place=false`), across 30 GDN layers (~63 MiB state pool).
+- Keep gate: 0 new scratch spills, strict CPU FP32 oracle PASS on `T=1,4,8` (including `g_gdn_key_done` reset check across two `T=1` calls!), geometric-mean speedup > {min_speedup_pct:.1f}%, and NO single `T` regressing > 0.5%.
+
+Current AMDGPU ISA Report (`gfx1201`):
+```
+{isa_table}
+```
+
+Recent RSI Results (last 10 rows):
+```tsv
+{recent_tsv}
+```
+
+Instructions:
+- Use `read` to inspect `{target_rel}` and `edit` to apply ONE focused, high-leverage optimization directly to `{target_rel}`.
+- Edit ONLY `{target_rel}`. Do NOT touch, create, or modify any other file, and do NOT run any shell commands.
+- Keep EXACT function signatures (`dec_gdn_rec_hip_supported`, `dec_gdn_rec_hip`), namespace `basalt::kernels`, and exact `#include` headers.
+- Do NOT introduce any forbidden intrinsics (`__builtin_nontemporal_load`, `decode8_q4`, `ld_k`, `ld_ks`), break `single_in_place` semantics, or break the `g_gdn_key_done` atomic counter reset when `vr = h_v / h_k > 1`.
+- End your final response with: `SUMMARY: <1-line description of your change>`
+"""
+
+
+def build_api_payload(
     model: str,
     user_prompt: str,
     max_tokens: int,
     reasoning_effort: str,
-    timeout_sec: int,
-    max_503_retries: int = 2,
-    backoff_base_sec: float = 5.0,
-    backoff_mult: float = 3.0,
-    sleep_fn: Any = time.sleep,
-) -> tuple[bool, str, str, dict[str, Any]]:
+) -> dict[str, Any]:
+    """Build `/v1/chat/completions` JSON request payload."""
     payload: dict[str, Any] = {
         "model": model,
         "messages": [
@@ -568,6 +729,159 @@ def call_llm(
     }
     if reasoning_effort and reasoning_effort != "default":
         payload["reasoning_effort"] = reasoning_effort
+    return payload
+
+
+def build_pi_agent_models_config(
+    endpoint: str,
+    model: str,
+    no_medium: bool,
+) -> dict[str, Any]:
+    """Build an isolated `models.json` dict for `pi --agent-dir`."""
+    thinking_map: dict[str, Any] = {"xhigh": "xhigh"}
+    if no_medium:
+        thinking_map["medium"] = None
+    return {
+        "$schema": "https://pi.dev/schemas/models.schema.json",
+        "providers": {
+            "rsi-local": {
+                "baseUrl": endpoint.rstrip("/"),
+                "api": "openai-completions",
+                "apiKey": "local",
+                "compat": {
+                    "supportsStore": False,
+                    "supportsDeveloperRole": False,
+                    "supportsReasoningEffort": False,
+                    "supportsUsageInStreaming": False,
+                    "supportsFinishReason": True,
+                    "maxTokensField": "max_tokens",
+                    "requiresAssistantAfterToolResult": False,
+                    "requiresNonNullAssistantContent": False,
+                    "requiresToolsWithToolHistory": False,
+                    "thinkingFormat": "string-thinking",
+                },
+                "models": [
+                    {
+                        "id": model,
+                        "name": f"{model} (rsi-local)",
+                        "reasoning": True,
+                        "thinkingLevelMap": thinking_map,
+                        "contextWindow": 262144,
+                        "maxTokens": 16384,
+                        "input": ["text"],
+                    }
+                ],
+            }
+        },
+    }
+
+
+def build_pi_cmd(
+    pi_bin: str,
+    agent_dir: pathlib.Path | str,
+    model: str,
+    reasoning_effort: str,
+    prompt_text: str,
+) -> list[str]:
+    """Build the non-interactive `pi` command line."""
+    resolved_pi_bin = shutil.which(pi_bin) or pi_bin
+    effort = (reasoning_effort or "").strip().lower()
+    use_effort = bool(effort) and effort not in ("none", "default")
+    model_arg = f"rsi-local/{model}:{effort}" if use_effort else f"rsi-local/{model}"
+    cmd = [
+        resolved_pi_bin,
+        "--print",
+        "--mode", "text",
+        "--no-session",
+        "--no-skills",
+        "--no-mcp",
+        "--no-context-files",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-extensions",
+        "--agent-dir", str(agent_dir),
+        "--tools", "read,edit",
+        "--model", model_arg,
+    ]
+    if effort == "none":
+        cmd.extend(["--thinking", "off"])
+    cmd.extend(["--", prompt_text])
+    return cmd
+
+
+def _unwrap_windows_npm_cmd(cmd: list[str]) -> list[str]:
+    """Run pi's JS entry point via node on Windows so multiline prompts are not mangled by cmd.exe."""
+    if os.name == "nt" and cmd and cmd[0].lower().endswith(".cmd"):
+        cmd_dir = pathlib.Path(cmd[0]).resolve().parent
+        cli_js = cmd_dir / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "bundle" / "cli.js"
+        if cli_js.is_file():
+            node_local = cmd_dir / "node.exe"
+            node_exe = str(node_local) if node_local.is_file() else (shutil.which("node") or "node")
+            return [node_exe, str(cli_js), *cmd[1:]]
+    return cmd
+
+
+def call_pi(
+    pi_bin: str,
+    endpoint: str,
+    model: str,
+    no_medium: bool,
+    reasoning_effort: str,
+    prompt_text: str,
+    timeout_sec: int,
+    cwd: pathlib.Path = REPO_ROOT,
+) -> tuple[str, str, dict[str, Any]]:
+    """Run a fresh non-interactive `pi` subprocess in an isolated temporary agent dir."""
+    with tempfile.TemporaryDirectory(prefix="tempest_pi_agent_") as agent_dir_s:
+        agent_dir = pathlib.Path(agent_dir_s)
+        models_cfg = build_pi_agent_models_config(endpoint, model, no_medium)
+        (agent_dir / "models.json").write_text(json.dumps(models_cfg, indent=2), encoding="utf-8")
+
+        cmd = build_pi_cmd(pi_bin, agent_dir, model, reasoning_effort, prompt_text)
+        exec_cmd = _unwrap_windows_npm_cmd(cmd)
+        t0 = time.perf_counter()
+        try:
+            r = subprocess.run(
+                exec_cmd,
+                cwd=str(cwd),
+                stdin=subprocess.DEVNULL,
+                text=True,
+                capture_output=True,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = round(time.perf_counter() - t0, 2)
+            return "TIMEOUT", f"pi timed out after {timeout_sec}s", {"elapsed_s": elapsed}
+        except OSError as exc:
+            elapsed = round(time.perf_counter() - t0, 2)
+            return "ERROR", f"failed to launch pi ({pi_bin}): {exc}", {"elapsed_s": elapsed}
+
+        elapsed = round(time.perf_counter() - t0, 2)
+        meta = {
+            "elapsed_s": elapsed,
+            "returncode": r.returncode,
+            "stdout_chars": len(r.stdout or ""),
+            "stderr_chars": len(r.stderr or ""),
+        }
+        if r.returncode != 0:
+            tail = (r.stderr or r.stdout or "").strip()[-600:]
+            return "ERROR", f"pi exited rc={r.returncode}: {tail}", meta
+        return "OK", r.stdout or "", meta
+
+
+def call_llm(
+    endpoint: str,
+    model: str,
+    user_prompt: str,
+    max_tokens: int,
+    reasoning_effort: str,
+    timeout_sec: int,
+    max_503_retries: int = 2,
+    backoff_base_sec: float = 5.0,
+    backoff_mult: float = 3.0,
+    sleep_fn: Any = time.sleep,
+) -> tuple[bool, str, str, dict[str, Any]]:
+    payload = build_api_payload(model, user_prompt, max_tokens, reasoning_effort)
     url = f"{endpoint.rstrip('/')}/chat/completions"
     body_bytes = json.dumps(payload).encode("utf-8")
     total_attempts = 1 + max(0, int(max_503_retries))
@@ -912,6 +1226,37 @@ def git_revert(target_rel: str) -> None:
     subprocess.run(["git", "checkout", "--", target_rel], cwd=REPO_ROOT, check=False)
 
 
+def git_checkout_all(repo_root: pathlib.Path = REPO_ROOT) -> None:
+    subprocess.run(["git", "checkout", "--", "."], cwd=repo_root, check=False)
+
+
+def git_changed_files(repo_root: pathlib.Path = REPO_ROOT) -> list[str]:
+    seen: set[str] = set()
+    for cmd in (["git", "diff", "--name-only"], ["git", "diff", "--cached", "--name-only"]):
+        r = subprocess.run(cmd, cwd=repo_root, text=True, capture_output=True, check=False)
+        if r.returncode == 0:
+            for ln in r.stdout.splitlines():
+                norm = _normalize_patch_path(ln)
+                if norm:
+                    seen.add(norm)
+    return sorted(seen)
+
+
+def check_git_whitelist(
+    target_rel: str,
+    changed_files: list[str] | tuple[str, ...] | set[str],
+) -> tuple[str, str]:
+    """Validate that only `target_rel` was modified. Returns ('OK'|'NO_DIFF'|'SCOPE_FAIL', detail)."""
+    target_norm = _normalize_patch_path(target_rel)
+    normed = sorted({_normalize_patch_path(p) for p in changed_files if p and p.strip()})
+    if not normed:
+        return "NO_DIFF", "no files modified"
+    offending = [p for p in normed if p != target_norm]
+    if offending:
+        return "SCOPE_FAIL", f"disallowed file(s) modified: {', '.join(offending)}"
+    return "OK", ""
+
+
 def git_commit_keep(target_rel: str, iter_idx: int, gmean_pct: float, summary: str) -> tuple[bool, str]:
     r1 = subprocess.run(["git", "add", "--", target_rel], cwd=REPO_ROOT, text=True, capture_output=True)
     if r1.returncode != 0:
@@ -1026,10 +1371,14 @@ def gmean_speedup_pct(b_med: dict[int, float], c_med: dict[int, float]) -> tuple
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Single-GPU RSI optimization loop for HIP kernels")
     ap.add_argument("--max-iters", type=int, default=3)
+    ap.add_argument("--proposer", choices=("api", "pi"), default="api")
+    ap.add_argument("--preset", choices=("qwen", "muse"), default="qwen")
+    ap.add_argument("--pi-bin", default="pi")
+    ap.add_argument("--pi-timeout-sec", type=int, default=300)
     ap.add_argument("--target", default="src/models/qwen4exp/kernels/gdn_dec_hip.cu")
     ap.add_argument("--bench-src", default="tools/bench_gdn_hip.cpp")
     ap.add_argument("--endpoint", default="http://127.0.0.1:11439/v1")
-    ap.add_argument("--model", default="qwen4-35b-a3b")
+    ap.add_argument("--model", default=None)
     ap.add_argument("--min-speedup-pct", type=float, default=1.5)
     ap.add_argument("--max-regress-pct", type=float, default=0.5)
     ap.add_argument("--timeout-sec", type=int, default=25)
@@ -1040,11 +1389,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--results", default="tools/rsi_results.tsv")
     ap.add_argument("--arch", default="gfx1201")
     ap.add_argument("--exe", default=str(find_default_exe()))
-    ap.add_argument("--config", default=str(find_default_config()))
-    ap.add_argument("--profile", default=str(REPO_ROOT / "data" / "profiles" / "qwen4exp-40x256.prof"))
-    ap.add_argument("--kv", default="nvfp4")
-    ap.add_argument("--resident-budget-gib", type=int, default=12)
-    ap.add_argument("--spec", type=int, default=8)
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--profile", default=None)
+    ap.add_argument("--kv", default=None)
+    ap.add_argument("--resident-budget-gib", type=int, default=None)
+    ap.add_argument("--spec", type=int, default=None)
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument(
         "--reasoning-effort",
@@ -1059,7 +1408,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main() -> int:
-    args = parse_args()
+    args = apply_preset_defaults(parse_args())
     target_path = (REPO_ROOT / args.target).resolve() if not pathlib.Path(args.target).is_absolute() else pathlib.Path(args.target).resolve()
     bench_src = (REPO_ROOT / args.bench_src).resolve() if not pathlib.Path(args.bench_src).is_absolute() else pathlib.Path(args.bench_src).resolve()
     results_path = (REPO_ROOT / args.results).resolve() if not pathlib.Path(args.results).is_absolute() else pathlib.Path(args.results).resolve()
@@ -1115,41 +1464,126 @@ def main() -> int:
                 srv.start(f"iter{iter_idx}")
                 current_src = target_path.read_text(encoding="utf-8")
                 recent_tsv = read_last_tsv_rows(results_path, limit=10)
-                user_prompt = build_user_prompt(
-                    target_rel, current_src, base_isa_tbl, recent_tsv, iter_idx, args.min_speedup_pct
-                )
-                log(f"proposing edit via {args.endpoint} (model={args.model}, effort={args.reasoning_effort}, max_tokens={args.max_tokens})")
-                ok, content, err, meta = call_llm(
-                    args.endpoint, args.model, user_prompt,
-                    args.max_tokens, args.reasoning_effort, args.llm_timeout_sec,
-                )
-                if not ok:
-                    log(f"PARSE_FAIL: {err}")
-                    append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, err])
-                    if breaker.record("PARSE_FAIL"):
-                        log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
-                        return 2
-                    continue
-                log(f"LLM responded: {meta}")
 
-                ok, summary, cand_or_err = extract_candidate(content, current_src, target_rel)
-                if not ok:
-                    log(f"PARSE_FAIL ({summary}): {cand_or_err}")
-                    append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {cand_or_err}"])
-                    if breaker.record("PARSE_FAIL"):
-                        log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
-                        return 2
-                    continue
-                ok, val_err = validate_candidate(cand_or_err, current_src, target_rel)
-                if not ok:
-                    log(f"PARSE_FAIL ({summary}): {val_err}")
-                    append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {val_err}"])
-                    if breaker.record("PARSE_FAIL"):
-                        log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
-                        return 2
-                    continue
-                breaker.record("ACCEPTED")
-                log(f"proposal accepted for CPU gate: SUMMARY={summary}")
+                if args.proposer == "pi":
+                    preset_cfg = PRESETS[args.preset]
+                    pi_prompt = build_pi_user_prompt(
+                        target_rel, base_isa_tbl, recent_tsv, iter_idx, args.min_speedup_pct
+                    )
+                    log(
+                        f"proposing edit via pi ({args.pi_bin}, endpoint={args.endpoint}, "
+                        f"model={args.model}, effort={args.reasoning_effort}, timeout={args.pi_timeout_sec}s)"
+                    )
+                    pi_st, pi_out, meta = call_pi(
+                        args.pi_bin,
+                        args.endpoint,
+                        args.model,
+                        bool(preset_cfg["no_medium"]),
+                        args.reasoning_effort,
+                        pi_prompt,
+                        args.pi_timeout_sec,
+                    )
+                    if pi_st == "TIMEOUT":
+                        log(f"PARSE_FAIL (TIMEOUT): {pi_out}")
+                        git_checkout_all()
+                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, pi_out])
+                        if breaker.record("PARSE_FAIL"):
+                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                            return 2
+                        continue
+
+                    changed_files = git_changed_files()
+                    scope_st, scope_detail = check_git_whitelist(target_rel, changed_files)
+                    if scope_st == "SCOPE_FAIL":
+                        log(f"SCOPE_FAIL: {scope_detail}; reverting all tracked changes")
+                        git_checkout_all()
+                        append_tsv_row(results_path, [ts, iter_idx, "SCOPE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, scope_detail])
+                        if breaker.record("SCOPE_FAIL"):
+                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                            return 2
+                        continue
+                    if scope_st == "NO_DIFF":
+                        git_checkout_all()
+                        if pi_st != "OK":
+                            log(f"PARSE_FAIL: {pi_out}")
+                            append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, pi_out])
+                            if breaker.record("PARSE_FAIL"):
+                                log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                                return 2
+                            continue
+                        log("NO_DIFF: pi produced no changes")
+                        breaker.record("NO_DIFF")
+                        append_tsv_row(results_path, [ts, iter_idx, "NO_DIFF", "-", "-", "-", "-", base_vgpr, base_total_spill, "pi made no edits"])
+                        continue
+
+                    if pi_st != "OK":
+                        log(f"PARSE_FAIL (pi error after modifying target): {pi_out}")
+                        git_checkout_all()
+                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, pi_out])
+                        if breaker.record("PARSE_FAIL"):
+                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                            return 2
+                        continue
+
+                    log(f"pi responded: {meta}")
+                    cand_src = target_path.read_text(encoding="utf-8")
+                    if cand_src.strip() == current_src.strip():
+                        log("NO_DIFF: candidate is identical to current file")
+                        git_checkout_all()
+                        breaker.record("NO_DIFF")
+                        append_tsv_row(results_path, [ts, iter_idx, "NO_DIFF", "-", "-", "-", "-", base_vgpr, base_total_spill, "whitespace-only or empty diff"])
+                        continue
+
+                    sm = re.search(r"^\s*SUMMARY:\s*(.+)$", pi_out, re.MULTILINE)
+                    summary = sm.group(1).strip()[:120] if sm else "pi candidate edit"
+                    ok, val_err = validate_candidate(cand_src, current_src, target_rel)
+                    if not ok:
+                        log(f"PARSE_FAIL ({summary}): {val_err}")
+                        git_checkout_all()
+                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {val_err}"])
+                        if breaker.record("PARSE_FAIL"):
+                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                            return 2
+                        continue
+                    cand_or_err = cand_src
+                    breaker.record("ACCEPTED")
+                    log(f"proposal accepted for CPU gate: SUMMARY={summary}")
+                else:
+                    user_prompt = build_user_prompt(
+                        target_rel, current_src, base_isa_tbl, recent_tsv, iter_idx, args.min_speedup_pct
+                    )
+                    log(f"proposing edit via {args.endpoint} (model={args.model}, effort={args.reasoning_effort}, max_tokens={args.max_tokens})")
+                    ok, content, err, meta = call_llm(
+                        args.endpoint, args.model, user_prompt,
+                        args.max_tokens, args.reasoning_effort, args.llm_timeout_sec,
+                    )
+                    if not ok:
+                        log(f"PARSE_FAIL: {err}")
+                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, err])
+                        if breaker.record("PARSE_FAIL"):
+                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
+                            return 2
+                        continue
+                    log(f"LLM responded: {meta}")
+
+                    ok, summary, cand_or_err = extract_candidate(content, current_src, target_rel)
+                    if not ok:
+                        log(f"PARSE_FAIL ({summary}): {cand_or_err}")
+                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {cand_or_err}"])
+                        if breaker.record("PARSE_FAIL"):
+                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
+                            return 2
+                        continue
+                    ok, val_err = validate_candidate(cand_or_err, current_src, target_rel)
+                    if not ok:
+                        log(f"PARSE_FAIL ({summary}): {val_err}")
+                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {val_err}"])
+                        if breaker.record("PARSE_FAIL"):
+                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
+                            return 2
+                        continue
+                    breaker.record("ACCEPTED")
+                    log(f"proposal accepted for CPU gate: SUMMARY={summary}")
 
                 # 2. CPU GATE (server stays warm on GPU!)
                 if cand_exe.exists():
@@ -1232,7 +1666,10 @@ def main() -> int:
                     )
         except KeyboardInterrupt:
             log("Interrupted by user; reverting any uncommitted target edits and shutting down server.")
-            git_revert(target_rel)
+            if args.proposer == "pi":
+                git_checkout_all()
+            else:
+                git_revert(target_rel)
             return 130
         finally:
             srv.stop()
