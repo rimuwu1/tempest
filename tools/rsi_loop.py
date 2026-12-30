@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""Single-GPU Recursive Self-Improvement (RSI) harness for HIP kernels on RDNA4.
+
+CPU-only orchestrator (0 VRAM overhead) implementing the safe cycle:
+  1. Propose  : ensure tempest.exe is serving on localhost, send target .cu +
+                AMDGPU ISA report + recent results TSV to /v1/chat/completions,
+                parse & strictly validate a single-file candidate edit.
+  2. CPU Gate : (while server stays warm) apply edit, compile standalone
+                bench_gdn_hip.exe, run kernel_isa_report.py --arch gfx1201,
+                reject & revert on compile error or ANY new scratch spill.
+  3. GPU Gate : cleanly stop tempest.exe, poll free VRAM, run interleaved
+                best vs cand (B, C, C, B, ...) with hard WDDM TDR subprocess
+                timeout (--timeout-sec, default 25s).
+  4. Decide   : KEEP & git commit ONLY if oracle PASS on all shapes AND
+                geometric-mean speedup > --min-speedup-pct (1.5%) AND no shape
+                regresses > --max-regress-pct (0.5%). Otherwise revert.
+  5. Log      : append structured row to --results TSV. Reload server on next
+                iteration; always shut down cleanly on exit/KeyboardInterrupt.
+
+Usage:
+    python tools/rsi_loop.py --max-iters 3
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import pathlib
+import re
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import kernel_isa_report as kir  # noqa: E402
+
+# Protected hot paths from TEMPEST_FORK.md / scripts/ci_guards.py (never editable by RSI).
+PROTECTED_PATHS = {
+    "src/models/qwen4exp/kernels/hc_fp8_mix.cu",
+    "src/models/qwen4exp/kernels/shared_expert.cu",
+    "src/models/qwen4exp/kernels/dec_moe_vram.cu",
+    "src/models/qwen4exp/kernels/dec_moe.cuh",
+    "src/models/qwen4exp/kernels/dec_moe_kernels.cuh",
+    "src/kernels/cuda/elementwise.cu",
+    "src/models/qwen4exp/decode/verify/execution.cpp",
+    "src/models/qwen4exp/decode/verify/diagnostics.cpp",
+    "src/models/qwen4exp/decode/mtp/load.cpp",
+    "src/models/qwen4exp/decode/mtp/draft.cpp",
+    "src/models/qwen4exp/kernels/native_router.cu",
+    "src/models/museglimmer/kernels/attn.cu",
+}
+
+FORBIDDEN_CODE_PATTERNS = [
+    r"__builtin_nontemporal_load",
+    r"\bdecode8_q4\b",
+    r"\bld_k\b",
+    r"\bld_ks\b",
+]
+
+TSV_HEADER = [
+    "timestamp",
+    "iter",
+    "status",
+    "baseline_us",
+    "cand_us",
+    "speedup_pct",
+    "gbps",
+    "vgprs",
+    "spills",
+    "summary",
+]
+
+SYSTEM_PROMPT = (
+    "You are an expert AMD RDNA4 (gfx1201, Wave32) HIP kernel optimization engineer. "
+    "You optimize a single self-contained HIP `.cu` file while preserving exact numerical "
+    "semantics, API signatures, and thread-safety invariants. "
+    "Always respond with:\n"
+    "1. One line: `SUMMARY: <concise description of the single optimization>`\n"
+    "2. One complete fenced code block (` ```cpp ` ... ` ``` `) containing the ENTIRE "
+    "replacement content for the target file (no ellipses, no omitted code, no other files)."
+)
+
+
+def log(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%H:%M:%S")
+    print(f"[rsi {ts}] {msg}", flush=True)
+
+
+def rel_posix(p: pathlib.Path) -> str:
+    return p.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+
+
+def find_default_exe() -> pathlib.Path:
+    for rel in ("bin/tempest.exe", "build-rdna4/tempest.exe", "build/tempest.exe"):
+        cand = REPO_ROOT / rel
+        if cand.is_file():
+            return cand
+    return REPO_ROOT / "bin" / "tempest.exe"
+
+
+def find_default_model() -> pathlib.Path:
+    env = os.environ.get("TEMPEST_RSI_MODEL")
+    if env:
+        return pathlib.Path(env)
+    return REPO_ROOT.parent / "caldera-models" / "Swift-Qwen4-35B-A3B-NVFP4.basalt"
+
+
+def find_default_config() -> pathlib.Path:
+    env = os.environ.get("TEMPEST_RSI_CONFIG")
+    if env:
+        return pathlib.Path(env)
+    return REPO_ROOT.parent / "scratch-bench" / "bb-swift-nvfp4.json"
+
+
+def build_rocm_env(rocm: pathlib.Path | None) -> dict[str, str]:
+    env = kir.ensure_msvc_env()
+    extra_bins: list[str] = []
+    py_scripts = pathlib.Path(sys.executable).resolve().parent
+    if py_scripts.is_dir():
+        extra_bins.append(str(py_scripts))
+    if rocm is not None:
+        sp = rocm.parent
+        for sub in (
+            sp / "_rocm_sdk_core" / "bin",
+            sp / "_rocm_sdk_libraries_custom" / "bin",
+            rocm / "bin",
+        ):
+            if sub.is_dir():
+                extra_bins.append(str(sub))
+    if extra_bins:
+        env["PATH"] = os.pathsep.join(extra_bins) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def compile_bench(
+    compiler: str,
+    rocm: pathlib.Path | None,
+    arch: str,
+    bench_src: pathlib.Path,
+    target_cu: pathlib.Path,
+    out_exe: pathlib.Path,
+    env: dict[str, str],
+    timeout_sec: int = 120,
+) -> tuple[bool, str, float]:
+    cmd = [
+        compiler,
+        "-x", "hip",
+        "-O3",
+        "-DNDEBUG",
+        "-std=c++20",
+        f"--offload-arch={arch}",
+        "-DBASALT_BACKEND_HIP=1",
+        "-D__HIP_PLATFORM_AMD__=1",
+        "-D__HIP_ROCclr__=1",
+        f"-I{REPO_ROOT / 'include'}",
+        f"-I{REPO_ROOT / 'include' / 'basalt' / 'gpu' / 'hip_shim'}",
+        f"-I{REPO_ROOT / 'src'}",
+    ]
+    if rocm is not None:
+        cmd.extend([
+            f"--rocm-path={rocm}",
+            f"--rocm-device-lib-path={rocm / 'lib' / 'llvm' / 'amdgcn' / 'bitcode'}",
+            "-isystem", str(rocm / "include"),
+        ])
+    if os.name == "nt":
+        for inc in env.get("INCLUDE", "").split(";"):
+            inc = inc.strip()
+            if inc and pathlib.Path(inc).is_dir():
+                cmd.extend(["-isystem", inc])
+    cmd.extend([str(bench_src), str(target_cu), "-o", str(out_exe)])
+    t0 = time.perf_counter()
+    try:
+        r = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        return False, f"compile timed out after {timeout_sec}s", time.perf_counter() - t0
+    elapsed = time.perf_counter() - t0
+    if r.returncode != 0 or not out_exe.is_file():
+        tail = (r.stderr or r.stdout or "")[-2000:]
+        return False, f"compile failed (rc={r.returncode}):\n{tail}", elapsed
+    return True, "", elapsed
+
+
+def isa_metrics(
+    compiler: str,
+    rocm: pathlib.Path | None,
+    arch: str,
+    target_cu: pathlib.Path,
+    env: dict[str, str],
+) -> tuple[bool, int, int, int, str]:
+    """Return (ok, max_vgpr, max_spill, total_spill, table_text_or_err)."""
+    rows, err = kir.compile_and_parse(compiler, rocm, arch, target_cu, None, env)
+    if err or not rows:
+        return False, 0, 0, 0, err or "no kernels found in ISA report"
+    max_vgpr = max(r.vgprs for r in rows)
+    max_spill = max(r.scratch_bytes for r in rows)
+    total_spill = sum(r.scratch_bytes for r in rows)
+    lines = [f"{'Kernel':<48} {'VGPR':>5} {'SGPR':>5} {'LDS':>7} {'Spill':>7} {'W/SIMD':>6}"]
+    for r in sorted(rows, key=lambda x: (-x.scratch_bytes, -x.vgprs, x.name)):
+        lines.append(
+            f"{kir.short_name(r.name, 48):<48} {r.vgprs:>5} {r.sgprs:>5} "
+            f"{r.lds_bytes:>7} {r.scratch_bytes:>7} {r.waves_per_simd:>6}"
+        )
+    return True, max_vgpr, max_spill, total_spill, "\n".join(lines)
+
+
+def port_is_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def parse_endpoint_host_port(endpoint: str) -> tuple[str, int]:
+    m = re.match(r"^https?://([^/:]+):(\d+)", endpoint)
+    if not m:
+        raise ValueError(f"Cannot parse host:port from endpoint: {endpoint}")
+    return m.group(1), int(m.group(2))
+
+
+def http_get_json(url: str, timeout: float = 5.0) -> Any:
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+class ServerManager:
+    def __init__(self, args: argparse.Namespace, env: dict[str, str], log_dir: pathlib.Path):
+        self.args = args
+        self.env = env
+        self.log_dir = log_dir
+        self.host, self.port = parse_endpoint_host_port(args.endpoint)
+        self.proc: subprocess.Popen[str] | None = None
+        self.out_f: Any = None
+        self.err_f: Any = None
+        self.out_path: pathlib.Path | None = None
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self, tag: str) -> None:
+        if self.is_alive() and port_is_open(self.host, self.port):
+            log(f"server already running (pid={self.proc.pid}, port={self.port})")
+            return
+        if port_is_open(self.host, self.port):
+            raise RuntimeError(
+                f"Port {self.host}:{self.port} is already in use by an external process; "
+                "stop it first so the RSI harness can safely unload/reload VRAM."
+            )
+        exe = pathlib.Path(self.args.exe)
+        cfg = pathlib.Path(self.args.config)
+        prof = pathlib.Path(self.args.profile)
+        if not exe.is_file():
+            raise FileNotFoundError(f"tempest.exe not found: {exe}")
+        if not cfg.is_file():
+            raise FileNotFoundError(f"config JSON not found: {cfg}")
+        cmd = [
+            str(exe), "serve",
+            "--config", str(cfg),
+            "--vision", "dynamic",
+            "--media-cache",
+            "--fit-max-tokens",
+            "--kv", self.args.kv,
+            "--resident-budget-gib", str(self.args.resident_budget_gib),
+            "--spec", str(self.args.spec),
+        ]
+        if prof.is_file():
+            cmd.extend(["--expert-profile", str(prof)])
+
+        self.out_path = self.log_dir / f"srv_{tag}.out"
+        err_path = self.log_dir / f"srv_{tag}.err"
+        self.out_f = open(self.out_path, "w", encoding="utf-8")
+        self.err_f = open(err_path, "w", encoding="utf-8")
+        log(f"starting server [{tag}]: {' '.join(cmd)}")
+        t0 = time.perf_counter()
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO_ROOT),
+            env=self.env,
+            stdout=self.out_f,
+            stderr=self.err_f,
+            text=True,
+        )
+        deadline = time.monotonic() + self.args.server_start_timeout
+        loaded = False
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                rc = self.proc.returncode
+                self._close_files()
+                tail = self.out_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+                err_tail = err_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+                raise RuntimeError(f"tempest.exe exited early (rc={rc})\nstdout:\n{tail}\nstderr:\n{err_tail}")
+            txt = self.out_path.read_text(encoding="utf-8", errors="replace")
+            if "weights  loaded" in txt:
+                loaded = True
+                if port_is_open(self.host, self.port):
+                    try:
+                        http_get_json(f"{self.args.endpoint.rstrip('/')}/models", timeout=3.0)
+                        break
+                    except Exception:
+                        pass
+            time.sleep(1.5)
+        else:
+            self.stop()
+            raise RuntimeError(f"tempest.exe failed to become ready within {self.args.server_start_timeout}s")
+
+        elapsed = time.perf_counter() - t0
+        txt = self.out_path.read_text(encoding="utf-8", errors="replace")
+        ssd_lines = [l.strip() for l in txt.splitlines() if "ssd" in l.lower() or "placed" in l.lower() or "loaded" in l.lower()]
+        ssd_spill = any(re.search(r"ssd\s*=\s*(?:[1-9]|0\.\d*[1-9])|spill\s*[:=]?\s*(?:[1-9]|0\.\d*[1-9])", l, re.IGNORECASE) for l in ssd_lines)
+        if not loaded:
+            raise RuntimeError("Server did not emit 'weights  loaded'")
+        log(f"server ready in {elapsed:.1f}s (pid={self.proc.pid}, ssd_spill_detected={ssd_spill})")
+        for l in ssd_lines[:6]:
+            log(f"  startup: {l}")
+        if ssd_spill:
+            self.stop()
+            raise RuntimeError("Detected non-zero SSD spill on startup; aborting RSI loop.")
+
+    def _close_files(self) -> None:
+        for f in (self.out_f, self.err_f):
+            if f is not None:
+                try:
+                    f.close()
+                except Exception:
+                    pass
+        self.out_f = None
+        self.err_f = None
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            pid = self.proc.pid
+            if self.proc.poll() is None:
+                log(f"stopping server (pid={pid})")
+                try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    log(f"server pid={pid} did not terminate in 12s; killing")
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+            self.proc = None
+        self._close_files()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and port_is_open(self.host, self.port):
+            time.sleep(0.25)
+        if port_is_open(self.host, self.port):
+            log(f"WARNING: port {self.port} still open after stop")
+        else:
+            log(f"server stopped cleanly (port {self.port} closed)")
+
+
+def poll_free_vram(bench_exe: pathlib.Path, env: dict[str, str], min_mib: float = 10000.0, timeout_sec: float = 15.0) -> float:
+    deadline = time.monotonic() + timeout_sec
+    last_free = 0.0
+    while time.monotonic() < deadline:
+        try:
+            r = subprocess.run(
+                [str(bench_exe), "--free-vram", "--json"],
+                env=env, text=True, capture_output=True, timeout=10,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                obj = json.loads(r.stdout.strip().splitlines()[-1])
+                last_free = float(obj.get("free_vram_mib", 0.0))
+                if last_free >= min_mib:
+                    return last_free
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return last_free
+
+
+def read_last_tsv_rows(tsv_path: pathlib.Path, limit: int = 10) -> str:
+    if not tsv_path.is_file():
+        return "(none yet)"
+    lines = [l for l in tsv_path.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+    if len(lines) <= 1:
+        return "(none yet)"
+    hdr = lines[0]
+    tail = lines[1:][-limit:]
+    return "\n".join([hdr, *tail])
+
+
+def append_tsv_row(tsv_path: pathlib.Path, row: list[Any]) -> None:
+    tsv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_hdr = not tsv_path.is_file() or tsv_path.stat().st_size == 0
+    with open(tsv_path, "a", encoding="utf-8", newline="\n") as f:
+        if write_hdr:
+            f.write("\t".join(TSV_HEADER) + "\n")
+        clean = [str(x).replace("\t", " ").replace("\r", " ").replace("\n", " ") for x in row]
+        f.write("\t".join(clean) + "\n")
+        f.flush()
+
+
+def build_user_prompt(
+    target_rel: str,
+    src_text: str,
+    isa_table: str,
+    recent_tsv: str,
+    iter_idx: int,
+    min_speedup_pct: float,
+) -> str:
+    return f"""Iteration {iter_idx}: Optimize `{target_rel}` for AMD RX 9070 XT (`gfx1201`, Wave32).
+
+Hardware & Kernel Context:
+- Target GPU: gfx1201 (Wave32, 1536 VGPRs/SIMD, 24 VGPR alloc granularity, 64 KiB LDS/CU, 128 KiB LDS/WGP, ~644 GB/s HBM, 64 MiB Infinity Cache).
+- Benchmark shapes: Qwen4-35B-A3B `kA3b`: `n_embd=2048` (`NJ=8`), `h_k=16`, `h_v=32`, `C=8192`, `state_dim=128`, `d_conv=4`, `eps=1e-6f`, `gate_act=GdnGate::Sigmoid`.
+- Evaluated at `T=1` (`single_in_place=true`), `T=4` (`single_in_place=false`), `T=8` (`single_in_place=false`), across 30 GDN layers (~63 MiB state pool).
+- Keep gate: 0 new scratch spills, strict CPU FP32 oracle PASS on `T=1,4,8` (including `g_gdn_key_done` reset check across two `T=1` calls!), geometric-mean speedup > {min_speedup_pct:.1f}%, and NO single `T` regressing > 0.5%.
+
+Current AMDGPU ISA Report (`gfx1201`):
+```
+{isa_table}
+```
+
+Recent RSI Results (last 10 rows):
+```tsv
+{recent_tsv}
+```
+
+Optimization Rules:
+- Try ONE focused, high-leverage hypothesis that has not already failed in the table above.
+- Keep EXACT function signatures (`dec_gdn_rec_hip_supported`, `dec_gdn_rec_hip`), namespace `basalt::kernels`, and exact `#include` headers.
+- Do NOT introduce any forbidden intrinsics (`__builtin_nontemporal_load`, etc.) or touch any other file.
+- Do NOT break `single_in_place` semantics or the `g_gdn_key_done` atomic counter reset when `vr = h_v / h_k > 1`.
+- Promising ideas to consider: lowering VGPRs below a 24-VGPR occupancy step (146 -> 120 or 144), eliminating redundant `__syncthreads()`, caching `sm.kn[t]` / `sm.qn[t]` in registers across loops, avoiding unnecessary `red_kv`/`red_o` LDS traffic using Wave32 `__shfl_xor_sync` or vectorized `float4` state load/store, hoisting loop-invariant math, reducing divergence in conv1d/L2 norm, or tuning `__launch_bounds__` / unroll pragmas.
+
+Output format (strict):
+1. First line: `SUMMARY: <short 1-line description of your change>`
+2. Then ONE fenced C++ code block (` ```cpp ` ... ` ``` `) containing the ENTIRE replacement file for `{target_rel}`. No other text or code blocks.
+
+Current `{target_rel}`:
+```cpp
+{src_text}
+```
+"""
+
+
+def call_llm(
+    endpoint: str,
+    model: str,
+    user_prompt: str,
+    max_tokens: int,
+    reasoning_effort: str,
+    timeout_sec: int,
+) -> tuple[bool, str, str, dict[str, Any]]:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.4,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    if reasoning_effort and reasoning_effort != "default":
+        payload["reasoning_effort"] = reasoning_effort
+    url = f"{endpoint.rstrip('/')}/chat/completions"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            obj = json.loads(resp.read().decode("utf-8", "replace"))
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        return False, "", f"LLM request failed after {time.perf_counter()-t0:.1f}s: {exc}", {}
+    elapsed = time.perf_counter() - t0
+    choices = obj.get("choices") or []
+    if not choices:
+        return False, "", f"LLM returned empty choices ({elapsed:.1f}s)", obj.get("usage") or {}
+    msg = choices[0].get("message") or {}
+    content = msg.get("content") or ""
+    reasoning = msg.get("reasoning_content") or ""
+    finish = choices[0].get("finish_reason") or ""
+    usage = obj.get("usage") or {}
+    meta = {
+        "elapsed_s": round(elapsed, 2),
+        "finish_reason": finish,
+        "prompt_tokens": usage.get("prompt_tokens", 0),
+        "completion_tokens": usage.get("completion_tokens", 0),
+        "reasoning_chars": len(reasoning),
+        "content_chars": len(content),
+    }
+    return True, content, "", meta
+
+
+def extract_candidate(content: str, current_src: str, target_rel: str) -> tuple[bool, str, str]:
+    """Return (ok, summary, candidate_code_or_error)."""
+    summary = ""
+    sm = re.search(r"^\s*SUMMARY:\s*(.+)$", content, re.MULTILINE)
+    if sm:
+        summary = sm.group(1).strip()[:120]
+
+    # Prefer full-file fenced C++/CUDA block.
+    blocks = re.findall(r"```(?:cpp|c\+\+|cuda|hip|cu)?\s*\n(.*?)```", content, re.DOTALL | re.IGNORECASE)
+    if not blocks:
+        return False, summary, "no fenced code block found in response"
+
+    # Check if a unified diff was emitted instead of a full file.
+    diff_blocks = re.findall(r"```diff\s*\n(.*?)```", content, re.DOTALL | re.IGNORECASE)
+    if diff_blocks and len(blocks) == len(diff_blocks):
+        diff_txt = diff_blocks[-1]
+        touched = re.findall(r"^\+\+\+\s+(?:b/)?(\S+)", diff_txt, re.MULTILINE)
+        if not touched:
+            return False, summary, "diff block missing +++ target path"
+        for tf in touched:
+            norm = tf.replace("\\", "/")
+            if norm != target_rel:
+                return False, summary, f"diff touches disallowed file: {norm}"
+        return False, summary, "unified diff received without git apply context (expected full file)"
+
+    # Pick the largest non-diff block as the full replacement.
+    cand = max(blocks, key=len)
+    if len(cand.strip()) < 200:
+        return False, summary, f"code block too small ({len(cand.strip())} chars)"
+    return True, summary or "candidate edit", cand
+
+
+def validate_candidate(cand: str, current_src: str, target_rel: str) -> tuple[bool, str]:
+    required = [
+        "namespace basalt::kernels",
+        "dec_gdn_rec_hip_supported",
+        "dec_gdn_rec_hip",
+        "g_gdn_key_done",
+        "basalt/models/qwen4exp/kernels/gdn_dec_hip.hpp",
+    ]
+    for tok in required:
+        if tok not in cand:
+            return False, f"missing required symbol/header: {tok}"
+    if cand.strip() == current_src.strip():
+        return False, "candidate is identical to current file"
+    for pat in FORBIDDEN_CODE_PATTERNS:
+        if re.search(pat, cand):
+            return False, f"contains forbidden pattern: {pat}"
+    for prot in PROTECTED_PATHS:
+        if prot != target_rel and prot in cand:
+            return False, f"references protected file: {prot}"
+    # Reject adding unexpected #include lines pointing at arbitrary external paths.
+    cur_incs = set(re.findall(r'^\s*#include\s+[<"][^>"]+[>"]', current_src, re.MULTILINE))
+    cand_incs = set(re.findall(r'^\s*#include\s+[<"][^>"]+[>"]', cand, re.MULTILINE))
+    extra_incs = cand_incs - cur_incs
+    allowed_extra = {"<algorithm>", "<hip/hip_fp16.h>", "<hip/hip_runtime.h>", "<type_traits>"}
+    for inc in extra_incs:
+        inc_hdr = inc.split(None, 1)[1].strip()
+        if inc_hdr not in allowed_extra:
+            return False, f"disallowed new #include: {inc_hdr}"
+    return True, ""
+
+
+def git_revert(target_rel: str) -> None:
+    subprocess.run(["git", "checkout", "--", target_rel], cwd=REPO_ROOT, check=False)
+
+
+def git_commit_keep(target_rel: str, iter_idx: int, gmean_pct: float, summary: str) -> tuple[bool, str]:
+    r1 = subprocess.run(["git", "add", "--", target_rel], cwd=REPO_ROOT, text=True, capture_output=True)
+    if r1.returncode != 0:
+        return False, r1.stderr.strip()
+    msg = f"perf(qwen4exp): rsi iter {iter_idx} gdn_dec_hip (+{gmean_pct:.2f}%): {summary[:72]}"
+    r2 = subprocess.run(["git", "commit", "-m", msg], cwd=REPO_ROOT, text=True, capture_output=True)
+    if r2.returncode != 0:
+        return False, (r2.stderr or r2.stdout).strip()
+    return True, msg
+
+
+def run_bench_once(exe: pathlib.Path, env: dict[str, str], iters: int, warmup: int, shapes: str, timeout_sec: int) -> tuple[str, dict[str, Any] | None, str]:
+    """Return (status, parsed_json, err) where status in {'OK','ORACLE_FAIL','TIMEOUT','ERROR'}."""
+    cmd = [
+        str(exe),
+        "--shapes", shapes,
+        "--iters", str(iters),
+        "--warmup", str(warmup),
+        "--json",
+    ]
+    try:
+        r = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT", None, f"timed out after {timeout_sec}s (WDDM TDR guard)"
+    stdout = r.stdout.strip()
+    parsed = None
+    if stdout:
+        try:
+            parsed = json.loads(stdout)
+        except json.JSONDecodeError:
+            parsed = None
+    if r.returncode == 2 or (parsed is not None and not parsed.get("oracle_pass", False)):
+        reason = "oracle failed"
+        if parsed:
+            for item in parsed.get("results", []):
+                if not item.get("oracle_pass", True):
+                    reason = f"T={item.get('T')} oracle FAIL: {item.get('fail_reason', 'unknown')}"
+                    break
+        return "ORACLE_FAIL", parsed, reason
+    if r.returncode != 0 or parsed is None:
+        return "ERROR", parsed, f"rc={r.returncode} stderr={r.stderr[-400:]}"
+    return "OK", parsed, ""
+
+
+def run_interleaved_ab(
+    best_exe: pathlib.Path,
+    cand_exe: pathlib.Path,
+    env: dict[str, str],
+    pairs: int,
+    iters: int,
+    warmup: int,
+    shapes: str,
+    timeout_sec: int,
+) -> tuple[str, dict[int, float], dict[int, float], dict[int, float], str]:
+    """Run interleaved B, C, C, B pattern for `pairs` rounds (each round runs 1 B + 1 C or 2 B + 2 C)."""
+    # Use classic ABBA counterbalanced sequence: pairs=3 -> B, C, C, B, B, C (3 samples each per exe).
+    seq: list[tuple[str, pathlib.Path]] = []
+    for p in range(pairs):
+        if p % 2 == 0:
+            seq.extend([("B", best_exe), ("C", cand_exe)])
+        else:
+            seq.extend([("C", cand_exe), ("B", best_exe)])
+
+    b_times: dict[int, list[float]] = {}
+    c_times: dict[int, list[float]] = {}
+    c_gbps: dict[int, list[float]] = {}
+
+    for idx, (label, exe) in enumerate(seq, 1):
+        st, obj, err = run_bench_once(exe, env, iters, warmup, shapes, timeout_sec)
+        if st != "OK" or obj is None:
+            return st, {}, {}, {}, f"{label} run {idx}/{len(seq)} {st}: {err}"
+        parts = []
+        for item in obj["results"]:
+            T = int(item["T"])
+            us = float(item["median_us"])
+            gbps = float(item["gbps"])
+            if label == "B":
+                b_times.setdefault(T, []).append(us)
+            else:
+                c_times.setdefault(T, []).append(us)
+                c_gbps.setdefault(T, []).append(gbps)
+            parts.append(f"T={T}:{us:.3f}us({gbps:.1f}GB/s)")
+        log(f"  bench [{idx}/{len(seq)} {label}] " + "  ".join(parts))
+
+    b_med = {T: statistics.median(vs) for T, vs in sorted(b_times.items())}
+    c_med = {T: statistics.median(vs) for T, vs in sorted(c_times.items())}
+    c_bw = {T: statistics.median(vs) for T, vs in sorted(c_gbps.items())}
+    return "OK", b_med, c_med, c_bw, ""
+
+
+def fmt_shape_us(d: dict[int, float]) -> str:
+    if not d:
+        return "-"
+    return "/".join(f"{T}:{d[T]:.3f}" for T in sorted(d))
+
+
+def gmean_speedup_pct(b_med: dict[int, float], c_med: dict[int, float]) -> tuple[float, dict[int, float]]:
+    per_t: dict[int, float] = {}
+    ratios: list[float] = []
+    for T in sorted(b_med):
+        if T not in c_med or c_med[T] <= 0 or b_med[T] <= 0:
+            continue
+        r = b_med[T] / c_med[T]
+        ratios.append(r)
+        per_t[T] = (b_med[T] - c_med[T]) / b_med[T] * 100.0
+    if not ratios:
+        return 0.0, per_t
+    gm = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
+    return (gm - 1.0) * 100.0, per_t
+
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Single-GPU RSI optimization loop for HIP kernels")
+    ap.add_argument("--max-iters", type=int, default=3)
+    ap.add_argument("--target", default="src/models/qwen4exp/kernels/gdn_dec_hip.cu")
+    ap.add_argument("--bench-src", default="tools/bench_gdn_hip.cpp")
+    ap.add_argument("--endpoint", default="http://127.0.0.1:11439/v1")
+    ap.add_argument("--model", default="qwen4-35b-a3b")
+    ap.add_argument("--min-speedup-pct", type=float, default=1.5)
+    ap.add_argument("--max-regress-pct", type=float, default=0.5)
+    ap.add_argument("--timeout-sec", type=int, default=25)
+    ap.add_argument("--pairs", type=int, default=3, help="Interleaved B/C pairs (3 => 3 best + 3 cand runs)")
+    ap.add_argument("--bench-iters", type=int, default=100)
+    ap.add_argument("--bench-warmup", type=int, default=60)
+    ap.add_argument("--shapes", default="1,4,8")
+    ap.add_argument("--results", default="tools/rsi_results.tsv")
+    ap.add_argument("--arch", default="gfx1201")
+    ap.add_argument("--exe", default=str(find_default_exe()))
+    ap.add_argument("--config", default=str(find_default_config()))
+    ap.add_argument("--profile", default=str(REPO_ROOT / "data" / "profiles" / "qwen4exp-40x256.prof"))
+    ap.add_argument("--kv", default="nvfp4")
+    ap.add_argument("--resident-budget-gib", type=int, default=12)
+    ap.add_argument("--spec", type=int, default=8)
+    ap.add_argument("--max-tokens", type=int, default=16384)
+    ap.add_argument("--reasoning-effort", default="xhigh")
+    ap.add_argument("--llm-timeout-sec", type=int, default=420)
+    ap.add_argument("--server-start-timeout", type=int, default=180)
+    ap.add_argument("--no-commit", action="store_true")
+    return ap.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    target_path = (REPO_ROOT / args.target).resolve() if not pathlib.Path(args.target).is_absolute() else pathlib.Path(args.target).resolve()
+    bench_src = (REPO_ROOT / args.bench_src).resolve() if not pathlib.Path(args.bench_src).is_absolute() else pathlib.Path(args.bench_src).resolve()
+    results_path = (REPO_ROOT / args.results).resolve() if not pathlib.Path(args.results).is_absolute() else pathlib.Path(args.results).resolve()
+    target_rel = rel_posix(target_path)
+
+    if target_rel in PROTECTED_PATHS:
+        log(f"ERROR: refusing to edit protected hot path: {target_rel}")
+        return 1
+    if not target_path.is_file():
+        log(f"ERROR: target file not found: {target_path}")
+        return 1
+    if not bench_src.is_file():
+        log(f"ERROR: bench source not found: {bench_src}")
+        return 1
+
+    diff_chk = subprocess.run(["git", "diff", "--quiet", "--", target_rel], cwd=REPO_ROOT)
+    if diff_chk.returncode != 0:
+        log(f"ERROR: target file has uncommitted edits: {target_rel}; commit or revert first.")
+        return 1
+
+    compiler, rocm, _ = kir.find_toolchain()
+    env = build_rocm_env(rocm)
+    log(f"toolchain: {compiler} | arch={args.arch} | target={target_rel} | max_iters={args.max_iters}")
+
+    with tempfile.TemporaryDirectory(prefix="tempest_rsi_") as tmp_s:
+        tmp = pathlib.Path(tmp_s)
+        best_exe = tmp / "bench_best.exe"
+        cand_exe = tmp / "bench_cand.exe"
+
+        # Baseline ISA + compile.
+        ok, base_vgpr, base_max_spill, base_total_spill, base_isa_tbl = isa_metrics(
+            compiler, rocm, args.arch, target_path, env
+        )
+        if not ok:
+            log(f"ERROR: baseline ISA report failed:\n{base_isa_tbl}")
+            return 1
+        log(f"baseline ISA: max_vgpr={base_vgpr} max_spill={base_max_spill} total_spill={base_total_spill}")
+
+        ok, err, comp_s = compile_bench(compiler, rocm, args.arch, bench_src, target_path, best_exe, env)
+        if not ok:
+            log(f"ERROR: baseline bench compile failed:\n{err}")
+            return 1
+        log(f"baseline bench compiled in {comp_s:.2f}s -> {best_exe.name}")
+
+        srv = ServerManager(args, env, tmp)
+        try:
+            for iter_idx in range(1, args.max_iters + 1):
+                ts = dt.datetime.now().isoformat(timespec="seconds")
+                log(f"================ ITER {iter_idx}/{args.max_iters} ================")
+
+                # 1. PROPOSE (ensure tempest.exe is loaded and ready)
+                srv.start(f"iter{iter_idx}")
+                current_src = target_path.read_text(encoding="utf-8")
+                recent_tsv = read_last_tsv_rows(results_path, limit=10)
+                user_prompt = build_user_prompt(
+                    target_rel, current_src, base_isa_tbl, recent_tsv, iter_idx, args.min_speedup_pct
+                )
+                log(f"proposing edit via {args.endpoint} (model={args.model}, effort={args.reasoning_effort}, max_tokens={args.max_tokens})")
+                ok, content, err, meta = call_llm(
+                    args.endpoint, args.model, user_prompt,
+                    args.max_tokens, args.reasoning_effort, args.llm_timeout_sec,
+                )
+                if not ok:
+                    log(f"PARSE_FAIL: {err}")
+                    append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, err])
+                    continue
+                log(f"LLM responded: {meta}")
+
+                ok, summary, cand_or_err = extract_candidate(content, current_src, target_rel)
+                if not ok:
+                    log(f"PARSE_FAIL ({summary}): {cand_or_err}")
+                    append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {cand_or_err}"])
+                    continue
+                ok, val_err = validate_candidate(cand_or_err, current_src, target_rel)
+                if not ok:
+                    log(f"PARSE_FAIL ({summary}): {val_err}")
+                    append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {val_err}"])
+                    continue
+                log(f"proposal accepted for CPU gate: SUMMARY={summary}")
+
+                # 2. CPU GATE (server stays warm on GPU!)
+                if cand_exe.exists():
+                    cand_exe.unlink()
+                target_path.write_text(cand_or_err, encoding="utf-8", newline="\n")
+                ok, comp_err, comp_s = compile_bench(compiler, rocm, args.arch, bench_src, target_path, cand_exe, env)
+                if not ok:
+                    first_err = comp_err.splitlines()[-1] if comp_err.splitlines() else comp_err
+                    log(f"REVERT_COMPILE ({comp_s:.2f}s): {first_err}")
+                    git_revert(target_rel)
+                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_COMPILE", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary} | {first_err[:120]}"])
+                    continue
+                log(f"CPU gate compile PASS in {comp_s:.2f}s")
+
+                ok, cand_vgpr, cand_max_spill, cand_total_spill, cand_isa_tbl = isa_metrics(
+                    compiler, rocm, args.arch, target_path, env
+                )
+                if not ok:
+                    log(f"REVERT_COMPILE (ISA): {cand_isa_tbl}")
+                    git_revert(target_rel)
+                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_COMPILE", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary} | ISA failed"])
+                    continue
+                if cand_max_spill > base_max_spill or cand_total_spill > base_total_spill:
+                    log(f"REVERT_SPILL: vgpr={cand_vgpr} max_spill={cand_max_spill}>{base_max_spill} total_spill={cand_total_spill}>{base_total_spill}")
+                    git_revert(target_rel)
+                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_SPILL", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{summary} | spill increased"])
+                    continue
+                log(f"CPU gate ISA PASS: vgpr={cand_vgpr} (base {base_vgpr}) spill={cand_total_spill} (base {base_total_spill})")
+
+                # 3. GPU GATE (unload tempest.exe, poll VRAM, interleaved B vs C)
+                srv.stop()
+                free_mib = poll_free_vram(best_exe, env, min_mib=10000.0, timeout_sec=15.0)
+                log(f"GPU idle VRAM free={free_mib:.1f} MiB; running interleaved {args.pairs} pairs (timeout={args.timeout_sec}s/run)")
+
+                st, b_med, c_med, c_bw, b_err = run_interleaved_ab(
+                    best_exe, cand_exe, env, args.pairs, args.bench_iters, args.bench_warmup, args.shapes, args.timeout_sec
+                )
+                if st == "TIMEOUT":
+                    log(f"REVERT_TIMEOUT: {b_err}")
+                    git_revert(target_rel)
+                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_TIMEOUT", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{summary} | {b_err}"])
+                    continue
+                if st == "ORACLE_FAIL":
+                    log(f"REVERT_ORACLE: {b_err}")
+                    git_revert(target_rel)
+                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_ORACLE", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{summary} | {b_err}"])
+                    continue
+                if st != "OK":
+                    log(f"REVERT_ORACLE (runtime error): {b_err}")
+                    git_revert(target_rel)
+                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_ORACLE", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{summary} | {b_err[:120]}"])
+                    continue
+
+                # 4. KEEP / REVERT
+                gm_pct, per_t_pct = gmean_speedup_pct(b_med, c_med)
+                min_t_pct = min(per_t_pct.values()) if per_t_pct else -999.0
+                per_t_str = " ".join(f"T={T}:{per_t_pct[T]:+.2f}%" for T in sorted(per_t_pct))
+                gbps_str = "/".join(f"{T}:{c_bw[T]:.1f}" for T in sorted(c_bw))
+
+                if gm_pct > args.min_speedup_pct and min_t_pct >= -args.max_regress_pct:
+                    log(f"KEEP! gmean={gm_pct:+.2f}% ({per_t_str}) [min>{args.min_speedup_pct}%, worst>=-{args.max_regress_pct}%]")
+                    shutil.copy2(cand_exe, best_exe)
+                    base_vgpr = cand_vgpr
+                    base_max_spill = cand_max_spill
+                    base_total_spill = cand_total_spill
+                    base_isa_tbl = cand_isa_tbl
+                    if not args.no_commit:
+                        ck_ok, ck_msg = git_commit_keep(target_rel, iter_idx, gm_pct, summary)
+                        log(f"git commit: {'OK' if ck_ok else 'FAIL'} ({ck_msg})")
+                    append_tsv_row(
+                        results_path,
+                        [ts, iter_idx, "KEEP", fmt_shape_us(b_med), fmt_shape_us(c_med), f"{gm_pct:+.2f}", gbps_str, cand_vgpr, cand_total_spill, f"{summary} | {per_t_str}"],
+                    )
+                else:
+                    log(f"REVERT_SLOW: gmean={gm_pct:+.2f}% ({per_t_str})")
+                    git_revert(target_rel)
+                    append_tsv_row(
+                        results_path,
+                        [ts, iter_idx, "REVERT_SLOW", fmt_shape_us(b_med), fmt_shape_us(c_med), f"{gm_pct:+.2f}", gbps_str, cand_vgpr, cand_total_spill, f"{summary} | {per_t_str}"],
+                    )
+        except KeyboardInterrupt:
+            log("Interrupted by user; reverting any uncommitted target edits and shutting down server.")
+            git_revert(target_rel)
+            return 130
+        finally:
+            srv.stop()
+
+    log(f"RSI loop finished. Results written to {results_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
