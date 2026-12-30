@@ -76,10 +76,10 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
 #pragma unroll
     for (int r = 0; r < 32; ++r) s[r] = base[r * row_stride];
 
-    // 2. Alpha / beta projections (1 warp per token, exact ab_pair<NJ> order).
+    // 2. Alpha / beta projections (1 warp per token on idle warps 8..15, exact ab_pair<NJ> order).
     const int warp_id = tid >> 5;
-    if (warp_id < T) {
-        const int t = warp_id;
+    if (warp_id >= 8 && warp_id < 8 + T) {
+        const int t = warp_id - 8;
         const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
         const uint4* wa = reinterpret_cast<const uint4*>(a.w_alpha + (size_t) head * a.n_embd);
         const uint4* wb = reinterpret_cast<const uint4*>(a.w_beta + (size_t) head * a.n_embd);
