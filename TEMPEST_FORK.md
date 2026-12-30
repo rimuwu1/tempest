@@ -38,11 +38,11 @@ Before cherry-picking or porting ANY commit from `upstream/main` or `basalt/main
 ### Reporting Rule
 For every sync run, output a compact 4-column triage table (`SHA | Tier | Files / Reason | Disposition`) before applying commits so no commit is ever merged blindly.
 ## Last Audited Hashes
-- **Date:** 2026-12-29
-- **`upstream/main` (`yassinsolim/caldera`):** `1a12bded6`
-- **`basalt/main` (`jesdga95/basalt`):** `f3f0a0d9d`
+- **Date:** 2026-12-30
+- **`upstream/main` (`yassinsolim/caldera`):** `99675e0dd`
+- **`basalt/main` (`jesdga95/basalt`):** `cd68cb7ee`
 - **`basalt/museglimmer-decode`:** `1fdd40b7ca6d1da0649002f146d527ed7f81284f`
-- **`tempest/main`:** Batches K–M (CoW shared-prefix VMM foundation, `ConversationStore` async prefetcher, `--kv-disk` sequential SSD extent coalescing + filled `480K`/`512K` verification; prior `37ce88339`)
+- **`tempest/main`:** 2026-12-30 Sync Batches 1–2 (`b9b2dc560`, `3e10cd082`, `696e6e0f5` + Batch 2 `b1a3c4d03`/`2123969dd`/`34eba97b7`/`8311505f7`; `1e3582fce` audited CUDA/PTX-only, not applied)
 
 ## Protected Hot-Path Files (Intentional Divergences)
 - RX 7600 (`gfx1102`) Windows HIP non-cooperative spinlock & doorbell hardening (`6afbcf6`):
@@ -98,6 +98,10 @@ For every sync run, output a compact 4-column triage table (`SHA | Tier | Files 
 | 2 | Basalt | `2c9214a7c` (`7824d29b`) | `qwen4exp`: with one slot a prompt read keeps its own buffers | Clean cherry-pick; `c217f6fe`/`1b756af7`/`4d39efbc` already in (1B/2D); remaining 18 commits (`2e3f0841`, `eaa4a0a7`, `90ef86c5`, `0a021edb`, `aa1869e2`, `30e6604c`, `8f809276`, `253b1cb6`, `26b3e1d9`, `17b1cd3c`, `06952c99`, `1d5e9d0e`, `79afb4ee`, `79c2faa6`, `1f83d83f`, `ab7517c2`, `531d792c`, `fb4aadd0`) skipped (conflicts/lineage gaps per `git merge-tree`) |
 | 3 | Basalt | `0a7208ec` (#4057) | Fused decode/drafter kernels & verify graphs | **BLOCKED** (re-confirmed via Qwen4 triage `sess_09218fbbd90b`): 59/79 files conflict incl. every `6afbcf6` protected file |
 | A | Basalt/Tempest | `cdcd324d1` (`aa1869e2` + StrideKV + vision) | `kv_stream_warm_seed.cu` (`#4992`), `--kv-disk-stride <N>` (default `1`), `CudaEncoder::unstage()` + on-demand disk-backed vision (`0 B` idle pinned RAM) | `kv_disk_formats_test` PASS; `--kv-disk-stride 0` exit `2`; `q4_0 --kv-disk` 36K dec `129.0 → 136.8 t/s` (`+6.0%`, `stride=1`), `136.9 t/s` (`stride=2`), **`158.4 t/s` (`+22.8%`, `stride=4`)**, 2/2 PASS. Deferred: `30e6604c` (HIP `elastic_kv_floor` returns 0 unconditionally + Tempest `layer.cpp` lacks split fixed-pool/elastic-`idx_pooled` arena layout), `26b3e1d9` (split `expert_tier_*`/`ram_classes` lineage absent) |
+| Sync-1 | Caldera | `b9b2dc560` (`e7fdb8805`), `3e10cd082` (`b34cfa987`) | Back-to-back image / contiguous pad run fix (`session_engine.cpp`) | Clean cherry-picks (`rc=0`); `ci_guards.py` PASS; `tempest.exe` built clean |
+| Sync-1 | Basalt/Caldera | `696e6e0f5` (`858f029b1` adapted; `f1e2308c6`/`d9d9740e0`/`4bef190b5` `startup.cpp` only) | Keep idle solo conversation in RAM (`park_slots()`); Linux-only `gfx103*` runtime defaults (`README.md` skipped; zero Win/`gfx1201` impact). Skipped: `3e3bafc2d` (`hold_calls_` absent, held-call grammar lineage gap), `216dfbb4d` (`slot_window.cpp`/`window_with_tail` absent and `has_stq` excluded) | `ci_guards.py` PASS; `tempest.exe` built clean |
+| Sync-2 | Basalt | `b1a3c4d03`, `2123969dd`, `34eba97b7`, `8311505f7` (adapted) | Overlap DFlash2 solo commit with LM head on single-GPU `dm` (deferred `fl_.on_taps` to `run_end` pre-sync; all `6afbcf6` guards intact) + keep RAM-backed single-card prompt loan across between-round decode turns (`keep_between_loan`, `resident_lent_slots()`, `read_pause` in `slots.cpp`, `d_res` upload on shrink) | `ci_guards.py` PASS; `slot_read_test.exe` PASS; RX 9070 XT 3-run median A/B (Qwen4-35B-A3B `256K` `nvfp4` `spec=8`): `prose` `128.20 → 129.97` (**`+1.38%`**), `code` `190.19 → 212.30` (**`+11.63%`**), `29K t1 pp` `4,730.2 → 4,831.7` (**`+2.15%`**), `29K t1 dec` `144.95 → 164.47` (**`+13.47%`**), `29K t2 dec` `222.87 → 244.89` (**`+9.88%`**), `29K t2 ttft` `0.311 → 0.286s` (`-8.04%`), `391` + `ORION` + `VEGA` PASS |
+| Sync-3 | Basalt | `1e3582fce` (audit only) | `src/prefill/i8_gemm.cu` producer warp spill / L2 odd raster / streaming stores | **NOT APPLIED (CUDA/PTX-only):** only touches `#else` branch (lines 1129–1973: `createpolicy.fractional.L2::evict_first`, `st.global.L1::no_allocate`, `ldmatrix`, `cp.async.mbarrier`) + `tools/spill_baseline.txt`. HIP RDNA3/4 WMMA path (lines 20–1128) untouched. |
 
 ## Batch 2 Audit (2A/2B/2C) — 2026-12-28, upstream `bde86b04`
 Inspected all 11 candidate commits (`git show --stat`, `merge-base --is-ancestor` vs HEAD, `git apply --check`, 3-way `git cherry-pick -n` then abort). **No 2B/2C source files were modified; tree left clean except this doc.** Nothing was ALREADY_IN HEAD (every candidate applies-fresh or conflicts, none is a prior cherry-pick).
