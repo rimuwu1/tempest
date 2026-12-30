@@ -75,12 +75,11 @@ inline size_t integrated_free_bytes(size_t runtime_free, size_t total, uint64_t 
 /// Returns false on non-Windows, when BASALT_DXGI_BUDGET=0, or if DXGI cannot report a valid budget.
 bool dxgi_local_budget_free(size_t total_hint, size_t& budget_free, size_t* budget_total_out = nullptr);
 
-/// Same as gpu_mem_info, for callers that subtract `caller_reserve_bytes` themselves (e.g. expert cache sizing
-/// and post-write shrink checks). On Windows WDDM, DXGI Local.Budget is already reduced below dedicated VRAM by
-/// OS/other-app headroom (and can dip further once a large allocation commits). Crediting back up to
-/// min(caller_reserve_bytes, total - dxgi_budget) prevents double-counting `caller_reserve_bytes` on top of
-/// WDDM's own budget cut while still enforcing usable <= DXGI BudgetFree and <= hip_free - reserve.
-inline cudaError_t gpu_mem_info_for_reserve(size_t* free_bytes, size_t* total_bytes, size_t caller_reserve_bytes) {
+/// Raw device free/total memory from the runtime (and NVML if paging, or available host RAM on an integrated GPU),
+/// without Windows WDDM DXGI.Local.Budget clamping. On Windows WDDM, large post-load commits can cause DXGI.Budget
+/// to drop below CurrentUsage (BudgetFree=0) while hipMemGetInfo still reports hundreds of MiB free; small post-load
+/// graph captures (<=256 MiB) and floor diagnostics use this so a transient BudgetFree=0 does not falsely disable them.
+inline cudaError_t gpu_mem_info_runtime(size_t* free_bytes, size_t* total_bytes) {
     const cudaError_t e = cudaMemGetInfo(free_bytes, total_bytes);
     if (e != cudaSuccess) return e;
     if (!current_device_integrated()) {
@@ -90,6 +89,27 @@ inline cudaError_t gpu_mem_info_for_reserve(size_t* free_bytes, size_t* total_by
                 *free_bytes = std::min(nvml_free, *total_bytes);
             }
         }
+        return e;
+    }
+    size_t own_free = 0, own_total = 0;
+    if (nvml_device_memory(own_free, own_total)) {
+        *total_bytes = std::min(*total_bytes, own_total);
+        *free_bytes = std::min({*free_bytes, own_free, *total_bytes});
+        return e;
+    }
+    *free_bytes = integrated_free_bytes(*free_bytes, *total_bytes, basalt::platform::available_memory());
+    return e;
+}
+
+/// Same as gpu_mem_info, for callers that subtract `caller_reserve_bytes` themselves (e.g. expert cache sizing
+/// and post-write shrink checks). On Windows WDDM, DXGI Local.Budget is already reduced below dedicated VRAM by
+/// OS/other-app headroom (and can dip further once a large allocation commits). Crediting back up to
+/// min(caller_reserve_bytes, total - dxgi_budget) prevents double-counting `caller_reserve_bytes` on top of
+/// WDDM's own budget cut while still enforcing usable <= DXGI BudgetFree and <= hip_free - reserve.
+inline cudaError_t gpu_mem_info_for_reserve(size_t* free_bytes, size_t* total_bytes, size_t caller_reserve_bytes) {
+    const cudaError_t e = gpu_mem_info_runtime(free_bytes, total_bytes);
+    if (e != cudaSuccess) return e;
+    if (!current_device_integrated()) {
 #if defined(_WIN32) && defined(BASALT_BACKEND_HIP)
         size_t dxgi_free = 0, dxgi_budget = 0;
         if (dxgi_local_budget_free(*total_bytes, dxgi_free, &dxgi_budget) && dxgi_budget > 0) {
@@ -101,15 +121,7 @@ inline cudaError_t gpu_mem_info_for_reserve(size_t* free_bytes, size_t* total_by
 #else
         (void) caller_reserve_bytes;
 #endif
-        return e;
     }
-    size_t own_free = 0, own_total = 0;
-    if (nvml_device_memory(own_free, own_total)) {
-        *total_bytes = std::min(*total_bytes, own_total);
-        *free_bytes = std::min({*free_bytes, own_free, *total_bytes});
-        return e;
-    }
-    *free_bytes = integrated_free_bytes(*free_bytes, *total_bytes, basalt::platform::available_memory());
     return e;
 }
 

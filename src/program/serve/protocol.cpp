@@ -478,10 +478,22 @@ int Runtime::init_protocol() {
 // for good
 void Runtime::note_free_vram() {
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    basalt::core::gpu_mem_info_runtime(&free_b, &total_b);
     const int64_t free_mib = (int64_t) (free_b >> 20);
+#if defined(_WIN32) && defined(BASALT_BACKEND_HIP)
+    size_t dxgi_free = 0, dxgi_budget = 0;
+    const bool has_dxgi = basalt::core::dxgi_local_budget_free(total_b, dxgi_free, &dxgi_budget) && dxgi_budget > 0;
+#else
+    size_t dxgi_free = 0;
+    const bool has_dxgi = false;
+#endif
     if (free_mib >= vram_floor_mib()) {
-        basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
+        if (has_dxgi && (dxgi_free >> 20) != (size_t) free_mib) {
+            basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded (DXGI budget headroom %lld MiB)",
+                              (long long) free_mib, (long long) (dxgi_free >> 20));
+        } else {
+            basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
+        }
     } else {
         basalt::log::warn("basalt", "only %lld MiB of VRAM free, requests may stall; close other "
                              "programs that use the GPU", (long long) free_mib);

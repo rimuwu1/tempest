@@ -70,7 +70,7 @@ int64_t Engine::read_kv_vram_room(int side, int64_t reserve) const {
     // (kv_ceiling_note runs inside a stage's kv_fit_side / kv_release_side). One card: -1, no switch.
     const basalt::core::OnDevice on(side > 0 ? stages[(size_t) side - 1]->dev : (stages.empty() ? -1 : 0));
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess && repro_budget(side)) {
+    if (basalt::core::gpu_mem_info_for_reserve(&free_b, &total_b, (size_t) std::max<int64_t>(0, reserve)) != cudaSuccess && repro_budget(side)) {
         (void) cudaGetLastError();
         free_b = 0;
     }
@@ -772,8 +772,16 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     std::optional<basalt::core::OnDevice> dev_on;
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     size_t free_b = 0, total_b = 0;
+    // Small post-load graph captures (<=256 MiB) check runtime free VRAM above reserve so Windows WDDM's
+    // post-commit DXGI BudgetFree=0 does not falsely shrink the cache or block graph capture.
+    const bool small_graph = bytes <= (256ull << 20);
+    auto query_room = [&](size_t* f, size_t* t) {
+        return small_graph
+                   ? basalt::core::gpu_mem_info_runtime(f, t)
+                   : basalt::core::gpu_mem_info_for_reserve(f, t, (size_t) std::max(0, o.vram_reserve_mib) << 20);
+    };
     // a failed query is an error, not a measurement of no room
-    if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
+    if (const cudaError_t me = query_room(&free_b, &total_b); me != cudaSuccess) {
         (void) cudaGetLastError();
         e = std::string(what) + ": the free VRAM query failed (" + cudaGetErrorString(me) + ")";
         return false;
@@ -795,7 +803,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     if (!kv_drain(e)) return false;
     std::string ge;
     if (pipe_give_back(ge)) {   // chain B's memory is free now: the room is read again
-        if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
+        if (const cudaError_t me = query_room(&free_b, &total_b); me != cudaSuccess) {
             (void) cudaGetLastError();
             e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
             return false;
@@ -835,7 +843,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
                       (double) add / 1048576.0, (long long) before, (long long) xc.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (planned) {
-        if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
+        if (const cudaError_t me = query_room(&free_b, &total_b); me != cudaSuccess) {
             (void) cudaGetLastError();
             e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
             return false;

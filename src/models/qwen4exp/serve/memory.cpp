@@ -132,8 +132,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     }
     const auto t0 = Clock::now();
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
     const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
+    basalt::core::gpu_mem_info_for_reserve(&free_b, &total_b, (size_t) std::max<int64_t>(0, want_free));
     const int64_t before = xcache.slots();
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
     const int64_t floor_slots = std::min<int64_t>(xcache.full_slots(),
@@ -249,7 +249,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         }
     }
     relend();
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    basalt::core::gpu_mem_info_for_reserve(&free_b, &total_b, (size_t) std::max<int64_t>(0, want_free));
     // a SLEEP asks for all the cache can give: the reserve it passes for that is no figure to print
     const std::string asked = for_sleep && !bare ? std::string("VRAM given back for the sleep")
                                                  : "VRAM " + std::to_string(reserve) + " MiB kept free";

@@ -110,7 +110,7 @@ void Engine::warm_pipe_graphs() {
         auto free_mib = [&](int dev) {
             const basalt::core::OnDevice on(dev);
             size_t f = 0, t = 0;
-            basalt::core::gpu_mem_info(&f, &t);
+            basalt::core::gpu_mem_info_runtime(&f, &t);
             return (double) f / 1048576.0;
         };
         cudaDeviceSynchronize();
@@ -170,7 +170,7 @@ void Engine::warm_batch_graphs() {
     const auto t0 = Clock::now();
     size_t f0 = 0, f1 = 0, total_b = 0;
     cudaDeviceSynchronize();
-    basalt::core::gpu_mem_info(&f0, &total_b);
+    basalt::core::gpu_mem_info_runtime(&f0, &total_b);
     // the graphs take at most the VRAM the start set aside for them (Options::window_graph_bytes), and leave the reserve
     // and the pool's graph headroom free
     const int64_t keep = ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kGraphHeadroom;
@@ -180,7 +180,7 @@ void Engine::warm_batch_graphs() {
     for (int R = 1; R <= ver.max_t(); ++R) {
         if (R != basalt::core::Verifier::batch_graph_bucket(R, ver.max_t())) continue;
         size_t fr = 0;
-        basalt::core::gpu_mem_info(&fr, &total_b);
+        basalt::core::gpu_mem_info_runtime(&fr, &total_b);
         if ((int64_t) fr < keep + step || (int64_t) f0 - (int64_t) fr + step > o.window_graph_bytes) break;
         if (!ver.capture_batch_rows(R, err)) {
             basalt::log::warn("basalt serve", "batch window graphs: the %d-row window did not capture (%s); later row counts "
@@ -188,12 +188,12 @@ void Engine::warm_batch_graphs() {
             break;
         }
         size_t fa = 0;
-        basalt::core::gpu_mem_info(&fa, &total_b);
+        basalt::core::gpu_mem_info_runtime(&fa, &total_b);
         step = std::max<int64_t>(step, (int64_t) fr - (int64_t) fa);
         ++n;
         last = R;
     }
-    basalt::core::gpu_mem_info(&f1, &total_b);
+    basalt::core::gpu_mem_info_runtime(&f1, &total_b);
     batch_graphs_warm = last == ver.max_t();
     basalt::log::info("basalt serve", "batch window graphs: %d row counts up to %d captured at the start in %.1f s, %.0f MiB%s", n,
                       last, std::chrono::duration<double>(Clock::now() - t0).count(),

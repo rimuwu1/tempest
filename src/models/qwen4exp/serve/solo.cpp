@@ -39,9 +39,12 @@ bool Engine::solo_enter(int b, int64_t pos) {
         bool fresh = sets < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
-            basalt::core::gpu_mem_info(&fb, &tb);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
+            // The first solo graph set (48 MiB) is already reserved above vram_floor_mib() during cache sizing;
+            // use runtime free memory so Windows WDDM's transient DXGI BudgetFree=0 after load does not disable it.
+            if (sets == 0) basalt::core::gpu_mem_info_runtime(&fb, &tb);
+            else basalt::core::gpu_mem_info_for_reserve(&fb, &tb, (size_t) std::max<int64_t>(0, keep));
             fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
