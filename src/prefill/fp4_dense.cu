@@ -19,6 +19,7 @@
 #include "basalt/kernels/silu.cuh"
 
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+#include "basalt/log.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <type_traits>
@@ -705,16 +706,23 @@ void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const
     fp4_swiglu_hip_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
         wgc, wgs, s_gate, wuc, wus, s_up, rows, K, ac, as, gs, tokens, dst, ld);
 }
+static void ck(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        basalt::log::error("basalt", "fp4 dense: %s: %s", what, hipGetErrorString(e));
+        std::exit(1);
+    }
+}
 void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows,
                             int64_t K, const void* act, const float* gs, int64_t tokens, const float* input_scale, void* out,
                             float* out_gs, void* stream) {
     if (tokens <= 0 || rows <= 0) return;
     float* tmp = nullptr;
     const size_t bytes = (size_t) tokens * (size_t) rows * sizeof(float);
-    (void) hipMallocAsync(&tmp, bytes, (hipStream_t) stream);
+    ck(hipMallocAsync(&tmp, bytes, (hipStream_t) stream), "swiglu_quantize_static alloc");
     swiglu_f32(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, tmp, rows, stream);
     quantize_static(tmp, tokens, rows, rows, input_scale, out, out_gs, stream);
-    (void) hipFreeAsync(tmp, (hipStream_t) stream);
+    ck(hipGetLastError(), "swiglu_quantize_static");
+    ck(hipFreeAsync(tmp, (hipStream_t) stream), "swiglu_quantize_static free");
 }
 
 }  // namespace basalt::prefill::fp4_dense
