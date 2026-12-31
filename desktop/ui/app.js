@@ -20,7 +20,6 @@ function switchTab(tab) {
   if (tab === "agents") ensurePaseo(true);
   if (tab === "memory") refreshMemory();
   if (tab === "models") { loadHardwarePresets(); refreshCatalogViews(); }
-  if (tab === "dashboard") refreshDashboard();
   if (tab === "settings" && !engineConfigLoaded) loadEngineConfig();
 }
 document.querySelectorAll("#tabs button").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
@@ -790,11 +789,11 @@ function ipcUnavailable(err) {
 }
 
 let coreProbe = null;
-let daemonStatus = null;
 let engineConfigLoaded = false;
 let onboardingChecked = false;
 let runtimeListenerRegistered = false;
 let downloadListenerRegistered = false;
+let autoRuntimeBusy = false;
 const downloadUIs = new Map(); // id -> Set<{ fill, status, downloadBtn, cancelBtn }>
 
 async function loadCoreProbe() {
@@ -805,8 +804,6 @@ async function loadCoreProbe() {
     throw err;
   }
   renderOnboardingProbe(coreProbe);
-  renderDashboardProbe(coreProbe);
-  renderQuickModelSwitcher(coreProbe);
   return coreProbe;
 }
 
@@ -816,7 +813,7 @@ function showOnboarding() {
   modal.hidden = false;
   modal.classList.add("open");
   loadCoreProbe().then(() => refreshCatalogViews()).catch(err => {
-    const s = $("ob-runtime-status");
+    const s = $("ob-paseo-status");
     if (s) s.textContent = `Probe failed: ${err}`;
   });
 }
@@ -831,9 +828,9 @@ async function maybeShowOnboarding() {
   onboardingChecked = true;
   try {
     const probe = await loadCoreProbe();
-    if (!probe?.runtime?.installed || !(probe?.registered_models || []).length) showOnboarding();
+    const hasRuntime = Boolean(probe?.runtime?.installed || probe?.system_rocm_path);
+    if (!hasRuntime || !(probe?.registered_models || []).length) showOnboarding();
   } catch (err) {
-    // No IPC / probe failure: stay on the dashboard, don't trap the user.
     console.warn("Onboarding probe failed:", err);
   }
 }
@@ -841,7 +838,6 @@ async function maybeShowOnboarding() {
 function renderOnboardingProbe(probe) {
   if (!probe) return;
   const hw = probe.hardware || {};
-  const rt = probe.runtime || {};
   const paseo = probe.paseo || {};
   const set = (id, text) => { const n = $(id); if (n) n.textContent = text; };
   set("ob-gpu", hw.gpu_name || "Unknown GPU");
@@ -849,40 +845,45 @@ function renderOnboardingProbe(probe) {
   set("ob-vram", `${hw.vram_gib ?? "—"} GiB (${hw.vram_mib ?? 0} MiB)`);
   const usable = hw.ram_usable_mib != null ? Math.round(hw.ram_usable_mib / 1024) : null;
   set("ob-ram", `${usable ?? "—"} / ${hw.ram_gib ?? "—"} GiB`);
-  set("ob-rocm", probe.system_rocm_path || rt.system_rocm_path || "none detected");
-  set("ob-node", paseo.system_node_version ? `Node ${paseo.system_node_version}${paseo.system_npm_available ? " + npm" : ""}` : "not detected");
-  set("ob-paseo", paseo.installed ? `installed (${paseoStrategyLabel(paseo.strategy)})` : `not installed (${paseoStrategyLabel(paseo.strategy)})`);
-  set("ob-runtime", rt.installed ? `installed${rt.version ? ` ${rt.version}` : ""} (${rt.rocm_mode || "isolated"})` : "not installed");
-  set("ob-python", rt.python_installed ? `installed${rt.python_version ? ` ${rt.python_version}` : ""}` : "not installed");
-  const st = $("ob-runtime-status");
-  if (st && !st.dataset.busy) {
-    st.textContent = rt.installed
-      ? (rt.python_installed ? "Runtime + Python 3.12 ready." : "Runtime installed — Python 3.12 missing.")
-      : "Not installed yet.";
-  }
+  set("ob-paseo", paseo.installed ? `connected (${paseoStrategyLabel(paseo.strategy)})` : `not installed (${paseoStrategyLabel(paseo.strategy)})`);
   const ps = $("ob-paseo-status");
-  if (ps && !ps.dataset.busy) ps.textContent = paseo.installed ? "" : `Strategy: ${paseoStrategyLabel(paseo.strategy)}`;
+  if (ps && !ps.dataset.busy) ps.textContent = paseo.installed ? "" : `Will install via ${paseoStrategyLabel(paseo.strategy)}.`;
 }
 
-async function installRuntimeFromUI() {
-  const btn = $("ob-install-runtime");
+// Runtime setup is automatic behind the scenes:
+// - If an isolated or system runtime already exists, reuse it silently.
+// - Otherwise download a temporary isolated copy under %LOCALAPPDATA%\Tempest\
+//   (removed automatically by the uninstaller).
+async function ensureRuntimeInBackground() {
+  if (autoRuntimeBusy) return true;
+  let probe = coreProbe;
+  if (!probe) {
+    try { probe = await loadCoreProbe(); } catch (_) { probe = null; }
+  }
+  if (probe?.runtime?.installed) return true;
+  if (probe?.system_rocm_path) {
+    try { await invoke("core_config_set", { key: "rocm_mode", value: "system" }); } catch (_) {}
+    return true;
+  }
+  autoRuntimeBusy = true;
+  const wrap = $("ob-runtime-wrap");
   const status = $("ob-runtime-status");
   const fill = $("ob-runtime-progress");
-  if (!btn || btn.disabled) return;
-  btn.disabled = true;
-  if (status) { status.dataset.busy = "1"; status.textContent = "Installing…"; }
+  if (wrap) wrap.hidden = false;
+  if (status) { status.dataset.busy = "1"; status.textContent = "Setting up temporary runtime…"; }
   if (fill) { fill.className = "progress-fill indeterminate"; fill.style.width = ""; }
   try {
-    await invoke("core_runtime_install", { arch: null, rocm_mode: null, source: null, sha256: null });
-    if (status) status.textContent = "Runtime + Python 3.12 installed.";
+    await invoke("core_runtime_install", { arch: null, rocm_mode: "isolated", source: null, sha256: null });
+    if (status) status.textContent = "Runtime ready.";
     if (fill) { fill.className = "progress-fill done"; fill.style.width = "100%"; }
     await loadCoreProbe();
-    await refreshCatalogViews();
+    return true;
   } catch (err) {
-    if (status) status.textContent = `Runtime install failed: ${err}`;
+    if (status) status.textContent = `Auto-setup failed: ${err}`;
     if (fill) { fill.className = "progress-fill error"; fill.style.width = "0%"; }
+    return false;
   } finally {
-    btn.disabled = false;
+    autoRuntimeBusy = false;
     if (status) delete status.dataset.busy;
   }
 }
@@ -892,13 +893,14 @@ async function installPaseoFromUI() {
   const status = $("ob-paseo-status");
   if (!btn || btn.disabled) return;
   btn.disabled = true;
-  if (status) { status.dataset.busy = "1"; status.textContent = "Installing Paseo…"; }
+  if (status) { status.dataset.busy = "1"; status.textContent = "Installing / connecting Paseo…"; }
   try {
     const res = await invoke("core_paseo_install", { dry_run: false });
-    if (status) status.textContent = `Paseo: ${paseoStrategyLabel(res?.strategy)} — ${res?.note || (res?.installed_binary || "done")}`;
+    if (status) status.textContent = `Paseo: ${paseoStrategyLabel(res?.strategy)} — ${res?.note || (res?.installed_binary || "ready")}`;
     await loadCoreProbe();
+    await ensureRuntimeInBackground();
   } catch (err) {
-    if (status) status.textContent = `Paseo install failed: ${err}`;
+    if (status) status.textContent = `Paseo setup failed: ${err}`;
   } finally {
     btn.disabled = false;
     if (status) delete status.dataset.busy;
@@ -910,8 +912,10 @@ function registerRuntimeProgressListener() {
   runtimeListenerRegistered = true;
   const unlisten = listen("core://runtime-progress", ev => {
     const p = ev?.payload || {};
+    const wrap = $("ob-runtime-wrap");
     const status = $("ob-runtime-status");
     const fill = $("ob-runtime-progress");
+    if (wrap) wrap.hidden = false;
     if (status) {
       status.dataset.busy = "1";
       status.textContent = p.error ? String(p.error) : (p.message || `Stage: ${p.stage || "working"}`);
@@ -992,7 +996,6 @@ function renderRegisteredRows(container, registered) {
       try {
         await invoke("core_model_remove", { id: m.id });
         await refreshCatalogViews();
-        await refreshDashboard();
       } catch (err) {
         grow.append(el("div", `Remove failed: ${err}`, "field-error"));
         removeBtn.disabled = false;
@@ -1025,7 +1028,6 @@ async function startDownload(id, ui) {
     ui.fill.className = "progress-fill done";
     ui.fill.style.width = "100%";
     await refreshCatalogViews();
-    await refreshDashboard();
   } catch (err) {
     ui.status.textContent = String(err).startsWith("Download cancelled") ? "Cancelled." : `Download failed: ${err}`;
     ui.fill.className = "progress-fill error";
@@ -1070,58 +1072,9 @@ async function registerLocalBasalt(msgEl) {
     await invoke("core_model_register", { path: picked, id: null });
     if (msgEl) msgEl.textContent = `Registered ${picked}`;
     await refreshCatalogViews();
-    await refreshDashboard();
   } catch (err) {
     if (msgEl) msgEl.textContent = `Register failed: ${err}`;
   }
-}
-
-/* Dashboard */
-function renderDashboardProbe(probe) {
-  if (!probe) return;
-  const v = $("dashboard-vram");
-  if (v) v.textContent = `${probe.hardware?.vram_gib ?? "—"} GiB (${probe.hardware?.vram_mib ?? 0} MiB)`;
-}
-function renderQuickModelSwitcher(probe) {
-  const sel = $("dashboard-model-select");
-  if (!sel) return;
-  const models = probe?.registered_models || [];
-  const current = probe?.config?.model || "";
-  sel.replaceChildren();
-  if (!models.length) {
-    const opt = el("option", "No registered models");
-    opt.value = "";
-    sel.append(opt);
-    return;
-  }
-  models.forEach(m => {
-    const opt = el("option", m.name || m.id);
-    opt.value = m.id;
-    if (m.id === current) opt.selected = true;
-    sel.append(opt);
-  });
-}
-async function refreshDashboard() {
-  let status = null;
-  try { status = await invoke("core_daemon_status"); } catch (err) { status = null; }
-  daemonStatus = status;
-  const dot = $("dashboard-dot"), phase = $("dashboard-phase"), health = $("dashboard-health");
-  const startBtn = $("dashboard-start"), stopBtn = $("dashboard-stop");
-  const running = Boolean(status?.running);
-  const healthy = Boolean(status?.healthy);
-  if (dot) dot.className = "dot " + (healthy ? "ready" : running ? "starting" : "");
-  if (phase) phase.textContent = healthy ? "running" : running ? "starting" : "stopped";
-  if (health) health.textContent = `Health: ${healthy ? "healthy" : running ? "starting" : "stopped"}`;
-  if (startBtn) startBtn.disabled = running;
-  if (stopBtn) stopBtn.disabled = !running;
-  const port = status?.port ?? coreProbe?.config?.port ?? 11434;
-  const pv = $("dashboard-port"); if (pv) pv.textContent = String(port);
-  const mv = $("dashboard-model"); if (mv) mv.textContent = status?.model_id || coreProbe?.config?.model || "—";
-  const md = $("dashboard-managed"); if (md) md.textContent = (status?.managed_pids || []).join(", ") || "—";
-  const orph = $("dashboard-orphans"); if (orph) orph.textContent = (status?.orphan_tempest_pids || []).join(", ") || "—";
-  const ep = $("dashboard-endpoint"); if (ep) ep.value = `http://127.0.0.1:${port}/v1`;
-  if (!coreProbe) loadCoreProbe().catch(() => {});
-  return status;
 }
 
 /* Engine config (config.json) */
@@ -1177,60 +1130,22 @@ async function saveEngineConfig() {
   if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
   if (msgEl) msgEl.textContent = "Saved to config.json";
   await loadEngineConfig();
-  await refreshDashboard();
 }
 
 /* Wire Step 2B controls (addEventListener only, no inline handlers) */
-$("ob-install-runtime")?.addEventListener("click", installRuntimeFromUI);
 $("ob-install-paseo")?.addEventListener("click", installPaseoFromUI);
-$("ob-refresh-probe")?.addEventListener("click", () => loadCoreProbe().then(refreshCatalogViews).catch(err => { const s = $("ob-runtime-status"); if (s) s.textContent = `Probe failed: ${err}`; }));
-$("ob-continue")?.addEventListener("click", () => { hideOnboarding(); switchTab("dashboard"); });
+$("ob-refresh-probe")?.addEventListener("click", () => loadCoreProbe().then(refreshCatalogViews).catch(err => { const s = $("ob-paseo-status"); if (s) s.textContent = `Probe failed: ${err}`; }));
+$("ob-continue")?.addEventListener("click", async () => {
+  await ensureRuntimeInBackground();
+  hideOnboarding();
+  switchTab("console");
+});
 $("ob-skip")?.addEventListener("click", hideOnboarding);
 $("ob-register-local")?.addEventListener("click", () => registerLocalBasalt($("ob-catalog-msg")));
 $("catalog-register-local")?.addEventListener("click", () => registerLocalBasalt($("catalog-msg")));
 $("catalog-refresh")?.addEventListener("click", () => refreshCatalogViews().then(() => { const m = $("catalog-msg"); if (m) m.textContent = "Catalog refreshed"; }));
-$("dashboard-setup")?.addEventListener("click", showOnboarding);
 $("engine-setup")?.addEventListener("click", showOnboarding);
 $("engine-save")?.addEventListener("click", saveEngineConfig);
-$("dashboard-refresh")?.addEventListener("click", refreshDashboard);
-$("dashboard-start")?.addEventListener("click", async () => {
-  const m = $("dashboard-msg"); if (m) m.textContent = "Starting…";
-  try { await invoke("core_daemon_start"); if (m) m.textContent = "Server started"; }
-  catch (err) { if (m) m.textContent = `Start failed: ${err}`; }
-  await refreshDashboard();
-});
-$("dashboard-stop")?.addEventListener("click", async () => {
-  const m = $("dashboard-msg"); if (m) m.textContent = "Stopping…";
-  try { await invoke("core_daemon_stop"); if (m) m.textContent = "Server stopped"; }
-  catch (err) { if (m) m.textContent = `Stop failed: ${err}`; }
-  await refreshDashboard();
-});
-$("dashboard-copy-endpoint")?.addEventListener("click", async () => {
-  const input = $("dashboard-endpoint");
-  const msg = $("dashboard-copy-msg");
-  const url = input?.value || "";
-  try {
-    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(url);
-    else { input?.select(); document.execCommand("copy"); }
-    if (msg) msg.textContent = "Copied!";
-    setTimeout(() => { if (msg) msg.textContent = ""; }, 2000);
-  } catch (err) {
-    if (msg) msg.textContent = `Copy failed: ${err}`;
-  }
-});
-$("dashboard-model-select")?.addEventListener("change", async e => {
-  const m = $("dashboard-msg");
-  try {
-    await invoke("core_config_set", { key: "model", value: e.target.value });
-    if (m) m.textContent = "Model set";
-    await refreshDashboard();
-  } catch (err) {
-    if (m) m.textContent = `Failed: ${err}`;
-  }
-});
-$("dashboard-launch-paseo")?.addEventListener("click", () => {
-  switchTab("agents");
-});
 registerRuntimeProgressListener();
 registerDownloadProgressListener();
 maybeShowOnboarding();

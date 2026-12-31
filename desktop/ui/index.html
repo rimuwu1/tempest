@@ -38,7 +38,6 @@
   </div>
   <span id="phase" class="mono"></span>
   <nav id="tabs">
-    <button data-tab="dashboard">Dashboard</button>
     <button data-tab="console" class="active">Console</button>
     <button data-tab="agents">Agents</button>
     <button data-tab="models">Models</button>
@@ -61,43 +60,6 @@
   <button id="topbar-toggle" type="button" title="Collapse to floating pill" aria-label="Collapse to floating pill">Pill ▴</button>
 </header>
 <main>
-  <section id="tab-dashboard" class="tab">
-    <div class="card">
-      <h2>Server</h2>
-      <div class="dash-status">
-        <span id="dashboard-dot" class="dot"></span>
-        <strong id="dashboard-phase">—</strong>
-        <span id="dashboard-health" class="mono">Health: —</span>
-      </div>
-      <div class="actions">
-        <button id="dashboard-start" class="primary">Start Server</button>
-        <button id="dashboard-stop" class="danger">Stop Server</button>
-        <button id="dashboard-refresh">Refresh</button>
-        <button id="dashboard-setup">Setup Wizard</button>
-      </div>
-      <div class="stat-grid">
-        <div class="stat"><span class="stat-label">Port</span><span id="dashboard-port" class="mono">—</span></div>
-        <div class="stat"><span class="stat-label">Active Model</span><span id="dashboard-model" class="mono">—</span></div>
-        <div class="stat"><span class="stat-label">GPU VRAM</span><span id="dashboard-vram" class="mono">—</span></div>
-        <div class="stat"><span class="stat-label">Managed PIDs</span><span id="dashboard-managed" class="mono">—</span></div>
-        <div class="stat"><span class="stat-label">Orphan PIDs</span><span id="dashboard-orphans" class="mono">—</span></div>
-      </div>
-      <div class="actions">
-        <label class="endpoint-row">OpenAI endpoint
-          <input id="dashboard-endpoint" readonly value="http://127.0.0.1:11434/v1">
-        </label>
-        <button id="dashboard-copy-endpoint" type="button">Copy Endpoint URL</button>
-        <span id="dashboard-copy-msg" class="mono"></span>
-      </div>
-      <div class="actions">
-        <label class="endpoint-row">Quick model switcher
-          <select id="dashboard-model-select"></select>
-        </label>
-        <button id="dashboard-launch-paseo" type="button">Launch Paseo</button>
-        <span id="dashboard-msg" class="mono"></span>
-      </div>
-    </div>
-  </section>
   <section id="tab-console" class="tab active">
     <iframe id="console-frame" src="/console/index.html" data-src="/console/index.html"></iframe>
   </section>
@@ -309,25 +271,22 @@
 <div id="onboarding-modal" role="dialog" aria-modal="true" hidden>
   <div class="modal-card onboarding-card">
     <h2>Welcome to Tempest</h2>
-    <p class="preset-note">First-run setup — install the isolated ROCm runtime + Python 3.12, then pick a model. Nothing touches your global PATH or system Python.</p>
+    <p class="preset-note">Connect Paseo and pick a model to get started. If no runtime is installed yet, Tempest sets up a temporary isolated copy automatically and removes it if you uninstall.</p>
     <div id="onboarding-probe" class="stat-grid">
       <div class="stat"><span class="stat-label">GPU</span><span id="ob-gpu" class="mono">—</span></div>
       <div class="stat"><span class="stat-label">Arch</span><span id="ob-arch" class="mono">—</span></div>
       <div class="stat"><span class="stat-label">VRAM</span><span id="ob-vram" class="mono">—</span></div>
       <div class="stat"><span class="stat-label">RAM (usable / total)</span><span id="ob-ram" class="mono">—</span></div>
-      <div class="stat"><span class="stat-label">System ROCm</span><span id="ob-rocm" class="mono">—</span></div>
-      <div class="stat"><span class="stat-label">Node / npm</span><span id="ob-node" class="mono">—</span></div>
       <div class="stat"><span class="stat-label">Paseo</span><span id="ob-paseo" class="mono">—</span></div>
-      <div class="stat"><span class="stat-label">Runtime</span><span id="ob-runtime" class="mono">—</span></div>
-      <div class="stat"><span class="stat-label">Python 3.12</span><span id="ob-python" class="mono">—</span></div>
     </div>
     <div class="actions">
-      <button id="ob-install-runtime" class="primary">Install Runtime</button>
-      <button id="ob-install-paseo" type="button">Install / Connect Paseo</button>
-      <button id="ob-refresh-probe" type="button">Refresh Probe</button>
+      <button id="ob-install-paseo" class="primary" type="button">Install / Connect Paseo</button>
+      <button id="ob-refresh-probe" type="button">Refresh</button>
     </div>
-    <div class="progress" aria-hidden="true"><div id="ob-runtime-progress" class="progress-fill"></div></div>
-    <p id="ob-runtime-status" class="mono">Not installed yet.</p>
+    <div id="ob-runtime-wrap" hidden>
+      <div class="progress" aria-hidden="true"><div id="ob-runtime-progress" class="progress-fill"></div></div>
+      <p id="ob-runtime-status" class="mono"></p>
+    </div>
     <p id="ob-paseo-status" class="mono"></p>
     <h3 class="subhead">Models</h3>
     <div class="actions">
@@ -336,7 +295,7 @@
     </div>
     <div id="onboarding-catalog"></div>
     <div class="actions">
-      <button id="ob-continue" class="primary">Continue to Dashboard</button>
+      <button id="ob-continue" class="primary">Continue to Tempest</button>
       <button id="ob-skip" type="button">Skip for now</button>
     </div>
   </div>
