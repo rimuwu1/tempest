@@ -4002,6 +4002,9 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         const int d_r0  = (lane >> 4) * 8;
         const int64_t o0 = n0 + wn * 32 + d_col;
         const int64_t o1 = n0 + wn * 32 + 16 + d_col;
+        const bool o0_ok = (o0 < out_cols);
+        const bool o1_ok = (o1 < out_cols);
+        const bool has_dst_ids = (p.dst_ids != nullptr);
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
@@ -4011,8 +4014,8 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                     const int32_t row = row_base + lr_out;
                     const float gscale = tiled_src ? p.gs[(int64_t)(gtile0 + (lr_out >> 6)) * kTileTokens + (lr_out & 63)]
                                                    : p.gs[p.ids[row]];
-                    const int64_t dst_row = p.dst_ids ? p.dst_ids[row] : row;
-                    if (o0 < out_cols) {
+                    const int64_t dst_row = has_dst_ids ? p.dst_ids[row] : row;
+                    if (o0_ok) {
                         float h;
                         if (plain) {
                             const float g = acc_g[mi][0][i] * gscale * tsg;
@@ -4025,7 +4028,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                         if (dst_f16) p.dst_f16[dst_row * p.ld_dst + o0] = basalt::kernels::f16_from_f32(h);
                         else p.dst[dst_row * p.ld_dst + o0] = h;
                     }
-                    if (o1 < out_cols) {
+                    if (o1_ok) {
                         float h;
                         if (plain) {
                             const float g = acc_g[mi][1][i] * gscale * tsg;
@@ -4071,6 +4074,12 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         }
         const int d_col = lane & 15;
         const int d_r0  = (lane >> 4) * 8;
+        const bool dst_f16 = (p.dst_f16 != nullptr);
+        const bool has_dst_ids = (p.dst_ids != nullptr);
+        const int64_t o_base = n0 + wn * 64 + d_col;
+        bool o_ok[4];
+#pragma unroll
+        for (int nj = 0; nj < 4; ++nj) o_ok[nj] = (o_base + nj * 16 < out_cols);
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
@@ -4080,14 +4089,14 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                     const int32_t row = row_base + lr_out;
                     const float gscale = tiled_src ? p.gs[(int64_t)(gtile0 + (lr_out >> 6)) * kTileTokens + (lr_out & 63)]
                                                    : p.gs[p.ids[row]];
-                    const int64_t dst_row = p.dst_ids ? p.dst_ids[row] : row;
+                    const int64_t dst_row = has_dst_ids ? p.dst_ids[row] : row;
+                    const int64_t dst_base = dst_row * p.ld_dst + o_base;
 #pragma unroll
                     for (int nj = 0; nj < 4; ++nj) {
-                        const int64_t o = n0 + wn * 64 + nj * 16 + d_col;
-                        if (o < out_cols) {
+                        if (o_ok[nj]) {
                             const float v = acc[mi][nj][i] * gscale;
-                            if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o] = basalt::kernels::f16_from_f32(v);
-                            else p.dst[dst_row * p.ld_dst + o] = v;
+                            if (dst_f16) p.dst_f16[dst_base + nj * 16] = basalt::kernels::f16_from_f32(v);
+                            else p.dst[dst_base + nj * 16] = v;
                         }
                     }
                 }
