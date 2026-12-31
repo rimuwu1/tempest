@@ -14,14 +14,16 @@ let paseoAutoStarted = false;
 let lastSyncedPaseoTheme = null;
 let hwPresetsData = null;
 
-document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
-  const tab = b.dataset.tab;
-  document.querySelectorAll("#tabs button").forEach(x => x.classList.toggle("active", x === b));
+function switchTab(tab) {
+  document.querySelectorAll("#tabs button").forEach(x => x.classList.toggle("active", x.dataset.tab === tab));
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + tab));
   if (tab === "agents") ensurePaseo(true);
   if (tab === "memory") refreshMemory();
-  if (tab === "models") loadHardwarePresets();
-});
+  if (tab === "models") { loadHardwarePresets(); refreshCatalogViews(); }
+  if (tab === "dashboard") refreshDashboard();
+  if (tab === "settings" && !engineConfigLoaded) loadEngineConfig();
+}
+document.querySelectorAll("#tabs button").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
 async function refresh() {
   try {
@@ -741,3 +743,494 @@ document.addEventListener("visibilitychange", () => {
 });
 refresh();
 if (!document.hidden) startPolling();
+
+/* ------------------------------------------------------------------ */
+/* Step 2B: core_* Tauri commands — thin UI over tempest_desktop::core */
+/* ------------------------------------------------------------------ */
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (text != null) n.textContent = String(text);
+  if (cls) n.className = cls;
+  return n;
+}
+function fmtBytes(n) {
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n < 1024) return `${n} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(v >= 10 ? 0 : 1)} ${units[i]}`;
+}
+function fmtGiB(v) { return `${Number(v ?? 0).toFixed(v != null && Math.abs(v % 1) > 0.001 ? 1 : 0)} GiB`; }
+function fitLabel(fit) {
+  if (fit === "fits_tight" || fit === "FitsTight") return "Fits Tight";
+  if (fit === "too_large" || fit === "TooLarge") return "Too Large";
+  return "Recommended";
+}
+function fitBadgeClass(fit) {
+  if (fit === "fits_tight" || fit === "FitsTight") return "badge badge-warn";
+  if (fit === "too_large" || fit === "TooLarge") return "badge badge-err";
+  return "badge badge-ok";
+}
+function paseoStrategyLabel(strategy) {
+  switch (String(strategy || "").toLowerCase()) {
+    case "already_installed": return "already installed";
+    case "use_system_npm":
+    case "system_npm": return "system npm";
+    case "install_portable_node":
+    case "portable_node": return "portable Node";
+    default: return strategy ? String(strategy) : "unknown";
+  }
+}
+function ipcUnavailable(err) {
+  return !window.__TAURI__ || String(err || "").includes("Tauri IPC unavailable");
+}
+
+let coreProbe = null;
+let daemonStatus = null;
+let engineConfigLoaded = false;
+let onboardingChecked = false;
+let runtimeListenerRegistered = false;
+let downloadListenerRegistered = false;
+const downloadUIs = new Map(); // id -> Set<{ fill, status, downloadBtn, cancelBtn }>
+
+async function loadCoreProbe() {
+  try {
+    coreProbe = await invoke("core_probe");
+  } catch (err) {
+    if (ipcUnavailable(err)) coreProbe = null;
+    throw err;
+  }
+  renderOnboardingProbe(coreProbe);
+  renderDashboardProbe(coreProbe);
+  renderQuickModelSwitcher(coreProbe);
+  return coreProbe;
+}
+
+function showOnboarding() {
+  const modal = $("onboarding-modal");
+  if (!modal) return;
+  modal.hidden = false;
+  modal.classList.add("open");
+  loadCoreProbe().then(() => refreshCatalogViews()).catch(err => {
+    const s = $("ob-runtime-status");
+    if (s) s.textContent = `Probe failed: ${err}`;
+  });
+}
+function hideOnboarding() {
+  const modal = $("onboarding-modal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.hidden = true;
+}
+async function maybeShowOnboarding() {
+  if (onboardingChecked) return;
+  onboardingChecked = true;
+  try {
+    const probe = await loadCoreProbe();
+    if (!probe?.runtime?.installed || !(probe?.registered_models || []).length) showOnboarding();
+  } catch (err) {
+    // No IPC / probe failure: stay on the dashboard, don't trap the user.
+    console.warn("Onboarding probe failed:", err);
+  }
+}
+
+function renderOnboardingProbe(probe) {
+  if (!probe) return;
+  const hw = probe.hardware || {};
+  const rt = probe.runtime || {};
+  const paseo = probe.paseo || {};
+  const set = (id, text) => { const n = $(id); if (n) n.textContent = text; };
+  set("ob-gpu", hw.gpu_name || "Unknown GPU");
+  set("ob-arch", [hw.gpu_arch, hw.arch_family].filter(Boolean).join(" · ") || "—");
+  set("ob-vram", `${hw.vram_gib ?? "—"} GiB (${hw.vram_mib ?? 0} MiB)`);
+  const usable = hw.ram_usable_mib != null ? Math.round(hw.ram_usable_mib / 1024) : null;
+  set("ob-ram", `${usable ?? "—"} / ${hw.ram_gib ?? "—"} GiB`);
+  set("ob-rocm", probe.system_rocm_path || rt.system_rocm_path || "none detected");
+  set("ob-node", paseo.system_node_version ? `Node ${paseo.system_node_version}${paseo.system_npm_available ? " + npm" : ""}` : "not detected");
+  set("ob-paseo", paseo.installed ? `installed (${paseoStrategyLabel(paseo.strategy)})` : `not installed (${paseoStrategyLabel(paseo.strategy)})`);
+  set("ob-runtime", rt.installed ? `installed${rt.version ? ` ${rt.version}` : ""} (${rt.rocm_mode || "isolated"})` : "not installed");
+  set("ob-python", rt.python_installed ? `installed${rt.python_version ? ` ${rt.python_version}` : ""}` : "not installed");
+  const st = $("ob-runtime-status");
+  if (st && !st.dataset.busy) {
+    st.textContent = rt.installed
+      ? (rt.python_installed ? "Runtime + Python 3.12 ready." : "Runtime installed — Python 3.12 missing.")
+      : "Not installed yet.";
+  }
+  const ps = $("ob-paseo-status");
+  if (ps && !ps.dataset.busy) ps.textContent = paseo.installed ? "" : `Strategy: ${paseoStrategyLabel(paseo.strategy)}`;
+}
+
+async function installRuntimeFromUI() {
+  const btn = $("ob-install-runtime");
+  const status = $("ob-runtime-status");
+  const fill = $("ob-runtime-progress");
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  if (status) { status.dataset.busy = "1"; status.textContent = "Installing…"; }
+  if (fill) { fill.className = "progress-fill indeterminate"; fill.style.width = ""; }
+  try {
+    await invoke("core_runtime_install", { arch: null, rocm_mode: null, source: null, sha256: null });
+    if (status) status.textContent = "Runtime + Python 3.12 installed.";
+    if (fill) { fill.className = "progress-fill done"; fill.style.width = "100%"; }
+    await loadCoreProbe();
+    await refreshCatalogViews();
+  } catch (err) {
+    if (status) status.textContent = `Runtime install failed: ${err}`;
+    if (fill) { fill.className = "progress-fill error"; fill.style.width = "0%"; }
+  } finally {
+    btn.disabled = false;
+    if (status) delete status.dataset.busy;
+  }
+}
+
+async function installPaseoFromUI() {
+  const btn = $("ob-install-paseo");
+  const status = $("ob-paseo-status");
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  if (status) { status.dataset.busy = "1"; status.textContent = "Installing Paseo…"; }
+  try {
+    const res = await invoke("core_paseo_install", { dry_run: false });
+    if (status) status.textContent = `Paseo: ${paseoStrategyLabel(res?.strategy)} — ${res?.note || (res?.installed_binary || "done")}`;
+    await loadCoreProbe();
+  } catch (err) {
+    if (status) status.textContent = `Paseo install failed: ${err}`;
+  } finally {
+    btn.disabled = false;
+    if (status) delete status.dataset.busy;
+  }
+}
+
+function registerRuntimeProgressListener() {
+  if (runtimeListenerRegistered) return;
+  runtimeListenerRegistered = true;
+  const unlisten = listen("core://runtime-progress", ev => {
+    const p = ev?.payload || {};
+    const status = $("ob-runtime-status");
+    const fill = $("ob-runtime-progress");
+    if (status) {
+      status.dataset.busy = "1";
+      status.textContent = p.error ? String(p.error) : (p.message || `Stage: ${p.stage || "working"}`);
+    }
+    if (fill) {
+      fill.className = "progress-fill" + (p.error ? " error" : p.done ? " done" : " indeterminate");
+      fill.style.width = p.done ? "100%" : "";
+    }
+    if (p.done) {
+      if (status) delete status.dataset.busy;
+      if (!p.error) loadCoreProbe().catch(() => {});
+    }
+  });
+  if (unlisten && typeof unlisten.then === "function") unlisten.catch(() => {});
+}
+
+/* Shared catalog renderer (Onboarding + Models tab) */
+function renderCatalogRows(container, fits) {
+  if (!container) return;
+  container.replaceChildren();
+  if (!fits || !fits.length) {
+    container.append(el("p", "No catalog recommendations available.", "preset-note"));
+    return;
+  }
+  fits.forEach(fit => {
+    const row = el("div", null, "catalog-row");
+    const left = el("div");
+    left.append(el("div", fit.name || fit.id, "catalog-name"));
+    const badges = el("div", null, "catalog-meta");
+    badges.append(el("span", fitLabel(fit.fit), fitBadgeClass(fit.fit)));
+    badges.append(el("span", String(fit.tier || "compatible"), fit.tier === "verified" ? "badge badge-accent" : "badge"));
+    badges.append(el("span", `${fit.quant || ""} · ${fmtGiB(fit.size_gib)} · budget ${fit.resident_budget_gib ?? "—"} GiB`, "mono"));
+    if (fit.installed) badges.append(el("span", "installed", "badge badge-ok"));
+    left.append(badges);
+    row.append(left);
+    const mid = el("div");
+    mid.append(el("div", fit.reason || "", "catalog-reason"));
+    mid.append(el("div", `kv ${fit.recommended_kv || "—"} · ctx ${fit.recommended_context ?? "—"} · spec ${fit.recommended_spec ?? "—"}`, "mono"));
+    row.append(mid);
+    const actions = el("div", null, "catalog-actions");
+    const bar = el("div", null, "progress");
+    const fill = el("div", null, "progress-fill");
+    bar.append(fill);
+    const dlBtn = el("button", fit.installed ? "Installed" : "Download", "primary");
+    dlBtn.type = "button";
+    dlBtn.disabled = Boolean(fit.installed);
+    const cancelBtn = el("button", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.hidden = true;
+    const status = el("span", "", "catalog-status mono");
+    dlBtn.addEventListener("click", () => startDownload(fit.id, { fill, status, downloadBtn: dlBtn, cancelBtn }));
+    cancelBtn.addEventListener("click", () => cancelDownload(fit.id));
+    actions.append(dlBtn, cancelBtn, bar, status);
+    row.append(actions);
+    container.append(row);
+    if (!fit.installed) {
+      if (!downloadUIs.has(fit.id)) downloadUIs.set(fit.id, new Set());
+      downloadUIs.get(fit.id).add({ fill, status, downloadBtn: dlBtn, cancelBtn });
+    }
+  });
+}
+function renderRegisteredRows(container, registered) {
+  if (!container) return;
+  container.replaceChildren();
+  if (!registered || !registered.length) {
+    container.append(el("p", "No registered models yet.", "preset-note"));
+    return;
+  }
+  registered.forEach(m => {
+    const row = el("div", null, "registered-row");
+    const grow = el("div", null, "grow");
+    grow.append(el("div", m.name || m.id, "catalog-name"));
+    grow.append(el("div", `${m.id} · ${fmtGiB(m.size_gib)} · ${m.source || "registered"}`, "mono"));
+    const removeBtn = el("button", "Remove", "danger");
+    removeBtn.type = "button";
+    removeBtn.addEventListener("click", async () => {
+      removeBtn.disabled = true;
+      try {
+        await invoke("core_model_remove", { id: m.id });
+        await refreshCatalogViews();
+        await refreshDashboard();
+      } catch (err) {
+        grow.append(el("div", `Remove failed: ${err}`, "field-error"));
+        removeBtn.disabled = false;
+      }
+    });
+    row.append(grow, removeBtn);
+    container.append(row);
+  });
+}
+async function refreshCatalogViews() {
+  downloadUIs.clear();
+  let probe = coreProbe;
+  if (!probe) {
+    try { probe = await loadCoreProbe(); } catch (err) { probe = null; }
+  }
+  const fits = probe?.recommendations || [];
+  renderCatalogRows($("catalog-list"), fits);
+  renderCatalogRows($("onboarding-catalog"), fits);
+  renderRegisteredRows($("registered-list"), probe?.registered_models || []);
+}
+async function startDownload(id, ui) {
+  if (!id || !ui || ui.downloadBtn.disabled) return;
+  ui.downloadBtn.disabled = true;
+  ui.cancelBtn.hidden = false;
+  ui.status.textContent = "Downloading…";
+  ui.fill.className = "progress-fill indeterminate";
+  try {
+    await invoke("core_model_download", { id, url: null });
+    ui.status.textContent = "Downloaded.";
+    ui.fill.className = "progress-fill done";
+    ui.fill.style.width = "100%";
+    await refreshCatalogViews();
+    await refreshDashboard();
+  } catch (err) {
+    ui.status.textContent = String(err).startsWith("Download cancelled") ? "Cancelled." : `Download failed: ${err}`;
+    ui.fill.className = "progress-fill error";
+  } finally {
+    ui.cancelBtn.hidden = true;
+    ui.downloadBtn.disabled = false;
+    downloadUIs.delete(id);
+  }
+}
+async function cancelDownload(id) {
+  try { await invoke("core_model_cancel_download", { id }); } catch (err) { console.warn("cancel failed:", err); }
+}
+function registerDownloadProgressListener() {
+  if (downloadListenerRegistered) return;
+  downloadListenerRegistered = true;
+  const unlisten = listen("core://download-progress", ev => {
+    const p = ev?.payload || {};
+    const set = downloadUIs.get(p.id);
+    if (!set) return;
+    set.forEach(ui => {
+      if (p.done) {
+        ui.fill.className = "progress-fill" + (p.error ? " error" : " done");
+        ui.fill.style.width = "100%";
+        ui.status.textContent = p.error ? `Error: ${p.error}` : "Downloaded.";
+        return;
+      }
+      ui.status.textContent = p.total ? `${fmtBytes(p.downloaded)} / ${fmtBytes(p.total)}` : fmtBytes(p.downloaded);
+      if (p.total) {
+        ui.fill.className = "progress-fill";
+        ui.fill.style.width = `${Math.min(100, (p.downloaded / p.total) * 100)}%`;
+      } else {
+        ui.fill.className = "progress-fill indeterminate";
+      }
+    });
+  });
+  if (unlisten && typeof unlisten.then === "function") unlisten.catch(() => {});
+}
+async function registerLocalBasalt(msgEl) {
+  try {
+    const picked = await invoke("pick_basalt_file");
+    if (!picked) return;
+    await invoke("core_model_register", { path: picked, id: null });
+    if (msgEl) msgEl.textContent = `Registered ${picked}`;
+    await refreshCatalogViews();
+    await refreshDashboard();
+  } catch (err) {
+    if (msgEl) msgEl.textContent = `Register failed: ${err}`;
+  }
+}
+
+/* Dashboard */
+function renderDashboardProbe(probe) {
+  if (!probe) return;
+  const v = $("dashboard-vram");
+  if (v) v.textContent = `${probe.hardware?.vram_gib ?? "—"} GiB (${probe.hardware?.vram_mib ?? 0} MiB)`;
+}
+function renderQuickModelSwitcher(probe) {
+  const sel = $("dashboard-model-select");
+  if (!sel) return;
+  const models = probe?.registered_models || [];
+  const current = probe?.config?.model || "";
+  sel.replaceChildren();
+  if (!models.length) {
+    const opt = el("option", "No registered models");
+    opt.value = "";
+    sel.append(opt);
+    return;
+  }
+  models.forEach(m => {
+    const opt = el("option", m.name || m.id);
+    opt.value = m.id;
+    if (m.id === current) opt.selected = true;
+    sel.append(opt);
+  });
+}
+async function refreshDashboard() {
+  let status = null;
+  try { status = await invoke("core_daemon_status"); } catch (err) { status = null; }
+  daemonStatus = status;
+  const dot = $("dashboard-dot"), phase = $("dashboard-phase"), health = $("dashboard-health");
+  const startBtn = $("dashboard-start"), stopBtn = $("dashboard-stop");
+  const running = Boolean(status?.running);
+  const healthy = Boolean(status?.healthy);
+  if (dot) dot.className = "dot " + (healthy ? "ready" : running ? "starting" : "");
+  if (phase) phase.textContent = healthy ? "running" : running ? "starting" : "stopped";
+  if (health) health.textContent = `Health: ${healthy ? "healthy" : running ? "starting" : "stopped"}`;
+  if (startBtn) startBtn.disabled = running;
+  if (stopBtn) stopBtn.disabled = !running;
+  const port = status?.port ?? coreProbe?.config?.port ?? 11434;
+  const pv = $("dashboard-port"); if (pv) pv.textContent = String(port);
+  const mv = $("dashboard-model"); if (mv) mv.textContent = status?.model_id || coreProbe?.config?.model || "—";
+  const md = $("dashboard-managed"); if (md) md.textContent = (status?.managed_pids || []).join(", ") || "—";
+  const orph = $("dashboard-orphans"); if (orph) orph.textContent = (status?.orphan_tempest_pids || []).join(", ") || "—";
+  const ep = $("dashboard-endpoint"); if (ep) ep.value = `http://127.0.0.1:${port}/v1`;
+  if (!coreProbe) loadCoreProbe().catch(() => {});
+  return status;
+}
+
+/* Engine config (config.json) */
+function parseControlVector(raw) {
+  const idx = raw.lastIndexOf(":");
+  if (idx > 0 && Number.isFinite(Number(raw.slice(idx + 1))) && raw.slice(idx + 1).trim() !== "") {
+    return { path: raw.slice(0, idx), scale: raw.slice(idx + 1) };
+  }
+  return { path: raw, scale: "" };
+}
+async function loadEngineConfig() {
+  let cfg;
+  try { cfg = await invoke("core_config_get"); } catch (err) {
+    const e = $("engine-error"); if (e) { e.hidden = false; e.textContent = `Failed to load config: ${err}`; }
+    return;
+  }
+  engineConfigLoaded = true;
+  const set = (id, v) => { const n = $(id); if (n) n.value = v ?? ""; };
+  set("cfg-rocm-mode", cfg.rocm_mode);
+  set("cfg-kv", cfg.kv);
+  set("cfg-spec", cfg.spec);
+  set("cfg-budget", cfg.resident_budget_gib);
+  set("cfg-context", cfg.context);
+  set("cfg-port", cfg.port);
+  const cv = parseControlVector(cfg.control_vector || "");
+  set("cfg-control-path", cv.path);
+  set("cfg-control-scale", cv.scale);
+  const e = $("engine-error"); if (e) { e.hidden = true; e.textContent = ""; }
+}
+async function saveEngineConfig() {
+  const errEl = $("engine-error");
+  const msgEl = $("engine-msg");
+  const entries = [
+    ["rocm_mode", $("cfg-rocm-mode")?.value ?? ""],
+    ["kv", $("cfg-kv")?.value ?? ""],
+    ["spec", $("cfg-spec")?.value ?? ""],
+    ["resident_budget_gib", $("cfg-budget")?.value ?? ""],
+    ["context", $("cfg-context")?.value ?? ""],
+    ["port", $("cfg-port")?.value ?? ""],
+  ];
+  const path = ($("cfg-control-path")?.value ?? "").trim();
+  const scale = ($("cfg-control-scale")?.value ?? "").trim();
+  entries.push(["control_vector", path ? (scale ? `${path}:${scale}` : path) : ""]);
+  for (const [key, value] of entries) {
+    try {
+      await invoke("core_config_set", { key, value });
+    } catch (err) {
+      if (errEl) { errEl.hidden = false; errEl.textContent = `Invalid ${key}: ${err}`; }
+      if (msgEl) msgEl.textContent = "";
+      return;
+    }
+  }
+  if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+  if (msgEl) msgEl.textContent = "Saved to config.json";
+  await loadEngineConfig();
+  await refreshDashboard();
+}
+
+/* Wire Step 2B controls (addEventListener only, no inline handlers) */
+$("ob-install-runtime")?.addEventListener("click", installRuntimeFromUI);
+$("ob-install-paseo")?.addEventListener("click", installPaseoFromUI);
+$("ob-refresh-probe")?.addEventListener("click", () => loadCoreProbe().then(refreshCatalogViews).catch(err => { const s = $("ob-runtime-status"); if (s) s.textContent = `Probe failed: ${err}`; }));
+$("ob-continue")?.addEventListener("click", () => { hideOnboarding(); switchTab("dashboard"); });
+$("ob-skip")?.addEventListener("click", hideOnboarding);
+$("ob-register-local")?.addEventListener("click", () => registerLocalBasalt($("ob-catalog-msg")));
+$("catalog-register-local")?.addEventListener("click", () => registerLocalBasalt($("catalog-msg")));
+$("catalog-refresh")?.addEventListener("click", () => refreshCatalogViews().then(() => { const m = $("catalog-msg"); if (m) m.textContent = "Catalog refreshed"; }));
+$("dashboard-setup")?.addEventListener("click", showOnboarding);
+$("engine-setup")?.addEventListener("click", showOnboarding);
+$("engine-save")?.addEventListener("click", saveEngineConfig);
+$("dashboard-refresh")?.addEventListener("click", refreshDashboard);
+$("dashboard-start")?.addEventListener("click", async () => {
+  const m = $("dashboard-msg"); if (m) m.textContent = "Starting…";
+  try { await invoke("core_daemon_start"); if (m) m.textContent = "Server started"; }
+  catch (err) { if (m) m.textContent = `Start failed: ${err}`; }
+  await refreshDashboard();
+});
+$("dashboard-stop")?.addEventListener("click", async () => {
+  const m = $("dashboard-msg"); if (m) m.textContent = "Stopping…";
+  try { await invoke("core_daemon_stop"); if (m) m.textContent = "Server stopped"; }
+  catch (err) { if (m) m.textContent = `Stop failed: ${err}`; }
+  await refreshDashboard();
+});
+$("dashboard-copy-endpoint")?.addEventListener("click", async () => {
+  const input = $("dashboard-endpoint");
+  const msg = $("dashboard-copy-msg");
+  const url = input?.value || "";
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(url);
+    else { input?.select(); document.execCommand("copy"); }
+    if (msg) msg.textContent = "Copied!";
+    setTimeout(() => { if (msg) msg.textContent = ""; }, 2000);
+  } catch (err) {
+    if (msg) msg.textContent = `Copy failed: ${err}`;
+  }
+});
+$("dashboard-model-select")?.addEventListener("change", async e => {
+  const m = $("dashboard-msg");
+  try {
+    await invoke("core_config_set", { key: "model", value: e.target.value });
+    if (m) m.textContent = "Model set";
+    await refreshDashboard();
+  } catch (err) {
+    if (m) m.textContent = `Failed: ${err}`;
+  }
+});
+$("dashboard-launch-paseo")?.addEventListener("click", () => {
+  switchTab("agents");
+});
+registerRuntimeProgressListener();
+registerDownloadProgressListener();
+maybeShowOnboarding();

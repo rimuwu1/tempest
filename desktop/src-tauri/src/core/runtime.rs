@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// GitHub latest-release API used to resolve the default Tempest runtime asset.
@@ -90,14 +91,23 @@ pub fn resolve_release_asset(json: &str, arch: &str) -> Result<ReleaseAsset, Str
     ))
 }
 
-/// Fetches the latest Tempest GitHub release and resolves the runtime asset
-/// for `arch`. Errors clearly when offline so callers can fall back to `--source`.
-pub async fn fetch_latest_release_asset(arch: &str) -> Result<ReleaseAsset, String> {
-    let client = reqwest::Client::builder()
+fn release_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
         .user_agent("tempest-ctl")
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+/// Fetches the latest Tempest GitHub release and resolves the runtime asset
+/// for `arch`. Errors clearly when offline so callers can fall back to `--source`.
+pub async fn fetch_latest_release_asset(arch: &str) -> Result<ReleaseAsset, String> {
+    let client = release_http_client()?;
     let resp = client
         .get(LATEST_RELEASE_API)
         .send()

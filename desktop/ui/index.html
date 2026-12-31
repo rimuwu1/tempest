@@ -38,6 +38,7 @@
   </div>
   <span id="phase" class="mono"></span>
   <nav id="tabs">
+    <button data-tab="dashboard">Dashboard</button>
     <button data-tab="console" class="active">Console</button>
     <button data-tab="agents">Agents</button>
     <button data-tab="models">Models</button>
@@ -60,6 +61,43 @@
   <button id="topbar-toggle" type="button" title="Collapse to floating pill" aria-label="Collapse to floating pill">Pill ▴</button>
 </header>
 <main>
+  <section id="tab-dashboard" class="tab">
+    <div class="card">
+      <h2>Server</h2>
+      <div class="dash-status">
+        <span id="dashboard-dot" class="dot"></span>
+        <strong id="dashboard-phase">—</strong>
+        <span id="dashboard-health" class="mono">Health: —</span>
+      </div>
+      <div class="actions">
+        <button id="dashboard-start" class="primary">Start Server</button>
+        <button id="dashboard-stop" class="danger">Stop Server</button>
+        <button id="dashboard-refresh">Refresh</button>
+        <button id="dashboard-setup">Setup Wizard</button>
+      </div>
+      <div class="stat-grid">
+        <div class="stat"><span class="stat-label">Port</span><span id="dashboard-port" class="mono">—</span></div>
+        <div class="stat"><span class="stat-label">Active Model</span><span id="dashboard-model" class="mono">—</span></div>
+        <div class="stat"><span class="stat-label">GPU VRAM</span><span id="dashboard-vram" class="mono">—</span></div>
+        <div class="stat"><span class="stat-label">Managed PIDs</span><span id="dashboard-managed" class="mono">—</span></div>
+        <div class="stat"><span class="stat-label">Orphan PIDs</span><span id="dashboard-orphans" class="mono">—</span></div>
+      </div>
+      <div class="actions">
+        <label class="endpoint-row">OpenAI endpoint
+          <input id="dashboard-endpoint" readonly value="http://127.0.0.1:11434/v1">
+        </label>
+        <button id="dashboard-copy-endpoint" type="button">Copy Endpoint URL</button>
+        <span id="dashboard-copy-msg" class="mono"></span>
+      </div>
+      <div class="actions">
+        <label class="endpoint-row">Quick model switcher
+          <select id="dashboard-model-select"></select>
+        </label>
+        <button id="dashboard-launch-paseo" type="button">Launch Paseo</button>
+        <span id="dashboard-msg" class="mono"></span>
+      </div>
+    </div>
+  </section>
   <section id="tab-console" class="tab active">
     <iframe id="console-frame" src="/console/index.html" data-src="/console/index.html"></iframe>
   </section>
@@ -73,6 +111,18 @@
     <iframe id="paseo-frame" hidden></iframe>
   </section>
   <section id="tab-models" class="tab">
+    <div class="card">
+      <h2>Catalog &amp; Registered Models</h2>
+      <p class="preset-note">Hardware-ranked catalog. Downloads go to the isolated Tempest home and register automatically.</p>
+      <div class="actions">
+        <button id="catalog-register-local" type="button">Register Local .basalt</button>
+        <button id="catalog-refresh" type="button">Refresh Catalog</button>
+        <span id="catalog-msg" class="mono"></span>
+      </div>
+      <div id="catalog-list"></div>
+      <h3 class="subhead">Registered Models</h3>
+      <div id="registered-list"></div>
+    </div>
     <div class="card">
       <h2>Installed Models</h2>
       <div id="model-list"></div>
@@ -168,6 +218,51 @@
   </section>
   <section id="tab-settings" class="tab">
     <div class="card">
+      <h2>Engine Config <span class="mono" style="text-transform:none;letter-spacing:0">(config.json)</span></h2>
+      <div class="actions">
+        <button id="engine-setup" type="button">Setup Wizard</button>
+      </div>
+      <div class="grid-form">
+        <label>rocm_mode
+          <select id="cfg-rocm-mode">
+            <option value="isolated">isolated</option>
+            <option value="system">system</option>
+          </select>
+        </label>
+        <label>kv
+          <select id="cfg-kv">
+            <option value="nvfp4">nvfp4</option>
+            <option value="q4_0">q4_0</option>
+            <option value="int8">int8</option>
+          </select>
+        </label>
+        <label>spec
+          <input id="cfg-spec" type="number" min="0" max="64">
+        </label>
+        <label>resident_budget_gib
+          <input id="cfg-budget" type="number" min="0" max="256">
+        </label>
+        <label>context
+          <input id="cfg-context" placeholder="256K or 262144">
+        </label>
+        <label>port
+          <input id="cfg-port" type="number" min="1" max="65535">
+        </label>
+        <label>control_vector (path)
+          <input id="cfg-control-path" placeholder="C:\\path\\vector.gguf">
+        </label>
+        <label>control_vector scale
+          <input id="cfg-control-scale" placeholder="0.5 (optional)">
+        </label>
+      </div>
+      <p class="preset-note">control_vector format is <span class="mono">FILE</span> or <span class="mono">FILE:SCALE</span>. Leave both empty to clear it.</p>
+      <div class="actions">
+        <button id="engine-save" class="primary">Save Engine Config</button>
+        <span id="engine-msg" class="mono"></span>
+      </div>
+      <p id="engine-error" class="field-error" role="alert" hidden></p>
+    </div>
+    <div class="card">
       <h2>Preferences</h2>
       <div class="grid-form">
         <label>Theme
@@ -211,6 +306,41 @@
     </div>
   </section>
 </main>
+<div id="onboarding-modal" role="dialog" aria-modal="true" hidden>
+  <div class="modal-card onboarding-card">
+    <h2>Welcome to Tempest</h2>
+    <p class="preset-note">First-run setup — install the isolated ROCm runtime + Python 3.12, then pick a model. Nothing touches your global PATH or system Python.</p>
+    <div id="onboarding-probe" class="stat-grid">
+      <div class="stat"><span class="stat-label">GPU</span><span id="ob-gpu" class="mono">—</span></div>
+      <div class="stat"><span class="stat-label">Arch</span><span id="ob-arch" class="mono">—</span></div>
+      <div class="stat"><span class="stat-label">VRAM</span><span id="ob-vram" class="mono">—</span></div>
+      <div class="stat"><span class="stat-label">RAM (usable / total)</span><span id="ob-ram" class="mono">—</span></div>
+      <div class="stat"><span class="stat-label">System ROCm</span><span id="ob-rocm" class="mono">—</span></div>
+      <div class="stat"><span class="stat-label">Node / npm</span><span id="ob-node" class="mono">—</span></div>
+      <div class="stat"><span class="stat-label">Paseo</span><span id="ob-paseo" class="mono">—</span></div>
+      <div class="stat"><span class="stat-label">Runtime</span><span id="ob-runtime" class="mono">—</span></div>
+      <div class="stat"><span class="stat-label">Python 3.12</span><span id="ob-python" class="mono">—</span></div>
+    </div>
+    <div class="actions">
+      <button id="ob-install-runtime" class="primary">Install Runtime</button>
+      <button id="ob-install-paseo" type="button">Install / Connect Paseo</button>
+      <button id="ob-refresh-probe" type="button">Refresh Probe</button>
+    </div>
+    <div class="progress" aria-hidden="true"><div id="ob-runtime-progress" class="progress-fill"></div></div>
+    <p id="ob-runtime-status" class="mono">Not installed yet.</p>
+    <p id="ob-paseo-status" class="mono"></p>
+    <h3 class="subhead">Models</h3>
+    <div class="actions">
+      <button id="ob-register-local" type="button">Register Local .basalt</button>
+      <span id="ob-catalog-msg" class="mono"></span>
+    </div>
+    <div id="onboarding-catalog"></div>
+    <div class="actions">
+      <button id="ob-continue" class="primary">Continue to Dashboard</button>
+      <button id="ob-skip" type="button">Skip for now</button>
+    </div>
+  </div>
+</div>
 <div id="close-modal" role="dialog">
   <div class="modal-card">
     <h2>Close Tempest?</h2>
