@@ -1,8 +1,10 @@
+import json
 import math
+import tempfile
 import unittest
 from pathlib import Path
 
-from serve.totals import totals_add_saved, totals_path_for_model, totals_path_of
+from serve.totals import totals_add_saved, totals_path_for_model, totals_path_of, totals_load_file, totals_write_file
 
 
 class TotalsPaths(unittest.TestCase):
@@ -49,6 +51,28 @@ class TotalsPaths(unittest.TestCase):
         self.assertEqual(totals_add_saved({"since": 1000}, {"since": float("nan")})["since"], 1000)
         self.assertEqual(totals_add_saved({"since": 1000}, {"since": 500})["since"], 500)
         self.assertTrue(all(math.isfinite(v) for v in out.values()))
+
+    def test_totals_write_file_stores_a_non_finite_count_as_zero(self):
+        """A nan the engine reported for a timing (or one a save from a later version carries) is written as 0,
+        so the file stays valid JSON for every reader, not just Python's json (which alone tolerates a bare NaN)."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "t.totals.json"
+            totals_write_file(path, {"since": 1000, "requests": 3, "prompt": 40, "written": 7,
+                                     "prompt_ms": float("nan"), "decode_ms": float("inf")})
+            written = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(written["prompt_ms"], 0)
+            self.assertEqual(written["decode_ms"], 0)
+            self.assertEqual(written["prompt"], 40)
+            self.assertEqual(written["written"], 7)
+            self.assertEqual(totals_load_file(path)["prompt_ms"], 0)
+
+    def test_totals_write_file_ignores_a_non_finite_since(self):
+        """A nan 'since' would stamp every save with it; the fallback is now, as for a missing one."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "t.totals.json"
+            totals_write_file(path, {"since": float("nan"), "requests": 0})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["since"], totals_load_file(path)["since"])
+            self.assertGreater(totals_load_file(path)["since"], 946684800)   # not 0, not nan: a real time
 
 
 if __name__ == "__main__":

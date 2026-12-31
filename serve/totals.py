@@ -76,10 +76,14 @@ def totals_add_saved(totals: dict, saved: dict) -> dict:
 
 
 def totals_write_file(path: str | Path, totals: dict) -> None:
-    """Write the totals to a file atomically (via a temp file in the same directory)."""
-    data = {"since": totals.get("since", time.time())}
+    """Write the totals to a file atomically (via a temp file in the same directory). A count the
+    engine reported as not a finite number (a nan from a mis-measured run) is stored as 0: json
+    would otherwise put a bare NaN in the file, which is not valid JSON and is refused by every
+    other reader of the file, though json itself would reload it."""
+    data = {"since": totals.get("since", time.time()) if _finite_number(totals.get("since")) else time.time()}
     for key in TOTALS_KEYS:
-        data[key] = totals.get(key, 0)
+        v = totals.get(key, 0)
+        data[key] = v if _finite_number(v) else 0
     # pricing fields (informational, not reloaded as config)
     for key in ("cost_input_per_million", "cost_output_per_million",
                 "cost_cache_write_per_million", "cost_cache_hit_per_million", "cost_usd"):
