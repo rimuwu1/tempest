@@ -41,6 +41,10 @@ struct HipGdnSm {
     float v[MAXT][kStateDim];
     float g[MAXT];
     float b[MAXT];
+    // Per-subwarp alpha/beta partials (subwarp index < 8/T), finalized by the
+    // p==0 warp after the conv __syncthreads, so alpha/beta still overlaps conv.
+    float ab_u[MAXT][8];
+    float ab_v[MAXT][8];
     float part[2][MAXT][4];
     // Double-buffered on t & 1 so the trailing per-token barrier can be
     // dropped: a fast warp may start the next token's kn loads / kv write
@@ -96,12 +100,16 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
 
     // 2. Alpha / beta projections (1 warp per token on idle warps 8..15, exact ab_pair<NJ> order).
     const int warp_id = tid >> 5;
-    if (warp_id >= 8 && warp_id < 8 + T) {
-        const int t = warp_id - 8;
+    if (warp_id >= 8) {
+        const int np = (8 / T < 1) ? 1 : (8 / T);
+        const int wslot = warp_id - 8;
+        const int t = wslot / np;
+        const int p = wslot % np;
+        if (t < T) {
         const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
         float u = 0.0f, v = 0.0f;
 #pragma unroll 1
-        for (int q = 0; q < NJ; ++q) {
+        for (int q = p; q < NJ; q += np) {
             const int j = lane + 32 * q;
             const float4 xa = xt[2 * j], xb = xt[2 * j + 1];
             const uint4 w = (NJ <= 8) ? sm.wa[j]
@@ -131,16 +139,9 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
             v += __shfl_xor_sync(0xffffffffu, v, off);
         }
         if (lane == 0) {
-            const float be = 1.0f / (1.0f + __expf(-v));
-            const float g = u + a.dt[head];
-            const float sp = g > 20.0f ? g : log1pf(__expf(g));
-            const float al = sp * a.ssm_a[head];
-            sm.g[t] = al;
-            sm.b[t] = be;
-            if (!in_place) {
-                if (a.gate != nullptr) a.gate[(size_t) t * a.h_v + head] = al;
-                if (a.beta != nullptr) a.beta[(size_t) t * a.h_v + head] = be;
-            }
+            sm.ab_u[t][p] = u;
+            sm.ab_v[t][p] = v;
+        }
         }
     }
 
@@ -210,6 +211,34 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
     }
 
     __syncthreads();
+
+    // Finalize alpha/beta from subwarp partials. Safe here: the conv barrier
+    // above guarantees all partials are written, and the barrier after
+    // normalization below guarantees sm.g/sm.b are visible to the recurrence.
+    if (warp_id >= 8 && lane == 0) {
+        const int np = (8 / T < 1) ? 1 : (8 / T);
+        const int wslot = warp_id - 8;
+        const int t = wslot / np;
+        const int p = wslot % np;
+        if (p == 0 && t < T) {
+            float u = 0.0f, v = 0.0f;
+#pragma unroll
+            for (int pp = 0; pp < np; ++pp) {
+                u += sm.ab_u[t][pp];
+                v += sm.ab_v[t][pp];
+            }
+            const float be = 1.0f / (1.0f + __expf(-v));
+            const float g = u + a.dt[head];
+            const float sp = g > 20.0f ? g : log1pf(__expf(g));
+            const float al = sp * a.ssm_a[head];
+            sm.g[t] = al;
+            sm.b[t] = be;
+            if (!in_place) {
+                if (a.gate != nullptr) a.gate[(size_t) t * a.h_v + head] = al;
+                if (a.beta != nullptr) a.beta[(size_t) t * a.h_v + head] = be;
+            }
+        }
+    }
 
     // 4. L2 normalize q and k; coordinate in-place key-head conv history update across vr CTAs.
     if (in_place && tid == 0) {
