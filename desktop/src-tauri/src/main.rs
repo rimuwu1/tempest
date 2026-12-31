@@ -1,8 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod core;
 use core::{backends, daemon, models_catalog, settings, tray, vram_apps, win_proc};
-mod paseo_mgr;
+use tempest_desktop::{core, paseo_mgr};
 
 use daemon::{DaemonHandle, LaunchRecipe};
 use models_catalog::InstalledModel;

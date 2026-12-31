@@ -600,7 +600,7 @@ fn port_in_use(port: u16) -> bool {
     StdTcp::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
 
-fn build_serve_args(recipe: &LaunchRecipe, port: u16, effective_cfg: Option<&str>) -> Vec<String> {
+pub fn build_serve_args(recipe: &LaunchRecipe, port: u16, effective_cfg: Option<&str>) -> Vec<String> {
     if recipe.backend_style == "llamacpp" {
         return vec![
             "-m".into(),

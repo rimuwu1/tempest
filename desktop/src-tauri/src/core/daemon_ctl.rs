@@ -1,0 +1,432 @@
+//! Stateless CLI daemon lifecycle (`start`, `status`, `stop`) sharing `daemon::build_serve_args`
+//! and isolated runtime DLL resolution from `core::runtime`.
+
+use crate::core::catalog;
+use crate::core::config::TempestConfig;
+use crate::core::daemon::{build_serve_args, LaunchRecipe};
+use crate::core::home::TempestHome;
+use crate::core::runtime;
+use crate::core::win_proc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonStateFile {
+    pub pid: u32,
+    pub port: u16,
+    pub model_id: String,
+    pub model_path: String,
+    pub exe_path: String,
+    pub rocm_mode: String,
+    pub log_out: String,
+    pub log_err: String,
+    pub started_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub running: bool,
+    pub healthy: bool,
+    pub pid: Option<u32>,
+    pub port: Option<u16>,
+    pub model_id: Option<String>,
+    pub model_path: Option<String>,
+    pub exe_path: Option<String>,
+    pub rocm_mode: Option<String>,
+    pub health_url: Option<String>,
+    pub log_out: Option<String>,
+    pub log_err: Option<String>,
+    pub orphan_tempest_pids: Vec<u32>,
+}
+
+fn health_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_millis(1200))
+                .pool_max_idle_per_host(1)
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+pub fn load_state(home: &TempestHome) -> Option<DaemonStateFile> {
+    let raw = std::fs::read_to_string(home.daemon_state_file()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_state(home: &TempestHome, st: &DaemonStateFile) -> Result<(), String> {
+    home.ensure_layout()?;
+    let text = serde_json::to_string_pretty(st)
+        .map_err(|e| format!("Failed serializing daemon state: {e}"))?;
+    std::fs::write(home.daemon_state_file(), text)
+        .map_err(|e| format!("Failed writing daemon state: {e}"))
+}
+
+pub fn list_running_tempest_pids() -> Vec<u32> {
+    #[cfg(windows)]
+    {
+        let out = win_proc::hidden_cmd("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-Process tempest -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id",
+            ])
+            .output();
+        if let Ok(o) = out {
+            return String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| l.trim().parse::<u32>().ok())
+                .collect();
+        }
+        Vec::new()
+    }
+    #[cfg(not(windows))]
+    {
+        let out = win_proc::hidden_cmd("pgrep")
+            .args(["-x", "tempest"])
+            .output();
+        if let Ok(o) = out {
+            return String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| l.trim().parse::<u32>().ok())
+                .collect();
+        }
+        Vec::new()
+    }
+}
+
+pub fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Write-Output '1' }}"
+        );
+        win_proc::hidden_cmd("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        win_proc::hidden_cmd("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
+pub async fn probe_health(port: u16) -> bool {
+    let Some(client) = health_client() else {
+        return false;
+    };
+    let url = format!("http://127.0.0.1:{port}/health");
+    match client.get(&url).send().await {
+        Ok(resp) => {
+            if resp.status().as_u16() != 200 {
+                return false;
+            }
+            if let Ok(body) = resp.json::<Value>().await {
+                if body.get("loading").and_then(|v| v.as_bool()) == Some(true) {
+                    return false;
+                }
+                if let Some(loaded) = body.get("loaded").and_then(|v| v.as_bool()) {
+                    return loaded;
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub async fn start_daemon(
+    home: &TempestHome,
+    cfg: &TempestConfig,
+    timeout_secs: u64,
+) -> Result<DaemonStatus, String> {
+    home.ensure_layout()?;
+    if let Some(existing) = load_state(home) {
+        if pid_is_alive(existing.pid) {
+            return Err(format!(
+                "Daemon already running (pid={}, port={}); run `daemon stop` first",
+                existing.pid, existing.port
+            ));
+        }
+        let _ = std::fs::remove_file(home.daemon_state_file());
+    }
+
+    let rt = runtime::inspect_runtime(home, &cfg.rocm_mode);
+    let exe_path = rt.exe_path.ok_or_else(|| {
+        format!(
+            "No runtime installed under {}. Run `tempest-ctl runtime install` first.",
+            home.runtime_dir().display()
+        )
+    })?;
+
+    let registry = catalog::load_registry(home)?;
+    let model = match cfg.model.as_deref() {
+        Some(id) => registry
+            .iter()
+            .find(|m| m.id == id || m.catalog_id.as_deref() == Some(id))
+            .ok_or_else(|| format!("Configured model '{id}' is not registered in {}", home.models_registry_file().display()))?,
+        None => registry
+            .first()
+            .ok_or_else(|| "No model configured or registered; run `tempest-ctl model register` or `model install`.".to_string())?,
+    };
+    if !PathBuf::from(&model.path).is_file() {
+        return Err(format!("Model file missing: {}", model.path));
+    }
+
+    // Write v2 serve config JSON into <home>\state\tempest-serve.json
+    let serve_cfg_path = home.daemon_serve_config_file();
+    let serve_cfg = json!({
+        "version": 2,
+        "server": { "host": "127.0.0.1", "port": cfg.port },
+        "models": [{
+            "model": model.path,
+            "alias": model.id,
+            "max-context": cfg.context,
+            "max-running": 1,
+            "reasoning-effort": "high"
+        }]
+    });
+    std::fs::write(
+        &serve_cfg_path,
+        serde_json::to_string_pretty(&serve_cfg).map_err(|e| format!("serve cfg json: {e}"))?,
+    )
+    .map_err(|e| format!("Failed writing {}: {e}", serve_cfg_path.display()))?;
+
+    let mut extra_args = Vec::new();
+    if let Some(cv) = cfg.control_vector.as_deref().filter(|s| !s.trim().is_empty()) {
+        if cv.contains(':') {
+            extra_args.push("--control-vector-scaled".into());
+            extra_args.push(cv.to_string());
+        } else {
+            extra_args.push("--control-vector".into());
+            extra_args.push(cv.to_string());
+        }
+    }
+
+    let is_muse = model.family.as_deref() == Some("museglimmer")
+        || model.id.to_ascii_lowercase().contains("glimmer");
+    let recipe = LaunchRecipe {
+        backend_exe: exe_path.clone(),
+        backend_style: "basalt".into(),
+        model_id: model.id.clone(),
+        model_name: model.name.clone(),
+        model_path: model.path.clone(),
+        config_path: Some(serve_cfg_path.to_string_lossy().to_string()),
+        ctx_tokens: cfg.context,
+        kv_format: cfg.kv.clone(),
+        budget_gib: cfg.resident_budget_gib.to_string(),
+        vision_mode: if is_muse { "off".into() } else { cfg.vision.clone() },
+        spec_tokens: cfg.spec,
+        backend_port: cfg.port,
+        pass_budget: !is_muse && cfg.resident_budget_gib > 0,
+        env: std::collections::BTreeMap::new(),
+        extra_args,
+    };
+    let args = build_serve_args(&recipe, cfg.port, Some(&serve_cfg_path.to_string_lossy()));
+
+    let log_out = home.logs_dir().join("daemon.out");
+    let log_err = home.logs_dir().join("daemon.err");
+    let out_f = std::fs::File::create(&log_out)
+        .map_err(|e| format!("Failed creating {}: {e}", log_out.display()))?;
+    let err_f = std::fs::File::create(&log_err)
+        .map_err(|e| format!("Failed creating {}: {e}", log_err.display()))?;
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let sys_rocm = runtime::find_system_rocm_path();
+    let rt_env = runtime::resolve_runtime_env(home, &cfg.rocm_mode, &base_path, sys_rocm.as_deref());
+
+    let mut cmd = win_proc::hidden_cmd(&exe_path);
+    cmd.args(&args)
+        .current_dir(home.runtime_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_f))
+        .stderr(Stdio::from(err_f));
+    for (k, v) in rt_env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    let mut child = {
+        use std::ffi::c_void;
+        use std::os::windows::process::CommandExt;
+        // Temporarily clear HANDLE_FLAG_INHERIT on our own stdout/stderr so a detached child
+        // (`tempest.exe`) never inherits caller-owned pipe handles (Python/Node/Tauri/PowerShell).
+        const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+            fn GetHandleInformation(h: *mut c_void, lpdw_flags: *mut u32) -> i32;
+            fn SetHandleInformation(h: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        let mut saved: Vec<(*mut c_void, u32)> = Vec::new();
+        unsafe {
+            for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let h = GetStdHandle(id);
+                if !h.is_null() && h != (-1isize) as *mut c_void {
+                    let mut flags: u32 = 0;
+                    if GetHandleInformation(h, &mut flags) != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 {
+                        let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                        saved.push((h, flags));
+                    }
+                }
+            }
+        }
+        let res = cmd.spawn();
+        unsafe {
+            for (h, flags) in saved {
+                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT);
+            }
+        }
+        res.map_err(|e| format!("Failed to spawn {}: {e}", exe_path))?
+    };
+    #[cfg(not(windows))]
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {e}", exe_path))?;
+    let pid = child.id();
+
+    let state = DaemonStateFile {
+        pid,
+        port: cfg.port,
+        model_id: model.id.clone(),
+        model_path: model.path.clone(),
+        exe_path,
+        rocm_mode: cfg.rocm_mode.clone(),
+        log_out: log_out.to_string_lossy().to_string(),
+        log_err: log_err.to_string_lossy().to_string(),
+        started_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    };
+    save_state(home, &state)?;
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        if let Ok(Some(exit)) = child.try_wait() {
+            let _ = std::fs::remove_file(home.daemon_state_file());
+            let err_tail = tail_file(&log_err, 20);
+            let out_tail = tail_file(&log_out, 20);
+            return Err(format!(
+                "tempest.exe exited prematurely ({exit}). stderr: {err_tail} | stdout: {out_tail}"
+            ));
+        }
+        if probe_health(cfg.port).await {
+            return Ok(status_daemon(home).await);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(home.daemon_state_file());
+    Err(format!(
+        "Daemon failed to become healthy within {timeout_secs}s. stderr: {}",
+        tail_file(&log_err, 20)
+    ))
+}
+
+fn tail_file(path: &PathBuf, lines: usize) -> String {
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let all: Vec<&str> = raw.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..].join(" | ")
+}
+
+pub async fn status_daemon(home: &TempestHome) -> DaemonStatus {
+    let orphans = list_running_tempest_pids();
+    let Some(st) = load_state(home) else {
+        return DaemonStatus {
+            running: false,
+            healthy: false,
+            pid: None,
+            port: None,
+            model_id: None,
+            model_path: None,
+            exe_path: None,
+            rocm_mode: None,
+            health_url: None,
+            log_out: None,
+            log_err: None,
+            orphan_tempest_pids: orphans,
+        };
+    };
+    let alive = pid_is_alive(st.pid);
+    let healthy = if alive { probe_health(st.port).await } else { false };
+    DaemonStatus {
+        running: alive,
+        healthy,
+        pid: Some(st.pid),
+        port: Some(st.port),
+        model_id: Some(st.model_id),
+        model_path: Some(st.model_path),
+        exe_path: Some(st.exe_path),
+        rocm_mode: Some(st.rocm_mode),
+        health_url: Some(format!("http://127.0.0.1:{}/health", st.port)),
+        log_out: Some(st.log_out),
+        log_err: Some(st.log_err),
+        orphan_tempest_pids: orphans,
+    }
+}
+
+pub async fn stop_daemon(home: &TempestHome) -> Result<DaemonStatus, String> {
+    if let Some(st) = load_state(home) {
+        if pid_is_alive(st.pid) {
+            #[cfg(windows)]
+            {
+                let _ = win_proc::hidden_cmd("taskkill")
+                    .args(["/PID", &st.pid.to_string(), "/T"])
+                    .output();
+                for _ in 0..10 {
+                    if !pid_is_alive(st.pid) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if pid_is_alive(st.pid) {
+                    let _ = win_proc::hidden_cmd("taskkill")
+                        .args(["/PID", &st.pid.to_string(), "/T", "/F"])
+                        .output();
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = win_proc::hidden_cmd("kill")
+                    .args(["-TERM", &st.pid.to_string()])
+                    .output();
+                for _ in 0..10 {
+                    if !pid_is_alive(st.pid) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if pid_is_alive(st.pid) {
+                    let _ = win_proc::hidden_cmd("kill")
+                        .args(["-KILL", &st.pid.to_string()])
+                        .output();
+                }
+            }
+        }
+        let _ = std::fs::remove_file(home.daemon_state_file());
+    }
+    // Brief settle so Windows reaps exited handles cleanly.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    Ok(status_daemon(home).await)
+}
