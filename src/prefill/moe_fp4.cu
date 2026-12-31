@@ -3893,13 +3893,13 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         if (w_valid) {
             GBytePtr wb = w_row_ptr + hb * 36;
             ws0 = wb[sl];
-            GBytePtr wq = wb + 4 + sl * 8;
-            ww0 = *reinterpret_cast<GU32Ptr>(wq);
-            ww1 = *reinterpret_cast<GU32Ptr>(wq + 4);
+            const uint2 g2 = *reinterpret_cast<const uint2*>(wb + 4 + sl * 8);
+            ww0 = g2.x;
+            ww1 = g2.y;
             ws1 = wb[sl + 2];
-            GBytePtr wq2 = wb + 4 + (sl + 2) * 8;
-            ww2 = *reinterpret_cast<GU32Ptr>(wq2);
-            ww3 = *reinterpret_cast<GU32Ptr>(wq2 + 4);
+            const uint2 u2 = *reinterpret_cast<const uint2*>(wb + 4 + (sl + 2) * 8);
+            ww2 = u2.x;
+            ww3 = u2.y;
         }
     };
 
