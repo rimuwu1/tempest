@@ -229,6 +229,12 @@ pub fn settings_file() -> PathBuf {
         .join("settings.json")
 }
 
+/// Legacy v0.1.x settings location (`%APPDATA%\tempest\settings.json` on Windows),
+/// source for the one-time migration into `<TEMPEST_HOME>`.
+pub fn legacy_settings_file() -> PathBuf {
+    settings_file()
+}
+
 pub fn tempest_log_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))

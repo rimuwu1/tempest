@@ -1,8 +1,10 @@
 //! Data-driven `config.json` with schema export, validation, and dot-path get/set.
 
 use crate::core::home::TempestHome;
+use crate::core::settings::{self, TempestSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const VALID_ROCM_MODES: &[&str] = &["isolated", "system"];
@@ -239,6 +241,8 @@ pub fn validate_config(cfg: &TempestConfig) -> Result<(), String> {
 }
 
 pub fn load_config(home: &TempestHome) -> Result<TempestConfig, String> {
+    // One-time best-effort legacy migration (never fails config loading).
+    let _ = migrate_legacy_settings(home, &settings::legacy_settings_file());
     let path = home.config_file();
     if !path.is_file() {
         return Ok(TempestConfig::default());
@@ -363,6 +367,118 @@ pub fn set_value(cfg: &mut TempestConfig, key: &str, raw: &str) -> Result<Value,
     get_value(cfg, Some(k))
 }
 
+/// Marker written after a successful legacy migration so it never re-runs
+/// (and never clobbers later user edits).
+pub fn legacy_migration_marker(home: &TempestHome) -> PathBuf {
+    home.state_dir().join("legacy-migrated.json")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegacyMigrationReport {
+    pub config_migrated: bool,
+    pub ui_state_migrated: bool,
+    pub legacy_path: String,
+}
+
+/// Maps legacy v0.1.x daemon/runtime fields onto a fresh `config.json`.
+fn map_legacy_to_config(legacy: &TempestSettings) -> TempestConfig {
+    let mut cfg = TempestConfig::default();
+    if legacy.proxy_port >= 1 {
+        cfg.port = legacy.proxy_port;
+    }
+    let entry = legacy
+        .model_defaults
+        .get("qwen4-35b-a3b")
+        .or_else(|| legacy.model_defaults.values().next());
+    if let Some(md) = entry {
+        if VALID_KV_FORMATS.contains(&md.kv.as_str()) {
+            cfg.kv = md.kv.clone();
+        }
+        if let Ok(ctx) = parse_context_value(&md.ctx) {
+            cfg.context = ctx;
+        }
+        if md.spec <= MAX_SPEC_TOKENS {
+            cfg.spec = md.spec;
+        }
+        if VALID_VISION_MODES.contains(&md.vision.as_str()) {
+            cfg.vision = md.vision.clone();
+        }
+        if let Ok(b) = md.budget.trim().parse::<u32>() {
+            if b <= MAX_RESIDENT_BUDGET_GIB {
+                cfg.resident_budget_gib = b;
+            }
+        }
+    }
+    cfg
+}
+
+/// One-time idempotent migration of `%APPDATA%\tempest\settings.json` (legacy
+/// v0.1.x) into `<TEMPEST_HOME>\config.json` (daemon/runtime fields) and
+/// `<TEMPEST_HOME>\ui_state.json` (UI prefs).
+///
+/// - Skips entirely when the `state/legacy-migrated.json` marker exists.
+/// - Missing or corrupt legacy file is a silent no-op (retryable, no marker).
+/// - Never clobbers an existing `config.json` / `ui_state.json`.
+pub fn migrate_legacy_settings(
+    home: &TempestHome,
+    legacy_path: &Path,
+) -> Result<Option<LegacyMigrationReport>, String> {
+    let marker = legacy_migration_marker(home);
+    if marker.is_file() {
+        return Ok(None);
+    }
+    let Ok(raw) = std::fs::read_to_string(legacy_path) else {
+        return Ok(None);
+    };
+    let Ok(legacy) = serde_json::from_str::<TempestSettings>(&raw) else {
+        return Ok(None);
+    };
+
+    home.ensure_layout()?;
+    let mut config_migrated = false;
+    let mut ui_state_migrated = false;
+
+    if !home.config_file().is_file() {
+        let cfg = map_legacy_to_config(&legacy);
+        save_config(home, &cfg)?;
+        config_migrated = true;
+    }
+
+    let ui_path = home.ui_state_file();
+    if !ui_path.is_file() {
+        let ui = json!({
+            "theme": legacy.theme,
+            "close_action": legacy.close_action,
+            "idle_timeout_mins": legacy.idle_timeout_mins,
+            "start_with_windows": legacy.start_with_windows,
+            "attach_model_to_app": legacy.attach_model_to_app,
+            "topbar_collapsed": legacy.topbar_collapsed,
+        });
+        let text = serde_json::to_string_pretty(&ui)
+            .map_err(|e| format!("Failed to serialize ui_state: {e}"))?;
+        std::fs::write(&ui_path, text)
+            .map_err(|e| format!("Failed to write {}: {e}", ui_path.display()))?;
+        ui_state_migrated = true;
+    }
+
+    let marker_val = json!({
+        "migrated_from_legacy": true,
+        "legacy_path": legacy_path.to_string_lossy(),
+        "migrated_at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
+    std::fs::write(&marker, serde_json::to_string_pretty(&marker_val).unwrap_or_default())
+        .map_err(|e| format!("Failed to write migration marker: {e}"))?;
+
+    Ok(Some(LegacyMigrationReport {
+        config_migrated,
+        ui_state_migrated,
+        legacy_path: legacy_path.to_string_lossy().to_string(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +540,130 @@ mod tests {
         assert!(set_value(&mut cfg, "nonexistent", "1").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    const LEGACY_SETTINGS_JSON: &str = r#"{
+        "theme": "light",
+        "close_action": "minimize",
+        "idle_timeout_mins": 15,
+        "start_with_windows": true,
+        "attach_model_to_app": false,
+        "topbar_collapsed": true,
+        "proxy_port": 11500,
+        "model_defaults": {
+            "qwen4-35b-a3b": {
+                "ctx": "128K",
+                "kv": "q4_0",
+                "budget": "8",
+                "vision": "cpu",
+                "spec": 16
+            }
+        }
+    }"#;
+
+    fn legacy_test_home(tag: &str) -> TempestHome {
+        let tmp = std::env::temp_dir().join(format!("tempest_mig_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        TempestHome::from_override(Some(&tmp))
+    }
+
+    #[test]
+    fn legacy_migration_maps_config_and_ui_state_once() {
+        let home = legacy_test_home("maps");
+        let tmp = home.root().to_path_buf();
+        let legacy = tmp.join("legacy-settings.json");
+        std::fs::write(&legacy, LEGACY_SETTINGS_JSON).unwrap();
+
+        let report = migrate_legacy_settings(&home, &legacy).unwrap().expect("migrated");
+        assert!(report.config_migrated && report.ui_state_migrated);
+
+        let cfg: TempestConfig =
+            serde_json::from_str(&std::fs::read_to_string(home.config_file()).unwrap()).unwrap();
+        assert_eq!(cfg.port, 11500);
+        assert_eq!(cfg.kv, "q4_0");
+        assert_eq!(cfg.context, 131_072);
+        assert_eq!(cfg.spec, 16);
+        assert_eq!(cfg.vision, "cpu");
+        assert_eq!(cfg.resident_budget_gib, 8);
+
+        let ui: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.ui_state_file()).unwrap()).unwrap();
+        assert_eq!(ui["theme"], json!("light"));
+        assert_eq!(ui["close_action"], json!("minimize"));
+        assert_eq!(ui["idle_timeout_mins"], json!(15));
+        assert_eq!(ui["start_with_windows"], json!(true));
+        assert_eq!(ui["attach_model_to_app"], json!(false));
+        assert_eq!(ui["topbar_collapsed"], json!(true));
+
+        let marker: Value =
+            serde_json::from_str(&std::fs::read_to_string(legacy_migration_marker(&home)).unwrap())
+                .unwrap();
+        assert_eq!(marker["migrated_from_legacy"], json!(true));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_migration_is_idempotent_and_never_clobbers() {
+        let home = legacy_test_home("idem");
+        let tmp = home.root().to_path_buf();
+        let legacy = tmp.join("legacy-settings.json");
+        std::fs::write(&legacy, LEGACY_SETTINGS_JSON).unwrap();
+        migrate_legacy_settings(&home, &legacy).unwrap();
+
+        // User edits after migration must survive a second run.
+        let mut cfg = load_config(&home).unwrap();
+        cfg.port = 12345;
+        save_config(&home, &cfg).unwrap();
+
+        assert!(migrate_legacy_settings(&home, &legacy).unwrap().is_none());
+        assert_eq!(load_config(&home).unwrap().port, 12345);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_migration_missing_and_corrupt_are_noops() {
+        let home = legacy_test_home("missing");
+        let tmp = home.root().to_path_buf();
+        assert!(migrate_legacy_settings(&home, &tmp.join("nope.json"))
+            .unwrap()
+            .is_none());
+        assert!(!home.config_file().is_file());
+        assert!(!home.ui_state_file().is_file());
+        assert!(!legacy_migration_marker(&home).is_file());
+
+        let legacy = tmp.join("legacy-settings.json");
+        std::fs::write(&legacy, "{not json").unwrap();
+        assert!(migrate_legacy_settings(&home, &legacy).unwrap().is_none());
+        assert!(!home.config_file().is_file());
+        assert!(!legacy_migration_marker(&home).is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_migration_keeps_existing_config_and_writes_ui_state() {
+        let home = legacy_test_home("exists");
+        let tmp = home.root().to_path_buf();
+        let mut cfg = TempestConfig::default();
+        cfg.port = 11999;
+        save_config(&home, &cfg).unwrap();
+        let legacy = tmp.join("legacy-settings.json");
+        std::fs::write(&legacy, LEGACY_SETTINGS_JSON).unwrap();
+
+        let report = migrate_legacy_settings(&home, &legacy).unwrap().expect("migrated");
+        assert!(!report.config_migrated);
+        assert!(report.ui_state_migrated);
+        assert_eq!(load_config(&home).unwrap().port, 11999);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_config_auto_runs_legacy_migration_when_wired() {
+        // Auto-wiring uses the real %APPDATA% legacy path; assert load_config
+        // itself still succeeds and yields valid config on a fresh home.
+        let home = legacy_test_home("autoload");
+        let cfg = load_config(&home).unwrap();
+        assert!(cfg.port >= 1);
+        let _ = std::fs::remove_dir_all(home.root());
     }
 }

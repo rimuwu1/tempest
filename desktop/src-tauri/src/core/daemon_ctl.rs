@@ -9,6 +9,7 @@ use crate::core::runtime;
 use crate::core::win_proc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -40,7 +41,84 @@ pub struct DaemonStatus {
     pub health_url: Option<String>,
     pub log_out: Option<String>,
     pub log_err: Option<String>,
+    /// Daemon PID + its descendant `tempest.exe` PIDs (from `daemon.json`).
+    pub managed_pids: Vec<u32>,
+    /// ONLY unmanaged `tempest.exe` PIDs not in `managed_pids`.
     pub orphan_tempest_pids: Vec<u32>,
+}
+
+/// Pure helper: partitions all observed `tempest.exe` PIDs into managed
+/// (root + descendants via `parent_of` child->parent map) and orphan PIDs.
+/// Sorted + deduplicated; cycle-safe. Returns `(managed, orphans)`.
+pub fn partition_tempest_pids(
+    all_pids: &[u32],
+    managed_root: Option<u32>,
+    parent_of: &HashMap<u32, u32>,
+) -> (Vec<u32>, Vec<u32>) {
+    let mut managed: Vec<u32> = Vec::new();
+    let mut orphans: Vec<u32> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let root = match managed_root {
+        Some(r) if r != 0 => Some(r),
+        _ => None,
+    };
+    for &pid in all_pids {
+        if !seen.insert(pid) {
+            continue;
+        }
+        let is_managed = match root {
+            None => false,
+            Some(root) => {
+                let mut cur = pid;
+                let mut walked: HashSet<u32> = HashSet::new();
+                loop {
+                    if cur == root {
+                        break true;
+                    }
+                    if !walked.insert(cur) {
+                        break false;
+                    }
+                    match parent_of.get(&cur) {
+                        Some(&p) => cur = p,
+                        None => break false,
+                    }
+                }
+            }
+        };
+        if is_managed {
+            managed.push(pid);
+        } else {
+            orphans.push(pid);
+        }
+    }
+    managed.sort_unstable();
+    orphans.sort_unstable();
+    (managed, orphans)
+}
+
+/// Collects child->parent PIDs for all running `tempest.exe` processes
+/// (empty on non-Windows / when the query fails).
+pub fn list_tempest_parent_map() -> HashMap<u32, u32> {
+    let mut map = HashMap::new();
+    #[cfg(windows)]
+    {
+        let script = "Get-CimInstance Win32_Process -Filter \"Name='tempest.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.ProcessId),$($_.ParentProcessId)\" }";
+        if let Ok(out) = win_proc::hidden_cmd("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.trim().split(',');
+                if let (Some(c), Some(p)) = (
+                    parts.next().and_then(|s| s.trim().parse::<u32>().ok()),
+                    parts.next().and_then(|s| s.trim().parse::<u32>().ok()),
+                ) {
+                    map.insert(c, p);
+                }
+            }
+        }
+    }
+    map
 }
 
 fn health_client() -> Option<&'static reqwest::Client> {
@@ -351,8 +429,12 @@ fn tail_file(path: &PathBuf, lines: usize) -> String {
 }
 
 pub async fn status_daemon(home: &TempestHome) -> DaemonStatus {
-    let orphans = list_running_tempest_pids();
-    let Some(st) = load_state(home) else {
+    let all_pids = list_running_tempest_pids();
+    let parent_map = list_tempest_parent_map();
+    let state = load_state(home);
+    let (managed, orphans) =
+        partition_tempest_pids(&all_pids, state.as_ref().map(|s| s.pid), &parent_map);
+    let Some(st) = state else {
         return DaemonStatus {
             running: false,
             healthy: false,
@@ -365,6 +447,7 @@ pub async fn status_daemon(home: &TempestHome) -> DaemonStatus {
             health_url: None,
             log_out: None,
             log_err: None,
+            managed_pids: managed,
             orphan_tempest_pids: orphans,
         };
     };
@@ -382,6 +465,7 @@ pub async fn status_daemon(home: &TempestHome) -> DaemonStatus {
         health_url: Some(format!("http://127.0.0.1:{}/health", st.port)),
         log_out: Some(st.log_out),
         log_err: Some(st.log_err),
+        managed_pids: managed,
         orphan_tempest_pids: orphans,
     }
 }
@@ -429,4 +513,71 @@ pub async fn stop_daemon(home: &TempestHome) -> Result<DaemonStatus, String> {
     // Brief settle so Windows reaps exited handles cleanly.
     tokio::time::sleep(Duration::from_millis(500)).await;
     Ok(status_daemon(home).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_separates_managed_tree_from_orphans() {
+        let mut parent_of = HashMap::new();
+        parent_of.insert(101, 100); // 101 child of root 100
+        parent_of.insert(102, 101); // 102 grandchild of root 100
+        parent_of.insert(200, 1); // unrelated process tree
+
+        let all = vec![100, 101, 102, 200];
+        let (managed, orphans) = partition_tempest_pids(&all, Some(100), &parent_of);
+        assert_eq!(managed, vec![100, 101, 102]);
+        assert_eq!(orphans, vec![200]);
+    }
+
+    #[test]
+    fn partition_without_root_marks_all_as_orphans() {
+        let parent_of = HashMap::new();
+        let all = vec![10, 20, 30];
+        let (managed, orphans) = partition_tempest_pids(&all, None, &parent_of);
+        assert!(managed.is_empty());
+        assert_eq!(orphans, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn partition_root_not_in_list_still_classifies_descendants() {
+        let mut parent_of = HashMap::new();
+        parent_of.insert(101, 100);
+        let all = vec![101, 102];
+        let (managed, orphans) = partition_tempest_pids(&all, Some(100), &parent_of);
+        // 101 descends from root 100 (not itself listed) -> managed; 102 has no parent -> orphan.
+        assert_eq!(managed, vec![101]);
+        assert_eq!(orphans, vec![102]);
+    }
+
+    #[test]
+    fn partition_dedupes_and_sorts() {
+        let parent_of = HashMap::new();
+        let all = vec![30, 10, 30, 10];
+        let (managed, orphans) = partition_tempest_pids(&all, None, &parent_of);
+        assert!(managed.is_empty());
+        assert_eq!(orphans, vec![10, 30]);
+    }
+
+    #[test]
+    fn partition_is_cycle_safe() {
+        let mut parent_of = HashMap::new();
+        parent_of.insert(1, 2);
+        parent_of.insert(2, 1); // cycle 1 <-> 2
+        let all = vec![1, 2, 3];
+        let (managed, orphans) = partition_tempest_pids(&all, Some(99), &parent_of);
+        assert!(managed.is_empty());
+        assert_eq!(orphans, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn partition_zero_root_treated_as_no_root() {
+        let parent_of = HashMap::new();
+        let all = vec![5];
+        let (managed, orphans) = partition_tempest_pids(&all, Some(0), &parent_of);
+        assert!(managed.is_empty());
+        assert_eq!(orphans, vec![5]);
+    }
 }

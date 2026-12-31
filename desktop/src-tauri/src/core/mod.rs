@@ -11,6 +11,7 @@ pub mod home;
 pub mod models_catalog;
 pub mod paseo;
 pub mod probe;
+pub mod python_env;
 pub mod runtime;
 pub mod settings;
 pub mod telemetry;

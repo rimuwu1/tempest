@@ -63,6 +63,22 @@ impl TempestHome {
         self.tools_dir().join("paseo")
     }
 
+    pub fn python_dir(&self) -> PathBuf {
+        self.tools_dir().join("python")
+    }
+
+    pub fn python_manifest_file(&self) -> PathBuf {
+        self.python_dir().join("python-manifest.json")
+    }
+
+    pub fn python_requirements_marker(&self) -> PathBuf {
+        self.python_dir().join("requirements.ok")
+    }
+
+    pub fn ui_state_file(&self) -> PathBuf {
+        self.root.join("ui_state.json")
+    }
+
     pub fn state_dir(&self) -> PathBuf {
         self.root.join("state")
     }
@@ -131,5 +147,8 @@ mod tests {
         assert_eq!(h.node_dir(), root.join("tools").join("node"));
         assert_eq!(h.paseo_dir(), root.join("tools").join("paseo"));
         assert_eq!(h.daemon_state_file(), root.join("state").join("daemon.json"));
+        assert_eq!(h.python_dir(), root.join("tools").join("python"));
+        assert_eq!(h.python_manifest_file(), root.join("tools").join("python").join("python-manifest.json"));
+        assert_eq!(h.ui_state_file(), root.join("ui_state.json"));
     }
 }

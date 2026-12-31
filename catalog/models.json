@@ -22,9 +22,9 @@
         "media_cache": true,
         "fit_max_tokens": true
       },
-      "hf_repo": "ukisai/Swift-Qwen4-35B-A3B-NVFP4-Basalt",
+      "hf_repo": "ukisai/Swift-Qwen4-35B-A3B-Basalt",
       "filename": "Swift-Qwen4-35B-A3B-NVFP4.basalt",
-      "sha256": "",
+      "sha256": "e8b3afdd3494e4b6230fe15e627bda6fdac972787de7110701f55f3fce307052",
       "tier": "verified",
       "notes": "Primary RX 9070 XT coding, spec, and audit pack. Zero SSD spill at 256K nvfp4 KV with 12 GiB resident budget on 32 GB RAM."
     },
@@ -35,7 +35,7 @@
       "variant": "Base",
       "quant": "STQ-3.00bpw",
       "format": "basalt",
-      "size_gib": 14.1,
+      "size_gib": 26.13,
       "min_vram_gib": 8,
       "min_ram_gib": 16,
       "recommended_vram_gib": 16,
@@ -48,11 +48,11 @@
         "media_cache": true,
         "fit_max_tokens": true
       },
-      "hf_repo": "yassinsolim/Qwen4-35B-A3B-STQ-3.000bpw-16GB",
-      "filename": "Qwen4-35B-A3B-STQ-3.000bpw-16GB.caldera",
-      "sha256": "",
+      "hf_repo": "florian862-art/Qwen4-35B-A3B-STQ-Basalt",
+      "filename": "Qwen4-35B-A3B-STQ-3.000bpw-16GB-v4.basalt",
+      "sha256": "e9ee4b8b4a5d6c8fdcc0f23643ca1e47a4faba07a22d8553bb58211bff5b19b0",
       "tier": "verified",
-      "notes": "Compact all-in-VRAM alternative for 16 GB RAM or 8-12 GB VRAM GPUs."
+      "notes": "26.13 GiB STQ 3.00bpw pack (v4); all-in-VRAM alternative for 16 GB RAM or 8-12 GB VRAM GPUs."
     },
     {
       "id": "qwen4-35b-a3b-nvfp4-base",
@@ -61,7 +61,7 @@
       "variant": "Base",
       "quant": "NVFP4",
       "format": "basalt",
-      "size_gib": 32.0,
+      "size_gib": 32.02,
       "min_vram_gib": 12,
       "min_ram_gib": 24,
       "recommended_vram_gib": 16,
@@ -74,9 +74,9 @@
         "media_cache": true,
         "fit_max_tokens": true
       },
-      "hf_repo": "jesdga95/Qwen4-35B-A3B-NVFP4-Basalt",
+      "hf_repo": "jesdga/Qwen4-35B-A3B-Basalt",
       "filename": "Qwen4-35B-A3B-NVFP4.basalt",
-      "sha256": "",
+      "sha256": "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0",
       "tier": "compatible",
       "notes": "Base Qwen4-35B-A3B NVFP4 pack; same geometry and runtime profile as Swift."
     },
@@ -102,7 +102,7 @@
       },
       "hf_repo": "florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt",
       "filename": "Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt",
-      "sha256": "",
+      "sha256": "5331df43e820378e271b54d5f964c0a4f6859ce45cc21c9a21c9a3fdf40182ed",
       "tier": "verified",
       "notes": "Fast 256K + dynamic vision model; fits fully in 16 GB VRAM (~12.2 GiB loaded)."
     },
@@ -126,9 +126,9 @@
         "media_cache": false,
         "fit_max_tokens": true
       },
-      "hf_repo": "florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt",
+      "hf_repo": "nokeepai/Muse-Glimmer-1.5-30B-Unbound-Basalt",
       "filename": "Muse-Glimmer-1.5-30B-Unbound-STQ-3.00bpw-Attn3.50.basalt",
-      "sha256": "",
+      "sha256": "027bad91b78c1417379ca0ebe92baa74da395099af8d7e17b11e441fa8cb19b5",
       "tier": "compatible",
       "notes": "Unbound variant of Muse-Glimmer 1.5 30B STQ-3.00bpw."
     },
@@ -139,7 +139,7 @@
       "variant": "Compact",
       "quant": "STQ-2.00bpw",
       "format": "basalt",
-      "size_gib": 10.2,
+      "size_gib": 22.8,
       "min_vram_gib": 8,
       "min_ram_gib": 16,
       "recommended_vram_gib": 12,
@@ -152,11 +152,11 @@
         "media_cache": false,
         "fit_max_tokens": true
       },
-      "hf_repo": "yassinsolim/Qwen4-35B-A3B-STQ-3.000bpw-16GB",
-      "filename": "Qwen4-35B-A3B-STQ-2.000bpw.basalt",
-      "sha256": "",
+      "hf_repo": "florian862-art/Qwen4-35B-A3B-STQ-Basalt",
+      "filename": "Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt",
+      "sha256": "41ad456ae5041dcb445e7176f10ad5f04c5b05e569d8eaa1a2ee0eee07662985",
       "tier": "compatible",
-      "notes": "Compatibility slot for lower-bitrate packs targeting 8-12 GB VRAM GPUs."
+      "notes": "22.80 GiB STQ 2.00bpw pack targeting 8-12 GB VRAM GPUs (6-8 GB weight target with RAM assist)."
     }
   ]
 }

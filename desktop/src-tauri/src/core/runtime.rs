@@ -3,9 +3,15 @@
 
 use crate::core::catalog::{download_with_resume, sha256_file_hex};
 use crate::core::home::TempestHome;
+use crate::core::python_env;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+/// GitHub latest-release API used to resolve the default Tempest runtime asset.
+pub const LATEST_RELEASE_API: &str = "https://api.github.com/repos/rimuwu1/tempest/releases/latest";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeManifest {
@@ -31,6 +37,87 @@ pub struct RuntimeStatus {
     pub has_serve_dir: bool,
     pub sha256: Option<String>,
     pub system_rocm_path: Option<String>,
+    pub python_installed: bool,
+    pub python_exe: Option<String>,
+    pub python_version: Option<String>,
+    pub requirements_installed: bool,
+}
+
+/// One resolved GitHub release asset (from `releases/latest` JSON).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    pub sha256: Option<String>,
+}
+
+/// Pure helper: picks the `tempest*-windows-{arch}.zip` asset from a GitHub
+/// `releases/latest` JSON payload and extracts its `sha256:...` digest.
+pub fn resolve_release_asset(json: &str, arch: &str) -> Result<ReleaseAsset, String> {
+    let arch = arch.trim().to_ascii_lowercase();
+    if arch != "rdna4" && arch != "rdna3" {
+        return Err(format!("Invalid runtime arch '{arch}' (expected rdna4|rdna3)"));
+    }
+    let v: Value = serde_json::from_str(json)
+        .map_err(|e| format!("Failed to parse GitHub release JSON: {e}"))?;
+    let assets = v
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| "GitHub release JSON has no 'assets' array".to_string())?;
+    let suffix = format!("windows-{arch}.zip");
+    for a in assets {
+        let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(&suffix) && lower.starts_with("tempest") {
+            let url = a
+                .get("browser_download_url")
+                .and_then(|u| u.as_str())
+                .ok_or_else(|| format!("Asset '{name}' has no browser_download_url"))?;
+            let digest = a.get("digest").and_then(|d| d.as_str()).unwrap_or("");
+            let sha256 = digest
+                .strip_prefix("sha256:")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            return Ok(ReleaseAsset {
+                name: name.to_string(),
+                url: url.to_string(),
+                sha256,
+            });
+        }
+    }
+    Err(format!(
+        "No '{suffix}' asset found in the latest Tempest release"
+    ))
+}
+
+/// Fetches the latest Tempest GitHub release and resolves the runtime asset
+/// for `arch`. Errors clearly when offline so callers can fall back to `--source`.
+pub async fn fetch_latest_release_asset(arch: &str) -> Result<ReleaseAsset, String> {
+    let client = reqwest::Client::builder()
+        .user_agent("tempest-ctl")
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    let resp = client
+        .get(LATEST_RELEASE_API)
+        .send()
+        .await
+        .map_err(|e| {
+            format!(
+                "GitHub release API unreachable ({LATEST_RELEASE_API}): {e}. Retry, or pass --source <zip-or-url> explicitly."
+            )
+        })?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "GitHub release API returned HTTP {} from {LATEST_RELEASE_API}; pass --source <zip-or-url> explicitly.",
+            resp.status()
+        ));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading GitHub release JSON: {e}"))?;
+    resolve_release_asset(&text, arch)
 }
 
 pub fn find_system_rocm_path() -> Option<String> {
@@ -88,6 +175,7 @@ pub fn inspect_runtime(home: &TempestHome, rocm_mode: &str) -> RuntimeStatus {
     let dll_count = count_dlls(&rt_dir);
     let has_serve_dir = rt_dir.join("serve").is_dir();
     let installed = exe.is_some();
+    let py = python_env::inspect_python(home);
     RuntimeStatus {
         installed,
         runtime_dir: rt_dir.to_string_lossy().to_string(),
@@ -99,6 +187,10 @@ pub fn inspect_runtime(home: &TempestHome, rocm_mode: &str) -> RuntimeStatus {
         has_serve_dir,
         sha256: manifest.as_ref().map(|m| m.sha256.clone()),
         system_rocm_path: find_system_rocm_path(),
+        python_installed: py.python_installed,
+        python_exe: py.python_exe,
+        python_version: py.python_version,
+        requirements_installed: py.requirements_installed,
     }
 }
 
@@ -309,7 +401,7 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst)
         .map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
     for entry in std::fs::read_dir(src)
@@ -339,6 +431,13 @@ pub fn resolve_runtime_env(
     let rt_dir = home.runtime_dir();
     let sep = if cfg!(windows) { ";" } else { ":" };
     let mut prefix: Vec<String> = Vec::new();
+    // Isolated embeddable Python first so `serve/` picks it up without touching global PATH.
+    let py_exe = python_env::find_python_exe(&home.python_dir());
+    if let Some(ref exe) = py_exe {
+        if let Some(parent) = exe.parent() {
+            prefix.push(parent.to_string_lossy().to_string());
+        }
+    }
     let bin_dir = rt_dir.join("bin");
     if bin_dir.is_dir() {
         prefix.push(bin_dir.to_string_lossy().to_string());
@@ -366,6 +465,9 @@ pub fn resolve_runtime_env(
         ("PATH".into(), path_val),
         ("TEMPEST_ROCM_MODE".into(), rocm_mode.to_string()),
     ];
+    if let Some(exe) = py_exe {
+        env.push(("PYTHON".into(), exe.to_string_lossy().to_string()));
+    }
     if rt_dir.join("serve").is_dir() {
         env.push(("PYTHONPATH".into(), rt_dir.to_string_lossy().to_string()));
     }
@@ -425,6 +527,16 @@ mod tests {
         let sys_mode = &sys_env.iter().find(|(k, _)| k == "TEMPEST_ROCM_MODE").unwrap().1;
         assert_eq!(sys_mode, "system");
 
+        // Isolated python under tools\python is prepended and exported as PYTHON.
+        let py_dir = tmp.join("home").join("tools").join("python");
+        std::fs::create_dir_all(&py_dir).unwrap();
+        std::fs::write(py_dir.join("python.exe"), b"MZ-fake").unwrap();
+        let py_env = resolve_runtime_env(&home, "isolated", "C:\\Windows\\System32", None);
+        let py_path = &py_env.iter().find(|(k, _)| k == "PATH").unwrap().1;
+        assert!(py_path.starts_with(&py_dir.to_string_lossy().to_string()));
+        let python_var = &py_env.iter().find(|(k, _)| k == "PYTHON").unwrap().1;
+        assert!(python_var.ends_with("python.exe"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -441,5 +553,51 @@ mod tests {
         zw.finish().unwrap();
         assert!(extract_zip_strip_root(&zp, &tmp.join("out")).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    const SAMPLE_RELEASE_JSON: &str = r#"{
+      "tag_name": "v0.1.2",
+      "assets": [
+        {
+          "name": "tempest-v0.1.2-windows-rdna4.zip",
+          "browser_download_url": "https://github.com/rimuwu1/tempest/releases/download/v0.1.2/tempest-v0.1.2-windows-rdna4.zip",
+          "digest": "sha256:04ec1a423f28098832d5c21bf19982580178a85a8ac5438e726a1ab51893ad41"
+        },
+        {
+          "name": "tempest-v0.1.2-windows-rdna3.zip",
+          "browser_download_url": "https://github.com/rimuwu1/tempest/releases/download/v0.1.2/tempest-v0.1.2-windows-rdna3.zip",
+          "digest": "sha256:f705d0a2a61a70bc2c0a730e9d32ebee42a9b24852dc7221046be62b9fc341ed"
+        }
+      ]
+    }"#;
+
+    #[test]
+    fn resolve_release_asset_picks_arch_and_digest() {
+        let r4 = resolve_release_asset(SAMPLE_RELEASE_JSON, "rdna4").unwrap();
+        assert_eq!(r4.name, "tempest-v0.1.2-windows-rdna4.zip");
+        assert!(r4.url.ends_with("tempest-v0.1.2-windows-rdna4.zip"));
+        assert_eq!(
+            r4.sha256.as_deref(),
+            Some("04ec1a423f28098832d5c21bf19982580178a85a8ac5438e726a1ab51893ad41")
+        );
+        let r3 = resolve_release_asset(SAMPLE_RELEASE_JSON, "rdna3").unwrap();
+        assert_eq!(
+            r3.sha256.as_deref(),
+            Some("f705d0a2a61a70bc2c0a730e9d32ebee42a9b24852dc7221046be62b9fc341ed")
+        );
+        // Case-insensitive arch.
+        assert!(resolve_release_asset(SAMPLE_RELEASE_JSON, "RDNA4").is_ok());
+        // Unknown arch / malformed JSON / missing asset all error clearly.
+        assert!(resolve_release_asset(SAMPLE_RELEASE_JSON, "rdna5").is_err());
+        assert!(resolve_release_asset("not json", "rdna4").is_err());
+        assert!(resolve_release_asset(r#"{"assets": []}"#, "rdna4").is_err());
+        assert!(resolve_release_asset("{}", "rdna4").is_err());
+    }
+
+    #[test]
+    fn resolve_release_asset_handles_missing_digest() {
+        let json = r#"{"assets": [{"name": "tempest-v9.9.9-windows-rdna4.zip", "browser_download_url": "https://x/y.zip"}]}"#;
+        let a = resolve_release_asset(json, "rdna4").unwrap();
+        assert_eq!(a.sha256, None);
     }
 }

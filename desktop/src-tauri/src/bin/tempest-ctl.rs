@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use tempest_desktop::core::{
-    catalog, config, daemon_ctl, home::TempestHome, paseo, probe, runtime,
+    catalog, config, daemon_ctl, home::TempestHome, paseo, probe, python_env, runtime,
 };
 
 struct GlobalFlags {
@@ -115,7 +115,8 @@ fn usage_value() -> Value {
             "model register <local.basalt> --id <id>",
             "model remove <id>",
             "runtime status",
-            "runtime install [--arch auto|rdna4|rdna3] [--rocm-mode isolated|system] [--source <zip-or-url>] [--sha256 <hex>]",
+            "runtime install [--arch auto|rdna4|rdna3] [--rocm-mode isolated|system] [--source <zip-or-url>] [--sha256 <hex>] [--with-python]",
+            "runtime install-python [--source <zip-or-url>] [--sha256 <hex>]",
             "paseo status",
             "paseo install [--dry-run] [--node-source <zip-or-url>] [--node-sha256 <hex>]",
             "daemon start [--timeout-secs <N>]",
@@ -260,7 +261,8 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                     let (arch_opt, r1) = take_flag(tail, "--arch")?;
                     let (mode_opt, r2) = take_flag(&r1, "--rocm-mode")?;
                     let (src_opt, r3) = take_flag(&r2, "--source")?;
-                    let (sha_opt, _) = take_flag(&r3, "--sha256")?;
+                    let (sha_opt, r4) = take_flag(&r3, "--sha256")?;
+                    let (with_python, _) = take_bool_flag(&r4, "--with-python");
                     let rocm_mode = mode_opt.unwrap_or_else(|| cfg.rocm_mode.clone());
                     let arch_req = arch_opt.unwrap_or_else(|| "auto".into());
                     let arch = if arch_req == "auto" {
@@ -269,20 +271,42 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                     } else {
                         runtime::resolve_runtime_arch(&arch_req, "")?
                     };
-                    let source = src_opt.ok_or_else(|| {
-                        "runtime install requires --source <zip-or-url> (no default release URL pinned yet)".to_string()
-                    })?;
+                    // `--source` override wins; otherwise resolve the latest GitHub release asset.
+                    let (source, release_sha) = match src_opt {
+                        Some(s) => (s, None),
+                        None => {
+                            let asset = runtime::fetch_latest_release_asset(&arch).await?;
+                            (asset.url, asset.sha256)
+                        }
+                    };
+                    let expected_sha = sha_opt.as_deref().or(release_sha.as_deref());
                     let st = runtime::install_runtime(
                         home,
                         &arch,
                         &rocm_mode,
                         &source,
+                        expected_sha,
+                    )
+                    .await?;
+                    let mut out = json!({ "ok": true, "runtime": st, "source": source });
+                    if with_python {
+                        let py = python_env::install_python(home, None, None).await?;
+                        out["python"] = json!(py);
+                    }
+                    Ok(out)
+                }
+                "install-python" => {
+                    let (src_opt, r1) = take_flag(tail, "--source")?;
+                    let (sha_opt, _) = take_flag(&r1, "--sha256")?;
+                    let py = python_env::install_python(
+                        home,
+                        src_opt.as_deref(),
                         sha_opt.as_deref(),
                     )
                     .await?;
-                    Ok(json!({ "ok": true, "runtime": st }))
+                    Ok(json!({ "ok": true, "python": py }))
                 }
-                _ => Err("usage: tempest-ctl runtime <status|install>".into()),
+                _ => Err("usage: tempest-ctl runtime <status|install|install-python>".into()),
             }
         }
         "paseo" => {
