@@ -506,6 +506,52 @@ mod tests {
     }
 
     #[test]
+    fn default_rocm_mode_is_isolated_even_when_system_rocm_is_detected() {
+        // The default (and schema default) must stay "isolated": a detected
+        // system ROCm install is opt-in only, never an implicit switch.
+        let cfg = TempestConfig::default();
+        assert_eq!(cfg.rocm_mode, "isolated");
+        assert_eq!(
+            config_schema()["properties"]["rocm_mode"]["default"],
+            json!("isolated")
+        );
+        // An absent rocm_mode in a stored config also defaults to isolated.
+        let parsed: TempestConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.rocm_mode, "isolated");
+
+        // Even when resolve_runtime_env is given a detected system ROCm
+        // path, an isolated config must not prepend its bin dir or report
+        // a system mode.
+        let tmp = std::env::temp_dir().join(format!(
+            "tempest_rocm_default_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sys_rocm = tmp.join("system-rocm");
+        std::fs::create_dir_all(sys_rocm.join("bin")).unwrap();
+        let home = TempestHome::from_override(Some(&tmp));
+        let env = crate::core::runtime::resolve_runtime_env(
+            &home,
+            &cfg.rocm_mode,
+            "C:\\Windows\\System32",
+            Some(sys_rocm.to_str().unwrap()),
+        );
+        assert_eq!(
+            env.iter()
+                .find(|(k, _)| k == "TEMPEST_ROCM_MODE")
+                .map(|(_, v)| v.as_str()),
+            Some("isolated")
+        );
+        let path = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(!path.contains(sys_rocm.to_str().unwrap()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn config_set_validates_and_roundtrips() {
         let tmp = std::env::temp_dir().join(format!("tempest_cfg_rt_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);

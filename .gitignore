@@ -17,3 +17,5 @@ __pycache__/
 .DS_Store
 tools/rsi_results.tsv
 tools/overnight_rsi.log
+graphify-out/
+desktop/src-tauri/binaries/

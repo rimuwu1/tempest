@@ -828,7 +828,9 @@ async function maybeShowOnboarding() {
   onboardingChecked = true;
   try {
     const probe = await loadCoreProbe();
-    const hasRuntime = Boolean(probe?.runtime?.installed || probe?.system_rocm_path);
+    // A detected system ROCm install alone does not satisfy runtime readiness:
+    // only count it when the user has explicitly opted into rocm_mode "system".
+    const hasRuntime = Boolean(probe?.runtime?.installed || (probe?.system_rocm_path && probe?.config?.rocm_mode === "system"));
     if (!hasRuntime || !(probe?.registered_models || []).length) showOnboarding();
   } catch (err) {
     console.warn("Onboarding probe failed:", err);
@@ -861,10 +863,11 @@ async function ensureRuntimeInBackground() {
     try { probe = await loadCoreProbe(); } catch (_) { probe = null; }
   }
   if (probe?.runtime?.installed) return true;
-  if (probe?.system_rocm_path) {
-    try { await invoke("core_config_set", { key: "rocm_mode", value: "system" }); } catch (_) {}
-    return true;
-  }
+  // Never auto-switch to system ROCm: mismatched Windows ROCm versions can
+  // crash HIP/rocBLAS at launch. Only reuse a detected system install when
+  // the user has explicitly opted into rocm_mode "system" in Settings.
+  // Otherwise fall through to isolated auto-setup, leaving rocm_mode as-is.
+  if (probe?.config?.rocm_mode === "system" && probe?.system_rocm_path) return true;
   autoRuntimeBusy = true;
   const wrap = $("ob-runtime-wrap");
   const status = $("ob-runtime-status");
@@ -1094,6 +1097,21 @@ async function loadEngineConfig() {
   engineConfigLoaded = true;
   const set = (id, v) => { const n = $(id); if (n) n.value = v ?? ""; };
   set("cfg-rocm-mode", cfg.rocm_mode);
+  // Hint only: never overwrite the user's rocm_mode based on detection.
+  let hintProbe = coreProbe;
+  if (!hintProbe) {
+    try { hintProbe = await loadCoreProbe(); } catch (_) { hintProbe = null; }
+  }
+  const hint = $("cfg-rocm-hint");
+  if (hint) {
+    if (hintProbe?.system_rocm_path) {
+      hint.textContent = `Detected system ROCm: ${hintProbe.system_rocm_path} (opt-in only; isolated is safer default)`;
+      hint.hidden = false;
+    } else {
+      hint.textContent = "";
+      hint.hidden = true;
+    }
+  }
   set("cfg-kv", cfg.kv);
   set("cfg-spec", cfg.spec);
   set("cfg-budget", cfg.resident_budget_gib);
