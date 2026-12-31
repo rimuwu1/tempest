@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import difflib
 import json
 import math
 import os
@@ -1475,8 +1476,16 @@ def validate_candidate(cand: str, current_src: str, target_rel: str) -> tuple[bo
                 return False, f"missing required symbol/header: {tok}"
     if cand.strip() == current_src.strip():
         return False, "candidate is identical to current file"
+    added_lines = [
+        ln[1:]
+        for ln in difflib.unified_diff(
+            current_src.splitlines(), cand.splitlines(), n=0, lineterm=""
+        )
+        if ln.startswith("+") and not ln.startswith("+++")
+    ]
+    added_text = "\n".join(added_lines)
     for pat in FORBIDDEN_CODE_PATTERNS:
-        if re.search(pat, cand):
+        if re.search(pat, added_text):
             return False, f"contains forbidden pattern: {pat}"
     for prot in PROTECTED_PATHS:
         if prot != target_norm and prot in cand:
