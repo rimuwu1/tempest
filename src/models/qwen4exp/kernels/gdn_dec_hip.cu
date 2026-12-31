@@ -259,28 +259,48 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
             knv[r + 3] = k4.w;
         }
 
-        float kv = 0.0f;
+        // Four independent partial sums break the 32-deep serial FMA chain
+        // (latency ~4 cycles/FMA) into four 8-deep chains the scheduler can
+        // issue in parallel; the partials are combined once, in order.
+        float kv_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (int r = 0; r < 32; ++r) kv = fmaf(s[r], knv[r], kv);
+        for (int gr = 0; gr < 4; ++gr) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = gr * 8 + i;
+                kv_acc[gr] = fmaf(s[r], knv[r], kv_acc[gr]);
+            }
+        }
+        const float kv = ((kv_acc[0] + kv_acc[1]) + (kv_acc[2] + kv_acc[3]));
         sm.red_kv[rg][col] = kv;
         __syncthreads();
 
         const float kv_all = sm.red_kv[0][col] + sm.red_kv[1][col] + sm.red_kv[2][col] + sm.red_kv[3][col];
         const float delta = (sm.v[t][col] - g * kv_all) * be;
 
-        float o = 0.0f;
+        // Cache normalized q in registers (float4 LDS loads issued up front,
+        // latency hidden by the load pipeline) so the state-update/output
+        // loop below is register-only, with four independent output partials.
+        float qnv[32];
 #pragma unroll
         for (int r = 0; r < 32; r += 4) {
             const float4 q4 = *reinterpret_cast<const float4*>(&sm.qn[t][rg * 32 + r]);
-            s[r] = fmaf(g, s[r], knv[r] * delta);
-            s[r + 1] = fmaf(g, s[r + 1], knv[r + 1] * delta);
-            s[r + 2] = fmaf(g, s[r + 2], knv[r + 2] * delta);
-            s[r + 3] = fmaf(g, s[r + 3], knv[r + 3] * delta);
-            o = fmaf(s[r], q4.x, o);
-            o = fmaf(s[r + 1], q4.y, o);
-            o = fmaf(s[r + 2], q4.z, o);
-            o = fmaf(s[r + 3], q4.w, o);
+            qnv[r] = q4.x;
+            qnv[r + 1] = q4.y;
+            qnv[r + 2] = q4.z;
+            qnv[r + 3] = q4.w;
         }
+        float o_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int gr = 0; gr < 4; ++gr) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = gr * 8 + i;
+                s[r] = fmaf(g, s[r], knv[r] * delta);
+                o_acc[gr] = fmaf(s[r], qnv[r], o_acc[gr]);
+            }
+        }
+        const float o = ((o_acc[0] + o_acc[1]) + (o_acc[2] + o_acc[3]));
         sm.red_o[rg][col] = o;
         __syncthreads();
 
