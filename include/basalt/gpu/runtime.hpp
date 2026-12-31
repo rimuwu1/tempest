@@ -364,11 +364,23 @@ inline cudaError_t cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t* nodes, 
 }
 inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t* pGraphExec, cudaGraph_t graph,
                                         cudaGraphNode_t* pErrorNode, char* pLogBuffer, size_t bufferSize) {
-    return hipGraphInstantiate(pGraphExec, graph, pErrorNode, pLogBuffer, bufferSize);
+    const cudaError_t e = hipGraphInstantiate(pGraphExec, graph, pErrorNode, pLogBuffer, bufferSize);
+    // ROCm hipGraphInstantiate leaves the null stream's fence dirty, forcing subsequent calls on
+    // blocking streams to inject a system-scope barrier; a non-blocking query clears it.
+    if (e == hipSuccess) (void) hipStreamQuery(nullptr);
+    return e;
 }
 inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t* pGraphExec, cudaGraph_t graph,
                                         unsigned long long flags = 0) {
-    return hipGraphInstantiateWithFlags(pGraphExec, graph, flags);
+    const cudaError_t e = hipGraphInstantiateWithFlags(pGraphExec, graph, flags);
+    if (e == hipSuccess) (void) hipStreamQuery(nullptr);
+    return e;
+}
+inline cudaError_t cudaGraphInstantiateWithFlags(cudaGraphExec_t* pGraphExec, cudaGraph_t graph,
+                                                 unsigned long long flags) {
+    const cudaError_t e = hipGraphInstantiateWithFlags(pGraphExec, graph, flags);
+    if (e == hipSuccess) (void) hipStreamQuery(nullptr);
+    return e;
 }
 inline cudaError_t cudaGraphLaunch(cudaGraphExec_t graphExec, cudaStream_t stream) {
     return hipGraphLaunch(graphExec, stream);
@@ -876,9 +888,6 @@ __device__ __forceinline__ int __vabs4(int a) {
 #ifndef cudaGraphInstantiateFlagUseNodePriority
 #define cudaGraphInstantiateFlagUseNodePriority hipGraphInstantiateFlagUseNodePriority
 #endif
-#ifndef cudaGraphInstantiateWithFlags
-#define cudaGraphInstantiateWithFlags hipGraphInstantiateWithFlags
-#endif
 #ifndef cudaGraphUpload
 #define cudaGraphUpload hipGraphUpload
 #endif
@@ -923,6 +932,22 @@ __device__ __forceinline__ int __vabs4(int a) {
 #endif
 
 #endif  // BASALT_BACKEND_HIP
+
+// Workgroup barrier ordering LDS (shared memory) only. On AMDGCN/RDNA4, plain __syncthreads() emits a
+// workgroup-scope global release/acquire that stalls in-flight global loads; use this ONLY where waves
+// communicate solely through LDS.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__device__ __forceinline__ void basalt_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+#endif
+
 #endif  // BASALT_GPU_RUNTIME_HPP
 
 // ---- Optional cuBLASLt -> hipBLASLt mapping (outside main guard so late #define BASALT_GPU_INCLUDE_BLAS works) ----

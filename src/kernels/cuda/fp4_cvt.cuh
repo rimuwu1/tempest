@@ -17,7 +17,17 @@ namespace basalt::kernels {
 // the four bytes of a word as four f16 pairs of E2M1 codes, exactly: byte j (first code in its low nibble) as d[j] (the
 // conversions read the bytes in place, no shifts)
 __device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
-#if defined(__HIPCC__)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    // All 8 |E2M1| magnitudes have a zero low byte in FP16 (0x0000..0x4600): two v_perm_b32 decode all
+    // 8 FP16 high bytes (4 low nibbles + 4 high nibbles), and four v_perm_b32 pack them into f16x2 pairs.
+    const uint32_t lo_hi = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, w & 0x07070707u) | ((w & 0x08080808u) << 4);
+    const uint32_t hi_w = w >> 4;
+    const uint32_t hi_hi = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, hi_w & 0x07070707u) | ((hi_w & 0x08080808u) << 4);
+    d[0] = __builtin_amdgcn_perm(hi_hi, lo_hi, 0x040C000Cu);
+    d[1] = __builtin_amdgcn_perm(hi_hi, lo_hi, 0x050C010Cu);
+    d[2] = __builtin_amdgcn_perm(hi_hi, lo_hi, 0x060C020Cu);
+    d[3] = __builtin_amdgcn_perm(hi_hi, lo_hi, 0x070C030Cu);
+#elif defined(__HIPCC__)
 #pragma unroll
     for (int i = 0; i < 4; ++i) d[i] = basalt::gpu::e2m1x2_byte_to_f16x2((w >> (8 * i)) & 0xFFu);
 #else
