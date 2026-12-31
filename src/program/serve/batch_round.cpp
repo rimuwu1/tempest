@@ -45,6 +45,8 @@ struct SlotWin {
     std::string line;
     const char* fin = nullptr;
     int want = 0;
+    int sfx_skip = 0;        // the lookup match that skipped this round's drafter launch (0: not skipped)
+    int sfx_skip_k = 0;      // and the proposals it held
     bool drafting = false;
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
@@ -1221,7 +1223,7 @@ bool Runtime::batch_round() {
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
-    int round_tokens = 0;
+    int round_tokens = 0, round_fin = 0;
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
@@ -1291,6 +1293,16 @@ bool Runtime::batch_round() {
             if (!slot_window_accept(act[i], wins[i])) return false;
             kept.push_back(wins[i].kept);
             if (!wins[i].reading) round_tokens += wins[i].kept;
+            if (wins[i].fin != nullptr) ++round_fin;
+        }
+        // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
+        // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
+        const int n_next = std::max(1, n_act - round_fin);
+        const int next_cap = spec && n_next == n_act ? spec_cap : slot_session(act[0]).round_rows(n_next);
+        const int next_most = std::min(full_window_rows(next_cap, n_next), slot_session(act[0]).max_window()) - 1;
+        const bool check_copies = spec && !dcost_on && n_next == n_act && next_most > 0 &&
+                                  next_most <= basalt::spec::DraftPolicy::kMaxT;
+        for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
@@ -1299,6 +1311,23 @@ bool Runtime::batch_round() {
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
+                // Decide from committed history before drawing neural drafts. A partial copy or
+                // a rejected grammar preview keeps the normal launch and verification path.
+                if (check_copies && sl.sfx && !sl.script_guard.on && sl.max_new - sl.produced > next_most &&
+                    slot_context(act[i]) - sl.p > next_most) {
+                    int32_t proposal[basalt::spec::DraftPolicy::kMaxT];
+                    const int k = sl.sfx->propose(next_most, proposal);
+                    const int match = sl.sfx->last_match();
+                    if (k == next_most && match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER &&
+                        (!sl.guard || !sl.guard->on() ||
+                         sl.guard->refine_drafts(proposal, k, k, false, false, false).kept == k)) {
+                        // Keep a zero ask in the batch: dropping the slot could send another
+                        // request down the solo tree path. All slots still commit kept rows.
+                        wins[i].want = 0;
+                        wins[i].sfx_skip = match;
+                        wins[i].sfx_skip_k = k;
+                    }
+                }
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);
