@@ -83,20 +83,24 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
     float* const state_rw = const_cast<float*>(a.state);
     float* const hist = state_rw + (size_t) kStateDim * a.h_v * kStateDim;
 
-    // 1. Coalesced load of the 32 state rows owned by this thread.
-    const size_t row_stride = (size_t) a.h_v * kStateDim;
-    float* const base = state_rw + ((size_t) (rg * 32) * a.h_v + head) * kStateDim + col;
-    float s[32];
-#pragma unroll
-    for (int r = 0; r < 32; ++r) s[r] = base[r * row_stride];
-
-    // 1b. Stage this head's alpha/beta weights in LDS once, cooperatively: every
+    // 1. Stage this head's alpha/beta weights in LDS once, cooperatively: every
     // token warp otherwise re-reads the identical weight arrays from global memory.
+    // The barrier below only waits for this short staging. The 32 state loads
+    // are issued immediately after it, before alpha/conv, so their HBM
+    // latency overlaps the alpha and conv1d compute below instead of being
+    // exposed as a serial preamble before any compute starts.
     if (NJ <= 8 && tid < NJ * 32) {
         sm.wa[tid] = reinterpret_cast<const uint4*>(a.w_alpha + (size_t) head * a.n_embd)[tid];
         sm.wb[tid] = reinterpret_cast<const uint4*>(a.w_beta + (size_t) head * a.n_embd)[tid];
     }
     __syncthreads();
+
+    // 1b. Coalesced load of the 32 state rows owned by this thread.
+    const size_t row_stride = (size_t) a.h_v * kStateDim;
+    float* const base = state_rw + ((size_t) (rg * 32) * a.h_v + head) * kStateDim + col;
+    float s[32];
+#pragma unroll
+    for (int r = 0; r < 32; ++r) s[r] = base[r * row_stride];
 
     // 2. Alpha / beta projections (1 warp per token on idle warps 8..15, exact ab_pair<NJ> order).
     const int warp_id = tid >> 5;
