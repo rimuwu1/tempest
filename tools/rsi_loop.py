@@ -1374,7 +1374,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--proposer", choices=("api", "pi"), default="api")
     ap.add_argument("--preset", choices=("qwen", "muse"), default="qwen")
     ap.add_argument("--pi-bin", default="pi")
-    ap.add_argument("--pi-timeout-sec", type=int, default=300)
+    ap.add_argument("--pi-timeout-sec", type=int, default=420)
     ap.add_argument("--target", default="src/models/qwen4exp/kernels/gdn_dec_hip.cu")
     ap.add_argument("--bench-src", default="tools/bench_gdn_hip.cpp")
     ap.add_argument("--endpoint", default="http://127.0.0.1:11439/v1")
