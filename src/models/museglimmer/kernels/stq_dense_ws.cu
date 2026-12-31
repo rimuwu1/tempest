@@ -60,9 +60,12 @@ struct DynWsPolicy {
 template<int T_MAX>
 union Ws4Smem {
 #if defined(BASALT_HIP_GFX12)
-    struct {   // 8 KiB (live during the K-loop): a half's trellis and the tiles' operands
+    struct {   // 12 KiB (live during the K-loop): a half's trellis and the tiles' operands; the second apack
+               // buffer double-buffers the WMMA A-fragment transpose so a slot is only rewritten two tiles
+               // after its last read, dropping the post-read __syncwarp (still fits the 16 KiB ws32 union).
         uint32_t wsmem[kDecodeWarps][256];
         uint32_t apack[kDecodeWarps][2][32][4];
+        uint32_t apack2[kDecodeWarps][2][32][4];
     };
 #else
     uint32_t wsmem[kDecodeWarps][2][256];    // 8 KiB (live during the K-loop)
@@ -113,6 +116,8 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
         if constexpr (!Policy::kStatic || Policy::kN > 32) dst[q1] = p1;
     };
 
+    const int ag = lane >> 2, as = lane & 3;
+    int ap_parity = 0;
     if (b0 < b1) {
         RawWord p0 = half_word(2 * b0, q0), p1 = half_word(2 * b0, q1);
 #pragma unroll 1
@@ -159,7 +164,24 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                     Policy::frag(lw, w0, pp, af0);
                     Policy::frag(lw, w1, pp, af1);
                     basalt::gpu::wmma_v8f16 va0, va1;
-                    wmma_pack_a_pair_lds_gfx12(af0, af1, va0, va1, sm.apack[warp], lane);
+                    // Double-buffered apack transpose (same layout/order as wmma_pack_a_pair_lds_gfx12):
+                    // alternating slots mean the post-read __syncwarp is unnecessary -- a slot is rewritten
+                    // only after the intervening sync has proven every lane finished reading it.
+                    uint32_t (*ap)[32][4] = ap_parity ? sm.apack2[warp] : sm.apack[warp];
+                    ap_parity ^= 1;
+                    ap[0][ag][as] = af0[0];
+                    ap[0][ag + 8][as] = af0[1];
+                    ap[0][ag + 16][as] = af0[2];
+                    ap[0][ag + 24][as] = af0[3];
+                    ap[1][ag][as] = af1[0];
+                    ap[1][ag + 8][as] = af1[1];
+                    ap[1][ag + 16][as] = af1[2];
+                    ap[1][ag + 24][as] = af1[3];
+                    __syncwarp();
+                    const uint4 pv0 = *reinterpret_cast<const uint4*>(ap[0][lane]);
+                    const uint4 pv1 = *reinterpret_cast<const uint4*>(ap[1][lane]);
+                    __builtin_memcpy(&va0, &pv0, 16);
+                    __builtin_memcpy(&va1, &pv1, 16);
 #pragma unroll
                     for (int g = 0; g < NG; ++g) wmma_accum_gfx12(dh0[g], va0, hv[g]);
 #pragma unroll
