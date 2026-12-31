@@ -96,13 +96,14 @@ pub fn partition_tempest_pids(
     (managed, orphans)
 }
 
-/// Collects child->parent PIDs for all running `tempest.exe` processes
-/// (empty on non-Windows / when the query fails).
+/// Collects child->parent PIDs for all running processes so tree walks can
+/// traverse intermediate helpers (e.g. `tempest.exe -> python.exe -> tempest.exe`).
+/// Empty on non-Windows / when the query fails.
 pub fn list_tempest_parent_map() -> HashMap<u32, u32> {
     let mut map = HashMap::new();
     #[cfg(windows)]
     {
-        let script = "Get-CimInstance Win32_Process -Filter \"Name='tempest.exe'\" -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.ProcessId),$($_.ParentProcessId)\" }";
+        let script = "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.ProcessId),$($_.ParentProcessId)\" }";
         if let Ok(out) = win_proc::hidden_cmd("powershell")
             .args(["-NoProfile", "-Command", script])
             .output()
@@ -472,6 +473,11 @@ pub async fn status_daemon(home: &TempestHome) -> DaemonStatus {
 
 pub async fn stop_daemon(home: &TempestHome) -> Result<DaemonStatus, String> {
     if let Some(st) = load_state(home) {
+        let (managed_before, _) = partition_tempest_pids(
+            &list_running_tempest_pids(),
+            Some(st.pid),
+            &list_tempest_parent_map(),
+        );
         if pid_is_alive(st.pid) {
             #[cfg(windows)]
             {
@@ -479,7 +485,7 @@ pub async fn stop_daemon(home: &TempestHome) -> Result<DaemonStatus, String> {
                     .args(["/PID", &st.pid.to_string(), "/T"])
                     .output();
                 for _ in 0..10 {
-                    if !pid_is_alive(st.pid) {
+                    if !managed_before.iter().any(|&p| pid_is_alive(p)) && !pid_is_alive(st.pid) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -506,6 +512,19 @@ pub async fn stop_daemon(home: &TempestHome) -> Result<DaemonStatus, String> {
                         .args(["-KILL", &st.pid.to_string()])
                         .output();
                 }
+            }
+        }
+        // Force-stop any surviving managed descendant (e.g. engine child behind python.exe).
+        for p in managed_before {
+            if pid_is_alive(p) {
+                #[cfg(windows)]
+                let _ = win_proc::hidden_cmd("taskkill")
+                    .args(["/PID", &p.to_string(), "/T", "/F"])
+                    .output();
+                #[cfg(not(windows))]
+                let _ = win_proc::hidden_cmd("kill")
+                    .args(["-KILL", &p.to_string()])
+                    .output();
             }
         }
         let _ = std::fs::remove_file(home.daemon_state_file());
