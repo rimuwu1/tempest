@@ -34,7 +34,7 @@ __device__ __forceinline__ float conv_silu_seq(const float (&h)[3], const float 
     return sum / (1.0f + __expf(-sum));
 }
 
-template <int MAXT>
+template <int MAXT, int NJ>
 struct HipGdnSm {
     float qn[MAXT][kStateDim];
     float kn[MAXT][kStateDim];
@@ -44,13 +44,17 @@ struct HipGdnSm {
     float part[2][MAXT][4];
     float red_kv[4][kStateDim];
     float red_o[4][kStateDim];
+    // Only staged for NJ <= 8 (the benchmark shape); larger NJ keeps the global-load path
+    // so static LDS stays under the 48 KiB limit for NJ=16 / MAXT=8.
+    uint4 wa[(NJ <= 8) ? (NJ * 32) : 1];
+    uint4 wb[(NJ <= 8) ? (NJ * 32) : 1];
     float wsum[4];
     int is_last;
 };
 
 template <int MAXT, int NJ>
 __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int T) {
-    __shared__ HipGdnSm<MAXT> sm;
+    __shared__ HipGdnSm<MAXT, NJ> sm;
 
     const int head = (int) blockIdx.x;
     const int tid = (int) threadIdx.x;
@@ -76,19 +80,28 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
 #pragma unroll
     for (int r = 0; r < 32; ++r) s[r] = base[r * row_stride];
 
+    // 1b. Stage this head's alpha/beta weights in LDS once, cooperatively: every
+    // token warp otherwise re-reads the identical weight arrays from global memory.
+    if (NJ <= 8 && tid < NJ * 32) {
+        sm.wa[tid] = reinterpret_cast<const uint4*>(a.w_alpha + (size_t) head * a.n_embd)[tid];
+        sm.wb[tid] = reinterpret_cast<const uint4*>(a.w_beta + (size_t) head * a.n_embd)[tid];
+    }
+    __syncthreads();
+
     // 2. Alpha / beta projections (1 warp per token on idle warps 8..15, exact ab_pair<NJ> order).
     const int warp_id = tid >> 5;
     if (warp_id >= 8 && warp_id < 8 + T) {
         const int t = warp_id - 8;
         const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
-        const uint4* wa = reinterpret_cast<const uint4*>(a.w_alpha + (size_t) head * a.n_embd);
-        const uint4* wb = reinterpret_cast<const uint4*>(a.w_beta + (size_t) head * a.n_embd);
         float u = 0.0f, v = 0.0f;
 #pragma unroll 1
         for (int q = 0; q < NJ; ++q) {
             const int j = lane + 32 * q;
             const float4 xa = xt[2 * j], xb = xt[2 * j + 1];
-            const uint4 w = wa[j], z = wb[j];
+            const uint4 w = (NJ <= 8) ? sm.wa[j]
+                                      : reinterpret_cast<const uint4*>(a.w_alpha + (size_t) head * a.n_embd)[j];
+            const uint4 z = (NJ <= 8) ? sm.wb[j]
+                                      : reinterpret_cast<const uint4*>(a.w_beta + (size_t) head * a.n_embd)[j];
             u = fmaf(__uint_as_float(w.x << 16), xa.x, u);
             u = fmaf(__uint_as_float(w.x & 0xffff0000u), xa.y, u);
             u = fmaf(__uint_as_float(w.y << 16), xa.z, u);
