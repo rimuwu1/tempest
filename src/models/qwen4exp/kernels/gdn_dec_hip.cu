@@ -42,13 +42,19 @@ struct HipGdnSm {
     float g[MAXT];
     float b[MAXT];
     float part[2][MAXT][4];
-    float red_kv[4][kStateDim];
-    float red_o[4][kStateDim];
+    // Double-buffered on t & 1 so the trailing per-token barrier can be
+    // dropped: a fast warp may start the next token's kn loads / kv write
+    // while rg==0 warps still finish the previous token's gated store.
+    // Safety: reaching token t+2's first write requires passing token
+    // t+1's CTA barrier, which all threads must arrive at after finishing
+    // token t's store phase, so a buffer is never overwritten while read.
+    float red_kv[2][4][kStateDim];
+    float red_o[2][4][kStateDim];
     // Only staged for NJ <= 8 (the benchmark shape); larger NJ keeps the global-load path
     // so static LDS stays under the 48 KiB limit for NJ=16 / MAXT=8.
     uint4 wa[(NJ <= 8) ? (NJ * 32) : 1];
     uint4 wb[(NJ <= 8) ? (NJ * 32) : 1];
-    float wsum[4];
+    float wsum[2][4];
     int is_last;
 };
 
@@ -246,6 +252,7 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
     // 5. GDN recurrence + gated RMS norm + Q8_1 store for each token.
     const float inv_sqrt_d = rsqrtf((float) kStateDim);
     for (int t = 0; t < T; ++t) {
+        const int buf = t & 1;
         const float g = __expf(sm.g[t]);
         const float be = sm.b[t];
 
@@ -272,10 +279,10 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
             }
         }
         const float kv = ((kv_acc[0] + kv_acc[1]) + (kv_acc[2] + kv_acc[3]));
-        sm.red_kv[rg][col] = kv;
+        sm.red_kv[buf][rg][col] = kv;
         __syncthreads();
 
-        const float kv_all = sm.red_kv[0][col] + sm.red_kv[1][col] + sm.red_kv[2][col] + sm.red_kv[3][col];
+        const float kv_all = sm.red_kv[buf][0][col] + sm.red_kv[buf][1][col] + sm.red_kv[buf][2][col] + sm.red_kv[buf][3][col];
         const float delta = (sm.v[t][col] - g * kv_all) * be;
 
         // Cache normalized q in registers (float4 LDS loads issued up front,
@@ -301,28 +308,27 @@ __global__ __launch_bounds__(512, 1) void rec_fused_hip_kernel(DecRecArgs a, int
             }
         }
         const float o = ((o_acc[0] + o_acc[1]) + (o_acc[2] + o_acc[3]));
-        sm.red_o[rg][col] = o;
+        sm.red_o[buf][rg][col] = o;
         __syncthreads();
 
         float oc = 0.0f;
         if (rg == 0) {
-            oc = (sm.red_o[0][col] + sm.red_o[1][col] + sm.red_o[2][col] + sm.red_o[3][col]) * inv_sqrt_d;
+            oc = (sm.red_o[buf][0][col] + sm.red_o[buf][1][col] + sm.red_o[buf][2][col] + sm.red_o[buf][3][col]) * inv_sqrt_d;
             float sq = oc * oc;
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
-            if (lane == 0) sm.wsum[rank] = sq;
+            if (lane == 0) sm.wsum[buf][rank] = sq;
         }
         __syncthreads();
 
         if (rg == 0) {
-            const float ss = sm.wsum[0] + sm.wsum[1] + sm.wsum[2] + sm.wsum[3];
+            const float ss = sm.wsum[buf][0] + sm.wsum[buf][1] + sm.wsum[buf][2] + sm.wsum[buf][3];
             const float scale = rsqrtf(ss / (float) kStateDim + a.eps);
             const float zv = a.z[(size_t) t * value_dim + head * kStateDim + col];
             const float act = (a.gate_act == GdnGate::Silu) ? (zv / (1.0f + __expf(-zv))) : (1.0f / (1.0f + __expf(-zv)));
             const float yv = oc * scale * a.gamma[col] * act;
             q8_1_store_fm(yv, reinterpret_cast<Q81Fm*>(a.yq), (size_t) t * (value_dim / 32) + head * 4 + rank, lane);
         }
-        if (t + 1 < T) __syncthreads();
     }
 
     // 6. Coalesced in-place state writeback for T == 1.
