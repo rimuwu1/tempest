@@ -17,6 +17,10 @@ param(
 
   [int]$MaxIters = 20,
 
+  [switch]$SkipCleanup,
+
+  [switch]$SkipDisplayOff,
+
   [switch]$ShutdownWhenDone
 )
 
@@ -149,26 +153,34 @@ try {
     Clear-Content -Path $logPath -ErrorAction SilentlyContinue
   }
 
-  Write-Log ("Starting overnight RSI: proposer={0} preset={1} max_iters={2} shutdown={3}" -f $Proposer, $Preset, $MaxIters, $ShutdownWhenDone.IsPresent)
+  Write-Log ("Starting overnight RSI: proposer={0} preset={1} max_iters={2} skip_cleanup={3} skip_display_off={4} shutdown={5}" -f $Proposer, $Preset, $MaxIters, $SkipCleanup.IsPresent, $SkipDisplayOff.IsPresent, $ShutdownWhenDone.IsPresent)
 
   # Prevent system sleep while allowing the monitor to sleep.
   $execFlags = [TempestPowerNative]::ES_CONTINUOUS -bor [TempestPowerNative]::ES_SYSTEM_REQUIRED
   [void][TempestPowerNative]::SetThreadExecutionState($execFlags)
   Write-Log "Execution state set: ES_CONTINUOUS | ES_SYSTEM_REQUIRED"
 
-  Close-NonEssentialApps
-
-  Write-Log "Turning off display in 3 seconds..."
-  for ($i = 3; $i -ge 1; $i--) {
-    Write-Log ("  {0}..." -f $i)
-    Start-Sleep -Seconds 1
+  if (-not $SkipCleanup) {
+    Close-NonEssentialApps
+  } else {
+    Write-Log "Skipping app cleanup (-SkipCleanup)."
   }
-  [void][TempestPowerNative]::PostMessage(
-    [IntPtr]0xFFFF,
-    [TempestPowerNative]::WM_SYSCOMMAND,
-    [IntPtr][TempestPowerNative]::SC_MONITORPOWER,
-    [IntPtr]2
-  )
+
+  if (-not $SkipDisplayOff) {
+    Write-Log "Turning off display in 3 seconds..."
+    for ($i = 3; $i -ge 1; $i--) {
+      Write-Log ("  {0}..." -f $i)
+      Start-Sleep -Seconds 1
+    }
+    [void][TempestPowerNative]::PostMessage(
+      [IntPtr]0xFFFF,
+      [TempestPowerNative]::WM_SYSCOMMAND,
+      [IntPtr][TempestPowerNative]::SC_MONITORPOWER,
+      [IntPtr]2
+    )
+  } else {
+    Write-Log "Skipping display off (-SkipDisplayOff)."
+  }
 
   Push-Location $repoRoot
   $pushed = $true
@@ -177,6 +189,7 @@ try {
   $pyExe = if (Test-Path $rocmPy) { $rocmPy } else { "python" }
 
   $pyArgs = @(
+    "-u",
     "tools\rsi_loop.py",
     "--proposer", $Proposer,
     "--preset", $Preset,
@@ -184,8 +197,20 @@ try {
   )
   Write-Log ("Running: {0} {1}" -f $pyExe, ($pyArgs -join " "))
 
-  & $pyExe @pyArgs 2>&1 | Tee-Object -FilePath $logPath -Append
-  $exitCode = $LASTEXITCODE
+  # PowerShell 5.1 turns native stderr lines into terminating NativeCommandError when
+  # $ErrorActionPreference = "Stop", swallowing Python tracebacks and exit codes.
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    & $pyExe @pyArgs 2>&1 | ForEach-Object {
+      $s = "$_"
+      Write-Host $s
+      Add-Content -Path $logPath -Value $s -Encoding UTF8
+    }
+    $exitCode = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
   Write-Log ("rsi_loop.py exited with code {0}" -f $exitCode)
 } finally {
   if ($pushed) {
