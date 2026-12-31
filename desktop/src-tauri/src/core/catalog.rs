@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -534,6 +535,15 @@ pub fn part_path_for(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
+fn parse_content_range_total(resp: &reqwest::Response) -> Option<u64> {
+    let raw = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    let total = raw.rsplit('/').next()?.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse().ok()
+}
+
 /// Resumable HTTP Range downloader writing to `<dest>.part`, moving atomically to `<dest>`
 /// only after full transfer and SHA256 verification (when `expected_sha256` is non-empty).
 pub async fn download_with_resume(
@@ -541,6 +551,25 @@ pub async fn download_with_resume(
     dest: &Path,
     expected_sha256: Option<&str>,
 ) -> Result<DownloadOutcome, String> {
+    static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+    download_with_resume_with_progress(url, dest, expected_sha256, &NEVER_CANCEL, |_, _| {})
+        .await
+}
+
+/// Cancellable, progress-reporting variant of [`download_with_resume`].
+/// `on_progress(downloaded_bytes, total_bytes)` fires after each chunk; `total`
+/// is `None` when the server does not advertise a length. Cancellation keeps
+/// the `<dest>.part` file so a later download can resume from it.
+pub async fn download_with_resume_with_progress(
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(u64, Option<u64>),
+) -> Result<DownloadOutcome, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(format!("Download cancelled: {url}"));
+    }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
@@ -563,6 +592,13 @@ pub async fn download_with_resume(
         .map_err(|e| format!("Download request failed ({url}): {e}"))?;
 
     let status = resp.status();
+    let total: Option<u64> = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        parse_content_range_total(&resp)
+            .or_else(|| resp.content_length().map(|remaining| existing + remaining))
+    } else {
+        resp.content_length()
+    };
+    let mut downloaded: u64 = existing;
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
         // Server says our .part already covers EOF; proceed to hash verification.
     } else if status == reqwest::StatusCode::PARTIAL_CONTENT {
@@ -583,10 +619,18 @@ pub async fn download_with_resume(
             .await
             .map_err(|e| format!("Download stream interrupted: {e}"))?
         {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(format!("Download cancelled: {url}"));
+            }
             out_f
                 .write_all(&chunk)
                 .await
                 .map_err(|e| format!("Failed writing .part: {e}"))?;
+            downloaded += chunk.len() as u64;
+            on_progress(downloaded, total);
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(format!("Download cancelled: {url}"));
         }
         out_f
             .flush()
@@ -595,6 +639,7 @@ pub async fn download_with_resume(
     } else if status.is_success() {
         // Server returned 200 OK (ignored Range or fresh download) -> start clean.
         existing = 0;
+        downloaded = 0;
         let mut out_f = tokio::fs::File::create(&part)
             .await
             .map_err(|e| format!("Failed to create .part {}: {e}", part.display()))?;
@@ -603,10 +648,18 @@ pub async fn download_with_resume(
             .await
             .map_err(|e| format!("Download stream interrupted: {e}"))?
         {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(format!("Download cancelled: {url}"));
+            }
             out_f
                 .write_all(&chunk)
                 .await
                 .map_err(|e| format!("Failed writing .part: {e}"))?;
+            downloaded += chunk.len() as u64;
+            on_progress(downloaded, total);
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(format!("Download cancelled: {url}"));
         }
         out_f
             .flush()
@@ -619,6 +672,7 @@ pub async fn download_with_resume(
     let total_bytes = std::fs::metadata(&part)
         .map_err(|e| format!("Failed to stat {}: {e}", part.display()))?
         .len();
+    on_progress(total_bytes, Some(total_bytes));
     let actual_sha = sha256_file_hex(&part)?;
     let mut verified = false;
     if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
@@ -652,6 +706,30 @@ pub async fn install_model(
     url_override: Option<&str>,
     sha256_override: Option<&str>,
 ) -> Result<(RegisteredModel, DownloadOutcome), String> {
+    static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+    download_model(
+        home,
+        id,
+        url_override,
+        sha256_override,
+        &NEVER_CANCEL,
+        |_, _| {},
+    )
+    .await
+}
+
+/// Cancellable, progress-reporting catalog download: resolves `id` against the
+/// catalog, downloads (resumably, SHA256-verified) into `<home>/models`, and
+/// registers the result. `cancel` is shared with the caller (e.g. an
+/// `Arc<AtomicBool>` kept in Tauri `AppState`); `on_progress` fires per chunk.
+pub async fn download_model(
+    home: &TempestHome,
+    id: &str,
+    url_override: Option<&str>,
+    sha256_override: Option<&str>,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(u64, Option<u64>),
+) -> Result<(RegisteredModel, DownloadOutcome), String> {
     let cat = load_catalog(home)?;
     let entry = cat
         .models
@@ -668,7 +746,7 @@ pub async fn install_model(
             if s.is_empty() { None } else { Some(s) }
         });
     let dest = home.models_dir().join(&entry.filename);
-    let dl = download_with_resume(&url, &dest, expected).await?;
+    let dl = download_with_resume_with_progress(&url, &dest, expected, cancel, on_progress).await?;
     let reg = register_local_model(
         home,
         &dest,

@@ -6,7 +6,9 @@ use tempest_desktop::{core, paseo_mgr};
 use daemon::{DaemonHandle, LaunchRecipe};
 use models_catalog::InstalledModel;
 use settings::{CliArgs, CloseAction, ModelDefaults, TempestSettings, ThemeMode};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State, WindowEvent};
 
 #[derive(Debug, Clone, Default)]
@@ -23,6 +25,7 @@ pub struct AppState {
     pub backend: Mutex<backends::BackendSpec>,
     pub selected_model_idx: Mutex<usize>,
     pub live: Mutex<LiveBackend>,
+    pub download_cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 const MIN_CTX_TOKENS: u64 = 4_096;
@@ -558,6 +561,339 @@ async fn stop_paseo() -> Result<String, String> {
         .map_err(|e| format!("Paseo task failed: {e}"))?
 }
 
+fn core_home() -> core::home::TempestHome {
+    core::home::TempestHome::from_env_or_default()
+}
+
+#[tauri::command]
+async fn core_probe() -> Result<core::probe::ProbeReport, String> {
+    tauri::async_runtime::spawn_blocking(|| core::probe::run_probe(&core_home()))
+        .await
+        .map_err(|e| format!("core_probe task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_config_get() -> Result<core::config::TempestConfig, String> {
+    tauri::async_runtime::spawn_blocking(|| core::config::load_config(&core_home()))
+        .await
+        .map_err(|e| format!("core_config_get task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_config_set(key: String, value: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = core_home();
+        let mut cfg = core::config::load_config(&home)?;
+        let _ = core::config::set_value(&mut cfg, &key, &value)?;
+        core::config::save_config(&home, &cfg)?;
+        serde_json::to_value(&cfg).map_err(|e| format!("serialize config: {e}"))
+    })
+    .await
+    .map_err(|e| format!("core_config_set task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_catalog_list() -> Result<core::catalog::CatalogFile, String> {
+    tauri::async_runtime::spawn_blocking(|| core::catalog::load_catalog(&core_home()))
+        .await
+        .map_err(|e| format!("core_catalog_list task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_catalog_recommend() -> Result<Vec<core::catalog::ModelFit>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        core::probe::run_probe(&core_home()).map(|report| report.recommendations)
+    })
+    .await
+    .map_err(|e| format!("core_catalog_recommend task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_model_download(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = state.download_cancel.lock().unwrap();
+        if map.contains_key(&id) {
+            return Err(format!("Download already in progress for '{id}'"));
+        }
+        map.insert(id.clone(), cancel.clone());
+    }
+    let last_downloaded = Arc::new(AtomicU64::new(0));
+    let progress_app = app.clone();
+    let progress_last = last_downloaded.clone();
+    let progress_id = id.clone();
+    let on_progress = move |downloaded: u64, total: Option<u64>| {
+        progress_last.store(downloaded, Ordering::SeqCst);
+        let _ = progress_app.emit(
+            "core://download-progress",
+            serde_json::json!({
+                "id": progress_id,
+                "downloaded": downloaded,
+                "total": total,
+                "done": false,
+                "error": null
+            }),
+        );
+    };
+    let result = core::catalog::download_model(
+        &core_home(),
+        &id,
+        url.as_deref(),
+        None,
+        &cancel,
+        on_progress,
+    )
+    .await;
+    {
+        let mut map = state.download_cancel.lock().unwrap();
+        map.remove(&id);
+    }
+    match result {
+        Ok((model, download)) => {
+            let _ = app.emit(
+                "core://download-progress",
+                serde_json::json!({
+                    "id": id,
+                    "downloaded": download.bytes_total,
+                    "total": download.bytes_total,
+                    "done": true,
+                    "error": null
+                }),
+            );
+            Ok(serde_json::json!({ "model": model, "download": download }))
+        }
+        Err(e) => {
+            let _ = app.emit(
+                "core://download-progress",
+                serde_json::json!({
+                    "id": id,
+                    "downloaded": last_downloaded.load(Ordering::SeqCst),
+                    "total": null,
+                    "done": true,
+                    "error": e
+                }),
+            );
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+fn core_model_cancel_download(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let map = state.download_cancel.lock().unwrap();
+    if let Some(flag) = map.get(&id) {
+        flag.store(true, Ordering::SeqCst);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn core_model_register(
+    path: String,
+    id: Option<String>,
+) -> Result<core::catalog::RegisteredModel, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let resolved_id = id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                std::path::Path::new(&path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model")
+                    .to_string()
+            });
+        core::catalog::register_local_model(
+            &core_home(),
+            std::path::Path::new(&path),
+            &resolved_id,
+            None,
+            "registered",
+            None,
+        )
+    })
+    .await
+    .map_err(|e| format!("core_model_register task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_model_remove(id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || core::catalog::remove_model(&core_home(), &id))
+        .await
+        .map_err(|e| format!("core_model_remove task failed: {e}"))?
+}
+
+#[tauri::command]
+fn pick_basalt_file() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let script = r#"Add-Type -AssemblyName System.Windows.Forms; $dlg = New-Object System.Windows.Forms.OpenFileDialog; $dlg.Filter = 'Basalt/Caldera models (*.basalt;*.caldera)|*.basalt;*.caldera|All files (*.*)|*.*'; $dlg.Title = 'Pick a Basalt/Caldera model'; if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }"#;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_string)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[tauri::command]
+async fn core_runtime_status() -> Result<core::runtime::RuntimeStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = core_home();
+        let rocm_mode = core::config::load_config(&home)
+            .map(|cfg| cfg.rocm_mode)
+            .unwrap_or_else(|_| "isolated".to_string());
+        Ok(core::runtime::inspect_runtime(&home, &rocm_mode))
+    })
+    .await
+    .map_err(|e| format!("core_runtime_status task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_runtime_install(
+    app: tauri::AppHandle,
+    arch: Option<String>,
+    rocm_mode: Option<String>,
+    source: Option<String>,
+    sha256: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let emit = |stage: &str, message: &str, done: bool, error: Option<String>| {
+        let _ = app.emit(
+            "core://runtime-progress",
+            serde_json::json!({ "stage": stage, "message": message, "done": done, "error": error }),
+        );
+    };
+    let home = core_home();
+    let rocm_mode = match rocm_mode
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(mode) => mode,
+        None => core::config::load_config(&home)
+            .map(|cfg| cfg.rocm_mode)
+            .unwrap_or_else(|_| "isolated".to_string()),
+    };
+    let arch_req = arch
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+    emit("resolving", "Resolving runtime arch and release asset", false, None);
+    let arch = if arch_req.eq_ignore_ascii_case("auto") {
+        match core::probe::run_probe(&home) {
+            Ok(report) => match core::runtime::resolve_runtime_arch(&arch_req, &report.hardware.arch_family) {
+                Ok(arch) => arch,
+                Err(e) => {
+                    emit("resolving", &e, true, Some(e.clone()));
+                    return Err(e);
+                }
+            },
+            Err(e) => {
+                emit("resolving", &e, true, Some(e.clone()));
+                return Err(e);
+            }
+        }
+    } else {
+        match core::runtime::resolve_runtime_arch(&arch_req, "") {
+            Ok(arch) => arch,
+            Err(e) => {
+                emit("resolving", &e, true, Some(e.clone()));
+                return Err(e);
+            }
+        }
+    };
+    let (install_source, expected_sha) = match source
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(src) => (src, sha256),
+        None => match core::runtime::fetch_latest_release_asset(&arch).await {
+            Ok(asset) => (asset.url, sha256.or(asset.sha256)),
+            Err(e) => {
+                emit("resolving", &e, true, Some(e.clone()));
+                return Err(e);
+            }
+        },
+    };
+    emit(
+        "runtime",
+        &format!("Installing isolated ROCm runtime ({arch}) from {install_source}"),
+        false,
+        None,
+    );
+    let runtime = match core::runtime::install_runtime(
+        &home,
+        &arch,
+        &rocm_mode,
+        &install_source,
+        expected_sha.as_deref(),
+    )
+    .await
+    {
+        Ok(st) => st,
+        Err(e) => {
+            emit("runtime", &e, true, Some(e.clone()));
+            return Err(e);
+        }
+    };
+    emit("python", "Installing isolated Python 3.12", false, None);
+    let python = match core::python_env::install_python(&home, None, None).await {
+        Ok(py) => py,
+        Err(e) => {
+            emit("python", &e, true, Some(e.clone()));
+            return Err(e);
+        }
+    };
+    emit("done", "Runtime and isolated Python installed", true, None);
+    Ok(serde_json::json!({ "runtime": runtime, "python": python, "source": install_source }))
+}
+
+#[tauri::command]
+async fn core_paseo_status() -> Result<core::paseo::PaseoProbe, String> {
+    Ok(tauri::async_runtime::spawn_blocking(|| core::paseo::inspect_paseo(&core_home()))
+        .await
+        .map_err(|e| format!("core_paseo_status task failed: {e}"))?)
+}
+
+#[tauri::command]
+async fn core_paseo_install(dry_run: bool) -> Result<core::paseo::PaseoInstallResult, String> {
+    core::paseo::install_paseo(&core_home(), dry_run, None, None).await
+}
+
+#[tauri::command]
+async fn core_daemon_status() -> Result<core::daemon_ctl::DaemonStatus, String> {
+    Ok(core::daemon_ctl::status_daemon(&core_home()).await)
+}
+
+#[tauri::command]
+async fn core_daemon_start() -> Result<core::daemon_ctl::DaemonStatus, String> {
+    let home = core_home();
+    let cfg = core::config::load_config(&home)?;
+    core::daemon_ctl::start_daemon(&home, &cfg, 120).await
+}
+
+#[tauri::command]
+async fn core_daemon_stop() -> Result<core::daemon_ctl::DaemonStatus, String> {
+    core::daemon_ctl::stop_daemon(&core_home()).await
+}
+
 fn main() {
     if should_set_disable_gpu(
         std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
@@ -617,6 +953,7 @@ fn main() {
         backend: Mutex::new(backend),
         selected_model_idx: Mutex::new(0),
         live: Mutex::new(LiveBackend::default()),
+        download_cancel: Mutex::new(HashMap::new()),
     };
     tauri::Builder::default()
         .manage(state)
@@ -636,7 +973,24 @@ fn main() {
             start_paseo,
             stop_paseo,
             open_external_url,
-            get_hardware_presets
+            get_hardware_presets,
+            core_probe,
+            core_config_get,
+            core_config_set,
+            core_catalog_list,
+            core_catalog_recommend,
+            core_model_download,
+            core_model_cancel_download,
+            core_model_register,
+            core_model_remove,
+            pick_basalt_file,
+            core_runtime_status,
+            core_runtime_install,
+            core_paseo_status,
+            core_paseo_install,
+            core_daemon_status,
+            core_daemon_start,
+            core_daemon_stop
         ])
         .setup(move |app| {
             let win_cfg = app

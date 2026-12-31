@@ -8,6 +8,16 @@ pub struct TempestHome {
 }
 
 impl TempestHome {
+    /// Resolves `TEMPEST_HOME` (when set) or the default `%LOCALAPPDATA%\Tempest`.
+    pub fn default() -> Self {
+        Self::from_override(None)
+    }
+
+    /// Alias for [`Self::default`]: `TEMPEST_HOME` when set, else the default home.
+    pub fn from_env_or_default() -> Self {
+        Self::default()
+    }
+
     pub fn from_override(explicit: Option<&Path>) -> Self {
         if let Some(p) = explicit {
             return Self {
@@ -136,6 +146,14 @@ pub fn default_home_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_home_matches_from_override_none() {
+        let d = TempestHome::default();
+        let n = TempestHome::from_override(None);
+        assert_eq!(d.root(), n.root());
+        assert_eq!(d.config_file(), default_home_dir().join("config.json"));
+    }
 
     #[test]
     fn explicit_home_overrides_layout_paths() {
