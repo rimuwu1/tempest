@@ -175,7 +175,15 @@ def build_rocm_env(rocm: pathlib.Path | None) -> dict[str, str]:
             if sub.is_dir():
                 extra_bins.append(str(sub))
     if extra_bins:
-        env["PATH"] = os.pathsep.join(extra_bins) + os.pathsep + env.get("PATH", "")
+        # Collapse any case-variant PATH/Path keys (vcvars64.bat emits 'Path' in Win32_Process.Create),
+        # otherwise CreateProcessW can pick the stale 'Path' without ROCm DLL dirs (0xC0000135).
+        existing_path = ""
+        for k in list(env.keys()):
+            if k.lower() == "path":
+                if not existing_path:
+                    existing_path = env[k]
+                del env[k]
+        env["PATH"] = os.pathsep.join(extra_bins) + (os.pathsep + existing_path if existing_path else "")
     return env
 
 
