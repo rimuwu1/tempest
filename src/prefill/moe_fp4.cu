@@ -4110,12 +4110,22 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 const int k_off = ((ks_i * 2 + l_half) ^ r_swz) * 8;
                 const v8f16 a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
                 const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
-#pragma unroll
-                for (int nj = 0; nj < 4; ++nj) {
-                    const v8f16 b = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + nj * 16 + l_row][k_off]);
-                    acc[0][nj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b, acc[0][nj]);
-                    acc[1][nj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b, acc[1][nj]);
-                }
+                // Preload the first two B fragments so their LDS latency is hidden
+                // behind the first WMMA pair; load the remaining pair only after
+                // those WMMA ops issue, keeping at most three B fragments live
+                // instead of all four (bounds VGPR pressure vs. full preload).
+                const v8f16 b0 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 0  + l_row][k_off]);
+                const v8f16 b1 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 16 + l_row][k_off]);
+                acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, acc[0][0]);
+                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][0]);
+                const v8f16 b2 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 32 + l_row][k_off]);
+                const v8f16 b3 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 48 + l_row][k_off]);
+                acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b1, acc[0][1]);
+                acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, acc[1][1]);
+                acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b2, acc[0][2]);
+                acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b2, acc[1][2]);
+                acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b3, acc[0][3]);
+                acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b3, acc[1][3]);
                 __builtin_amdgcn_sched_barrier(0);
             }
             }
