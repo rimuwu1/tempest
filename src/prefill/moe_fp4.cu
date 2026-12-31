@@ -3989,6 +3989,15 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
             }
         }
         const float* tail = p.tail_off ? reinterpret_cast<const float*>(blob + p.tail_off) : nullptr;
+        // Plain SwiGLU (the benchmark path): preload the three tail scales once so the
+        // per-output epilogue never reloads them through the may-alias dst stores, and
+        // take the bit-identical arithmetic of eval_act's fall-through branch.
+        const bool plain = tail != nullptr && !p.gelu && p.gate_softcap == 0.0f &&
+                           p.up_softcap == 0.0f && p.swiglu_limit == 0.0f;
+        const float tsg = plain ? tail[0] : 0.0f;
+        const float tsu = plain ? tail[1] : 0.0f;
+        const float tsd = plain ? tail[2] : 0.0f;
+        const bool dst_f16 = p.dst_f16 != nullptr;
         const int d_col = lane & 15;
         const int d_r0  = (lane >> 4) * 8;
         const int64_t o0 = n0 + wn * 32 + d_col;
@@ -4004,15 +4013,29 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                                                    : p.gs[p.ids[row]];
                     const int64_t dst_row = p.dst_ids ? p.dst_ids[row] : row;
                     if (o0 < out_cols) {
-                        const float h = eval_act(acc_g[mi][0][i] * gscale, acc_u[mi][0][i] * gscale,
-                                                 p.gelu, p.gate_softcap, p.up_softcap, p.swiglu_limit, tail);
-                        if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o0] = basalt::kernels::f16_from_f32(h);
+                        float h;
+                        if (plain) {
+                            const float g = acc_g[mi][0][i] * gscale * tsg;
+                            const float u = acc_u[mi][0][i] * gscale * tsu;
+                            h = (g / (1.0f + expf(-g))) * u * tsd;
+                        } else {
+                            h = eval_act(acc_g[mi][0][i] * gscale, acc_u[mi][0][i] * gscale,
+                                         p.gelu, p.gate_softcap, p.up_softcap, p.swiglu_limit, tail);
+                        }
+                        if (dst_f16) p.dst_f16[dst_row * p.ld_dst + o0] = basalt::kernels::f16_from_f32(h);
                         else p.dst[dst_row * p.ld_dst + o0] = h;
                     }
                     if (o1 < out_cols) {
-                        const float h = eval_act(acc_g[mi][1][i] * gscale, acc_u[mi][1][i] * gscale,
-                                                 p.gelu, p.gate_softcap, p.up_softcap, p.swiglu_limit, tail);
-                        if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o1] = basalt::kernels::f16_from_f32(h);
+                        float h;
+                        if (plain) {
+                            const float g = acc_g[mi][1][i] * gscale * tsg;
+                            const float u = acc_u[mi][1][i] * gscale * tsu;
+                            h = (g / (1.0f + expf(-g))) * u * tsd;
+                        } else {
+                            h = eval_act(acc_g[mi][1][i] * gscale, acc_u[mi][1][i] * gscale,
+                                         p.gelu, p.gate_softcap, p.up_softcap, p.swiglu_limit, tail);
+                        }
+                        if (dst_f16) p.dst_f16[dst_row * p.ld_dst + o1] = basalt::kernels::f16_from_f32(h);
                         else p.dst[dst_row * p.ld_dst + o1] = h;
                     }
                 }
