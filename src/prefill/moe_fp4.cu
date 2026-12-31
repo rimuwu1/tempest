@@ -3890,24 +3890,29 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         }
     };
 
+    // Only the 32-row M slices of warps with wm*32 < blk_rows are ever read from sa;
+    // rows at/above the highest active slice need no (zero) store at all.
+    const int sa_needed = ((blk_rows + 31) / 32) * 32;
     auto store_tiles = [&]() {
-        _Float16* da0 = &sa[lr][st_off0];
-        _Float16* da1 = &sa[lr][st_off1];
-        if (a_valid) {
-            v8f16 q0, q1;
-            dequant_e2m1_16(ap0, as0, q0, q1);
-            if constexpr (Two) {
-                v8f16 r0, r1;
-                dequant_e2m1_16(ap1, as1, r0, r1);
-                q0 = q0 + r0;
-                q1 = q1 + r1;
+        if (lr < sa_needed) {
+            _Float16* da0 = &sa[lr][st_off0];
+            _Float16* da1 = &sa[lr][st_off1];
+            if (a_valid) {
+                v8f16 q0, q1;
+                dequant_e2m1_16(ap0, as0, q0, q1);
+                if constexpr (Two) {
+                    v8f16 r0, r1;
+                    dequant_e2m1_16(ap1, as1, r0, r1);
+                    q0 = q0 + r0;
+                    q1 = q1 + r1;
+                }
+                *reinterpret_cast<v8f16*>(da0) = q0;
+                *reinterpret_cast<v8f16*>(da1) = q1;
+            } else {
+                const v8f16 z = {0,0,0,0,0,0,0,0};
+                *reinterpret_cast<v8f16*>(da0) = z;
+                *reinterpret_cast<v8f16*>(da1) = z;
             }
-            *reinterpret_cast<v8f16*>(da0) = q0;
-            *reinterpret_cast<v8f16*>(da1) = q1;
-        } else {
-            const v8f16 z = {0,0,0,0,0,0,0,0};
-            *reinterpret_cast<v8f16*>(da0) = z;
-            *reinterpret_cast<v8f16*>(da1) = z;
         }
         _Float16* dw0 = &sw[lr][st_off0];
         _Float16* dw1 = &sw[lr][st_off1];
