@@ -3954,8 +3954,10 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     if constexpr (Swiglu) {
         v8f32 acc_g[2][2] = {{{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0}}, {{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0}}};
         v8f32 acc_u[2][2] = {{{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0}}, {{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0}}};
+        const bool warp_active = (wm * 32 < blk_rows);
         for (int64_t hb = 0; hb < nhalf; ++hb) {
             if (hb + 1 < nhalf) prefetch(hb + 1);
+            if (warp_active) {
 #pragma unroll
             for (int ks_i = 0; ks_i < 2; ++ks_i) {
                 const int k_off = (ks_i == 0) ? k_off0 : k_off1;
@@ -3973,6 +3975,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 acc_u[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu1, acc_u[0][1]);
                 acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu0, acc_u[1][0]);
                 acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu1, acc_u[1][1]);
+            }
             }
             if (hb + 1 < nhalf) {
                 lds_sync();
@@ -4015,8 +4018,10 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
             {{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0}},
             {{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0}}
         };
+        const bool warp_active = (wm * 32 < blk_rows);
         for (int64_t hb = 0; hb < nhalf; ++hb) {
             if (hb + 1 < nhalf) prefetch(hb + 1);
+            if (warp_active) {
 #pragma unroll
             for (int ks_i = 0; ks_i < 2; ++ks_i) {
                 const int k_off = (ks_i == 0) ? k_off0 : k_off1;
@@ -4028,6 +4033,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                     acc[0][nj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b, acc[0][nj]);
                     acc[1][nj] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b, acc[1][nj]);
                 }
+            }
             }
             if (hb + 1 < nhalf) {
                 lds_sync();
@@ -4046,12 +4052,12 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                     const int32_t row = row_base + lr_out;
                     const float gscale = tiled_src ? p.gs[(int64_t)(gtile0 + (lr_out >> 6)) * kTileTokens + (lr_out & 63)]
                                                    : p.gs[p.ids[row]];
+                    const int64_t dst_row = p.dst_ids ? p.dst_ids[row] : row;
 #pragma unroll
                     for (int nj = 0; nj < 4; ++nj) {
                         const int64_t o = n0 + wn * 64 + nj * 16 + d_col;
                         if (o < out_cols) {
                             const float v = acc[mi][nj][i] * gscale;
-                            const int64_t dst_row = p.dst_ids ? p.dst_ids[row] : row;
                             if (p.dst_f16) p.dst_f16[dst_row * p.ld_dst + o] = basalt::kernels::f16_from_f32(v);
                             else p.dst[dst_row * p.ld_dst + o] = v;
                         }
