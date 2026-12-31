@@ -17,6 +17,10 @@ param(
 
   [int]$MaxIters = 20,
 
+  [string]$Campaign = "",
+
+  [int]$PlateauLimit = 8,
+
   [switch]$SkipCleanup,
 
   [switch]$SkipDisplayOff,
@@ -153,7 +157,7 @@ try {
     Clear-Content -Path $logPath -ErrorAction SilentlyContinue
   }
 
-  Write-Log ("Starting overnight RSI: proposer={0} preset={1} max_iters={2} skip_cleanup={3} skip_display_off={4} shutdown={5}" -f $Proposer, $Preset, $MaxIters, $SkipCleanup.IsPresent, $SkipDisplayOff.IsPresent, $ShutdownWhenDone.IsPresent)
+  Write-Log ("Starting overnight RSI: proposer={0} preset={1} max_iters={2} campaign='{3}' plateau_limit={4} skip_cleanup={5} skip_display_off={6} shutdown={7}" -f $Proposer, $Preset, $MaxIters, $Campaign, $PlateauLimit, $SkipCleanup.IsPresent, $SkipDisplayOff.IsPresent, $ShutdownWhenDone.IsPresent)
 
   # Prevent system sleep while allowing the monitor to sleep.
   $execFlags = [TempestPowerNative]::ES_CONTINUOUS -bor [TempestPowerNative]::ES_SYSTEM_REQUIRED
@@ -193,8 +197,12 @@ try {
     "tools\rsi_loop.py",
     "--proposer", $Proposer,
     "--preset", $Preset,
-    "--max-iters", [string]$MaxIters
+    "--max-iters", [string]$MaxIters,
+    "--plateau-limit", [string]$PlateauLimit
   )
+  if (-not [string]::IsNullOrWhiteSpace($Campaign)) {
+    $pyArgs += @("--campaign", $Campaign)
+  }
   Write-Log ("Running: {0} {1}" -f $pyExe, ($pyArgs -join " "))
 
   # PowerShell 5.1 turns native stderr lines into terminating NativeCommandError when

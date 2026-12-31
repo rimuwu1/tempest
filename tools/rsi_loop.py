@@ -38,6 +38,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -86,6 +87,144 @@ TSV_HEADER = [
 # Swift-Qwen4 has no "medium" template (server returns HTTP 400); reject it via argparse choices.
 VALID_REASONING_EFFORTS = ("high", "low", "xhigh", "none")
 MAX_CONSECUTIVE_PARSE_FAILS = 5
+DEFAULT_PLATEAU_LIMIT = 8
+
+
+@dataclass(frozen=True)
+class CampaignTarget:
+    name: str
+    target_rel: str
+    bench_src: str
+    shapes: str
+    context: str
+    required_tokens: tuple[str, ...]
+    rules_note: str
+    ideas_note: str
+    commit_scope: str
+
+
+CAMPAIGN_TARGETS: dict[str, CampaignTarget] = {
+    "gdn_dec_hip": CampaignTarget(
+        name="gdn_dec_hip",
+        target_rel="src/models/qwen4exp/kernels/gdn_dec_hip.cu",
+        bench_src="tools/bench_gdn_hip.cpp",
+        shapes="1,4,8",
+        context=(
+            "- Benchmark shapes: Qwen4-35B-A3B `kA3b`: `n_embd=2048` (`NJ=8`), `h_k=16`, `h_v=32`, "
+            "`C=8192`, `state_dim=128`, `d_conv=4`, `eps=1e-6f`, `gate_act=GdnGate::Sigmoid`.\n"
+            "- Evaluated at `T=1` (`single_in_place=true`), `T=4` (`single_in_place=false`), "
+            "`T=8` (`single_in_place=false`), across 30 GDN layers (~63 MiB state pool).\n"
+            "- Oracle contract: strict CPU FP32 oracle PASS on all shapes (including `g_gdn_key_done` "
+            "reset check across two `T=1` calls)."
+        ),
+        required_tokens=(
+            "namespace basalt::kernels",
+            "dec_gdn_rec_hip_supported",
+            "dec_gdn_rec_hip",
+            "g_gdn_key_done",
+            "basalt/models/qwen4exp/kernels/gdn_dec_hip.hpp",
+        ),
+        rules_note=(
+            "Keep EXACT function signatures (`dec_gdn_rec_hip_supported`, `dec_gdn_rec_hip`), "
+            "namespace `basalt::kernels`, exact `#include` headers, and do NOT break "
+            "`single_in_place` semantics or the `g_gdn_key_done` atomic counter reset when `vr = h_v / h_k > 1`."
+        ),
+        ideas_note=(
+            "lowering VGPRs below a 24-VGPR occupancy step (146 -> 120 or 144), eliminating redundant "
+            "`__syncthreads()`, caching `sm.kn[t]` / `sm.qn[t]` in registers across loops, avoiding unnecessary "
+            "`red_kv`/`red_o` LDS traffic using Wave32 `__shfl_xor_sync` or vectorized `float4` state load/store, "
+            "hoisting loop-invariant math, reducing divergence in conv1d/L2 norm, or tuning `__launch_bounds__` / unroll pragmas."
+        ),
+        commit_scope="qwen4exp",
+    ),
+    "stq_dense_ws": CampaignTarget(
+        name="stq_dense_ws",
+        target_rel="src/models/museglimmer/kernels/stq_dense_ws.cu",
+        bench_src="tools/bench_stq_ws_hip.cpp",
+        shapes="16,32,64",
+        context=(
+            "- Benchmark shapes: Muse-Glimmer-1.5-30B weight-stationary dense STQ-Trellis (PAIR1) decode "
+            "(`stq_detail::launch_dense_ws`): `8704x6656 n=56` (`attn_qgkv`) and `6656x4096 n=48` (`attn_o`).\n"
+            "- Evaluated at `T=16` (`ws16`) and `T=32, 64` (`ws32`, `grid.y=1` and `grid.y=2`) using gfx1201 WMMA.\n"
+            "- Oracle contract: strict CPU FP64/FP32 STQ-Trellis reference PASS on all geometries and `T`."
+        ),
+        required_tokens=(
+            "namespace basalt::models::museglimmer::stq_detail",
+            "launch_dense_ws",
+            "stq_dense_internal.cuh",
+        ),
+        rules_note=(
+            "Keep EXACT function signature (`launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st)`), "
+            "namespace `basalt::models::museglimmer::stq_detail`, exact `#include` headers, and preserve "
+            "32-bit row identity across `T=16..64` and `StaticWsPolicy` / `DynWsPolicy` dispatch."
+        ),
+        ideas_note=(
+            "reducing VGPR pressure across 24-VGPR occupancy steps in `ws4_stage`, eliminating `apack` LDS round-trips "
+            "or bank conflicts, tuning `AHEAD` / `__ldg` / `RawWord` prefetch scheduling, optimizing `fold_wmma_gfx12` "
+            "or `sm.part` output reduction, or tuning `__launch_bounds__` / unroll pragmas."
+        ),
+        commit_scope="museglimmer",
+    ),
+    "hc_fp8_mix": CampaignTarget(
+        name="hc_fp8_mix",
+        target_rel="src/models/qwen4exp/kernels/hc_fp8_mix.cu",
+        bench_src="tools/bench_hc_hip.cpp",
+        shapes="1,4,8,16",
+        context=(
+            "- Benchmark shapes: Qwen4-35B-A3B hyper-connection FP8 gated-residual mix read (`hc_fp8_mix_read`): "
+            "`n_embd=2048`, `hc=4`, `hc_lr=256`, `eps=1e-6f`.\n"
+            "- Evaluated at `T=1, 4, 8, 16` across `hip_hc_combine_norm_kernel`, "
+            "`hip_hc_down_inject_wmma_gfx12_kernel`, and `hip_hc_up_mix_wmma_gfx12_kernel`.\n"
+            "- Oracle contract: strict CPU FP64/FP32 oracle PASS on `R_out`, `inject_out`, and `mixed`."
+        ),
+        required_tokens=(
+            "namespace basalt::kernels",
+            "hc_fp8_mix_register",
+            "hc_fp8_mix_has",
+            "hc_fp8_mix_read",
+            "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp",
+        ),
+        rules_note=(
+            "Keep EXACT public signatures (`hc_fp8_mix_register`, `hc_fp8_mix_has`, `hc_fp8_mix_read`), "
+            "namespace `basalt::kernels`, exact `#include` headers, and preserve `#if !defined(_WIN32)` Windows HIP guards."
+        ),
+        ideas_note=(
+            "reducing VGPRs/spills in the gfx12 WMMA down/up kernels, tuning `kHipDownKSplit` or loop unrolling, "
+            "reducing LDS barrier/bank-conflict overhead, or vectorizing `s_lo_f16` / output stores."
+        ),
+        commit_scope="qwen4exp",
+    ),
+    "moe_fp4": CampaignTarget(
+        name="moe_fp4",
+        target_rel="src/prefill/moe_fp4.cu",
+        bench_src="tools/bench_moe_fp4_hip.cpp",
+        shapes="16,64,128",
+        context=(
+            "- Benchmark shapes: Qwen4-35B-A3B `kA3b` NVFP4 MoE GEMM (`basalt::prefill::fp4::run` -> "
+            "`moe_fp4_run_wmma_128_gfx12_kernel`): `n_embd=2048`, `ff=512`, `n_experts=8`, "
+            "gate/up (`Swiglu=true`, `1024x2048`) + down (`Swiglu=false`, `2048x512`).\n"
+            "- Evaluated at `T=16, 64, 128` rows/expert (`blk_off != nullptr`, `Two=false`).\n"
+            "- Oracle contract: strict CPU FP64/FP32 NVFP4 oracle PASS on gate/up and down outputs."
+        ),
+        required_tokens=(
+            "namespace basalt::prefill::fp4",
+            "basalt/prefill/moe_fp4.hpp",
+            "plan_blocks",
+            "quantize_tokens",
+            "void run(",
+        ),
+        rules_note=(
+            "Keep EXACT public API (`run`, `plan_blocks`, `quantize_tokens`, `quantize`, `Product`), "
+            "namespace `basalt::prefill::fp4`, and exact `#include` headers."
+        ),
+        ideas_note=(
+            "lowering VGPRs or improving occupancy in `moe_fp4_run_wmma_128_gfx12_kernel`, optimizing "
+            "`dequant_e2m1_16` / `ue4m3_to_f16` / XOR-swizzled LDS stores (`sa`/`sw`), tuning `lds_sync` / prefetch "
+            "overlap, or vectorizing SwiGLU epilogue stores."
+        ),
+        commit_scope="prefill",
+    ),
+}
 
 PRESETS: dict[str, dict[str, Any]] = {
     "qwen": {
@@ -353,6 +492,113 @@ class ParseFailBreaker:
         else:
             self.consecutive = 0
         return self.consecutive >= self.limit
+
+
+class PlateauTracker:
+    """Stop optimizing a target after `limit` consecutive non-KEEP iterations (0 disables)."""
+
+    def __init__(self, limit: int = DEFAULT_PLATEAU_LIMIT):
+        self.limit = max(0, int(limit))
+        self.consecutive_non_keep = 0
+
+    def record(self, status: str) -> bool:
+        if status == "KEEP":
+            self.consecutive_non_keep = 0
+            return False
+        self.consecutive_non_keep += 1
+        return self.limit > 0 and self.consecutive_non_keep >= self.limit
+
+
+def find_campaign_target_by_path(target_rel: str) -> CampaignTarget | None:
+    target_norm = _normalize_patch_path(target_rel)
+    for spec in CAMPAIGN_TARGETS.values():
+        if _normalize_patch_path(spec.target_rel) == target_norm:
+            return spec
+    return None
+
+
+def _split_target_bench_pair(token: str) -> tuple[str, str] | None:
+    """Split `<target_cu>:<bench_src>` without breaking Windows drive letters like `C:/...`."""
+    idx = token.rfind(":")
+    if idx <= 1:
+        return None
+    left, right = token[:idx].strip(), token[idx + 1 :].strip()
+    if not left or not right:
+        return None
+    return left, right
+
+
+def resolve_campaign_targets(
+    campaign_arg: str | None,
+    default_target: str,
+    default_bench: str,
+    shapes_override: str | None,
+) -> list[CampaignTarget]:
+    """Resolve `--campaign` (short keys or `<target_cu>:<bench_src>`) or single-target CLI flags."""
+    def make_custom(target_str: str, bench_str: str) -> CampaignTarget:
+        target_norm = _normalize_patch_path(target_str)
+        bench_norm = _normalize_patch_path(bench_str)
+        known = find_campaign_target_by_path(target_norm)
+        if known is not None:
+            return CampaignTarget(
+                name=known.name,
+                target_rel=target_norm,
+                bench_src=bench_norm,
+                shapes=shapes_override or known.shapes,
+                context=known.context,
+                required_tokens=known.required_tokens,
+                rules_note=known.rules_note,
+                ideas_note=known.ideas_note,
+                commit_scope=known.commit_scope,
+            )
+        stem = pathlib.Path(target_norm).stem or "kernel"
+        return CampaignTarget(
+            name=stem,
+            target_rel=target_norm,
+            bench_src=bench_norm,
+            shapes=shapes_override or "1,4,8",
+            context=f"- Target file: `{target_norm}` benchmarked by `{bench_norm}`.",
+            required_tokens=(),
+            rules_note="Keep EXACT public API signatures, namespaces, and `#include` headers.",
+            ideas_note="reducing VGPRs across 24-VGPR occupancy steps, eliminating redundant barriers/LDS traffic, vectorizing loads/stores, or tuning unroll/__launch_bounds__.",
+            commit_scope=stem,
+        )
+
+    if not campaign_arg or not campaign_arg.strip():
+        return [make_custom(default_target, default_bench)]
+
+    out: list[CampaignTarget] = []
+    for raw in campaign_arg.split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        if tok in CAMPAIGN_TARGETS:
+            spec = CAMPAIGN_TARGETS[tok]
+            out.append(
+                CampaignTarget(
+                    name=spec.name,
+                    target_rel=spec.target_rel,
+                    bench_src=spec.bench_src,
+                    shapes=shapes_override or spec.shapes,
+                    context=spec.context,
+                    required_tokens=spec.required_tokens,
+                    rules_note=spec.rules_note,
+                    ideas_note=spec.ideas_note,
+                    commit_scope=spec.commit_scope,
+                )
+            )
+            continue
+        pair = _split_target_bench_pair(tok)
+        if pair is not None:
+            out.append(make_custom(pair[0], pair[1]))
+            continue
+        raise ValueError(
+            f"Unknown campaign target '{tok}'. Expected one of [{', '.join(CAMPAIGN_TARGETS)}] "
+            "or '<target_cu>:<bench_src>'."
+        )
+    if not out:
+        raise ValueError("--campaign produced an empty target list")
+    return out
 
 
 def apply_preset_defaults(args: argparse.Namespace) -> argparse.Namespace:
@@ -633,6 +879,26 @@ def append_tsv_row(tsv_path: pathlib.Path, row: list[Any]) -> None:
         f.flush()
 
 
+def _resolve_target_spec(target_rel: str, target_spec: CampaignTarget | None) -> CampaignTarget:
+    if target_spec is not None:
+        return target_spec
+    known = find_campaign_target_by_path(target_rel)
+    if known is not None:
+        return known
+    stem = pathlib.Path(_normalize_patch_path(target_rel)).stem or "kernel"
+    return CampaignTarget(
+        name=stem,
+        target_rel=_normalize_patch_path(target_rel),
+        bench_src="",
+        shapes="1,4,8",
+        context=f"- Target file: `{_normalize_patch_path(target_rel)}`.",
+        required_tokens=(),
+        rules_note="Keep EXACT public API signatures, namespaces, and `#include` headers.",
+        ideas_note="reducing VGPRs across 24-VGPR occupancy steps, eliminating redundant barriers/LDS traffic, vectorizing loads/stores, or tuning unroll/__launch_bounds__.",
+        commit_scope=stem,
+    )
+
+
 def build_user_prompt(
     target_rel: str,
     src_text: str,
@@ -640,14 +906,15 @@ def build_user_prompt(
     recent_tsv: str,
     iter_idx: int,
     min_speedup_pct: float,
+    target_spec: CampaignTarget | None = None,
 ) -> str:
+    spec = _resolve_target_spec(target_rel, target_spec)
     return f"""Iteration {iter_idx}: Optimize `{target_rel}` for AMD RX 9070 XT (`gfx1201`, Wave32).
 
-Hardware & Kernel Context:
+Hardware & Kernel Context ({spec.name}):
 - Target GPU: gfx1201 (Wave32, 1536 VGPRs/SIMD, 24 VGPR alloc granularity, 64 KiB LDS/CU, 128 KiB LDS/WGP, ~644 GB/s HBM, 64 MiB Infinity Cache).
-- Benchmark shapes: Qwen4-35B-A3B `kA3b`: `n_embd=2048` (`NJ=8`), `h_k=16`, `h_v=32`, `C=8192`, `state_dim=128`, `d_conv=4`, `eps=1e-6f`, `gate_act=GdnGate::Sigmoid`.
-- Evaluated at `T=1` (`single_in_place=true`), `T=4` (`single_in_place=false`), `T=8` (`single_in_place=false`), across 30 GDN layers (~63 MiB state pool).
-- Keep gate: 0 new scratch spills, strict CPU FP32 oracle PASS on `T=1,4,8` (including `g_gdn_key_done` reset check across two `T=1` calls!), geometric-mean speedup > {min_speedup_pct:.1f}%, and NO single `T` regressing > 0.5%.
+{spec.context}
+- Keep gate: 0 new scratch spills, strict CPU oracle PASS on all shapes, geometric-mean speedup > {min_speedup_pct:.1f}%, and NO single shape regressing > 0.5%.
 
 Current AMDGPU ISA Report (`gfx1201`):
 ```
@@ -661,10 +928,9 @@ Recent RSI Results (last 10 rows):
 
 Optimization Rules:
 - Try ONE focused, high-leverage hypothesis that has not already failed in the table above.
-- Keep EXACT function signatures (`dec_gdn_rec_hip_supported`, `dec_gdn_rec_hip`), namespace `basalt::kernels`, and exact `#include` headers.
+- {spec.rules_note}
 - Do NOT introduce any forbidden intrinsics (`__builtin_nontemporal_load`, etc.) or touch any other file.
-- Do NOT break `single_in_place` semantics or the `g_gdn_key_done` atomic counter reset when `vr = h_v / h_k > 1`.
-- Promising ideas to consider: lowering VGPRs below a 24-VGPR occupancy step (146 -> 120 or 144), eliminating redundant `__syncthreads()`, caching `sm.kn[t]` / `sm.qn[t]` in registers across loops, avoiding unnecessary `red_kv`/`red_o` LDS traffic using Wave32 `__shfl_xor_sync` or vectorized `float4` state load/store, hoisting loop-invariant math, reducing divergence in conv1d/L2 norm, or tuning `__launch_bounds__` / unroll pragmas.
+- Promising ideas to consider: {spec.ideas_note}
 
 Output format (strict — do NOT rewrite the entire file):
 1. First line: `SUMMARY: <short 1-line description of your change>`
@@ -691,14 +957,15 @@ def build_pi_user_prompt(
     recent_tsv: str,
     iter_idx: int,
     min_speedup_pct: float,
+    target_spec: CampaignTarget | None = None,
 ) -> str:
+    spec = _resolve_target_spec(target_rel, target_spec)
     return f"""Iteration {iter_idx}: Optimize `{target_rel}` for AMD RX 9070 XT (`gfx1201`, Wave32).
 
-Hardware & Kernel Context:
+Hardware & Kernel Context ({spec.name}):
 - Target GPU: gfx1201 (Wave32, 1536 VGPRs/SIMD, 24 VGPR alloc granularity, 64 KiB LDS/CU, 128 KiB LDS/WGP, ~644 GB/s HBM, 64 MiB Infinity Cache).
-- Benchmark shapes: Qwen4-35B-A3B `kA3b`: `n_embd=2048` (`NJ=8`), `h_k=16`, `h_v=32`, `C=8192`, `state_dim=128`, `d_conv=4`, `eps=1e-6f`, `gate_act=GdnGate::Sigmoid`.
-- Evaluated at `T=1` (`single_in_place=true`), `T=4` (`single_in_place=false`), `T=8` (`single_in_place=false`), across 30 GDN layers (~63 MiB state pool).
-- Keep gate: 0 new scratch spills, strict CPU FP32 oracle PASS on `T=1,4,8` (including `g_gdn_key_done` reset check across two `T=1` calls!), geometric-mean speedup > {min_speedup_pct:.1f}%, and NO single `T` regressing > 0.5%.
+{spec.context}
+- Keep gate: 0 new scratch spills, strict CPU oracle PASS on all shapes, geometric-mean speedup > {min_speedup_pct:.1f}%, and NO single shape regressing > 0.5%.
 
 Current AMDGPU ISA Report (`gfx1201`):
 ```
@@ -713,8 +980,9 @@ Recent RSI Results (last 10 rows):
 Instructions:
 - Use `read` to inspect `{target_rel}` and `edit` to apply ONE focused, high-leverage optimization directly to `{target_rel}`.
 - Edit ONLY `{target_rel}`. Do NOT touch, create, or modify any other file, and do NOT run any shell commands.
-- Keep EXACT function signatures (`dec_gdn_rec_hip_supported`, `dec_gdn_rec_hip`), namespace `basalt::kernels`, and exact `#include` headers.
-- Do NOT introduce any forbidden intrinsics (`__builtin_nontemporal_load`, `decode8_q4`, `ld_k`, `ld_ks`), break `single_in_place` semantics, or break the `g_gdn_key_done` atomic counter reset when `vr = h_v / h_k > 1`.
+- {spec.rules_note}
+- Do NOT introduce any forbidden intrinsics (`__builtin_nontemporal_load`, `decode8_q4`, `ld_k`, `ld_ks`).
+- Promising ideas to consider: {spec.ideas_note}
 - End your final response with: `SUMMARY: <1-line description of your change>`
 """
 
@@ -1200,15 +1468,9 @@ def validate_candidate(cand: str, current_src: str, target_rel: str) -> tuple[bo
     target_norm = _normalize_patch_path(target_rel)
     if target_norm in PROTECTED_PATHS:
         return False, f"refusing to edit protected hot path: {target_norm}"
-    if target_norm == "src/models/qwen4exp/kernels/gdn_dec_hip.cu":
-        required = [
-            "namespace basalt::kernels",
-            "dec_gdn_rec_hip_supported",
-            "dec_gdn_rec_hip",
-            "g_gdn_key_done",
-            "basalt/models/qwen4exp/kernels/gdn_dec_hip.hpp",
-        ]
-        for tok in required:
+    spec = find_campaign_target_by_path(target_norm)
+    if spec is not None:
+        for tok in spec.required_tokens:
             if tok not in cand:
                 return False, f"missing required symbol/header: {tok}"
     if cand.strip() == current_src.strip():
@@ -1266,11 +1528,18 @@ def check_git_whitelist(
     return "OK", ""
 
 
-def git_commit_keep(target_rel: str, iter_idx: int, gmean_pct: float, summary: str) -> tuple[bool, str]:
+def git_commit_keep(
+    target_rel: str,
+    iter_idx: int,
+    gmean_pct: float,
+    summary: str,
+    target_spec: CampaignTarget | None = None,
+) -> tuple[bool, str]:
     r1 = subprocess.run(["git", "add", "--", target_rel], cwd=REPO_ROOT, text=True, capture_output=True)
     if r1.returncode != 0:
         return False, r1.stderr.strip()
-    msg = f"perf(qwen4exp): rsi iter {iter_idx} gdn_dec_hip (+{gmean_pct:.2f}%): {summary[:72]}"
+    spec = _resolve_target_spec(target_rel, target_spec)
+    msg = f"perf({spec.commit_scope}): rsi iter {iter_idx} {spec.name} (+{gmean_pct:.2f}%): {summary[:72]}"
     r2 = subprocess.run(["git", "commit", "-m", msg], cwd=REPO_ROOT, text=True, capture_output=True)
     if r2.returncode != 0:
         return False, (r2.stderr or r2.stdout).strip()
@@ -1379,7 +1648,26 @@ def gmean_speedup_pct(b_med: dict[int, float], c_med: dict[int, float]) -> tuple
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Single-GPU RSI optimization loop for HIP kernels")
-    ap.add_argument("--max-iters", type=int, default=3)
+    ap.add_argument(
+        "--max-iters",
+        type=int,
+        default=3,
+        help="Maximum iterations per target (in --campaign mode, each target gets up to --max-iters iterations)",
+    )
+    ap.add_argument(
+        "--plateau-limit",
+        type=int,
+        default=DEFAULT_PLATEAU_LIMIT,
+        help="Stop optimizing the current target after N consecutive non-KEEP iterations and advance in --campaign (0 disables)",
+    )
+    ap.add_argument(
+        "--campaign",
+        default=None,
+        help=(
+            "Comma-separated list of target keys "
+            f"({','.join(CAMPAIGN_TARGETS)}) or <target_cu>:<bench_src> pairs"
+        ),
+    )
     ap.add_argument("--proposer", choices=("api", "pi"), default="api")
     ap.add_argument("--preset", choices=("qwen", "muse"), default="qwen")
     ap.add_argument("--pi-bin", default="pi")
@@ -1394,7 +1682,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--pairs", type=int, default=3, help="Interleaved B/C pairs (3 => 3 best + 3 cand runs)")
     ap.add_argument("--bench-iters", type=int, default=100)
     ap.add_argument("--bench-warmup", type=int, default=60)
-    ap.add_argument("--shapes", default="1,4,8")
+    ap.add_argument("--shapes", default=None, help="Override benchmark --shapes CSV (defaults per target)")
     ap.add_argument("--results", default="tools/rsi_results.tsv")
     ap.add_argument("--arch", default="gfx1201")
     ap.add_argument("--exe", default=str(find_default_exe()))
@@ -1418,267 +1706,368 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main() -> int:
     args = apply_preset_defaults(parse_args())
-    target_path = (REPO_ROOT / args.target).resolve() if not pathlib.Path(args.target).is_absolute() else pathlib.Path(args.target).resolve()
-    bench_src = (REPO_ROOT / args.bench_src).resolve() if not pathlib.Path(args.bench_src).is_absolute() else pathlib.Path(args.bench_src).resolve()
     results_path = (REPO_ROOT / args.results).resolve() if not pathlib.Path(args.results).is_absolute() else pathlib.Path(args.results).resolve()
-    target_rel = rel_posix(target_path)
-
-    if target_rel in PROTECTED_PATHS:
-        log(f"ERROR: refusing to edit protected hot path: {target_rel}")
-        return 1
-    if not target_path.is_file():
-        log(f"ERROR: target file not found: {target_path}")
-        return 1
-    if not bench_src.is_file():
-        log(f"ERROR: bench source not found: {bench_src}")
+    try:
+        campaign = resolve_campaign_targets(args.campaign, args.target, args.bench_src, args.shapes)
+    except ValueError as exc:
+        log(f"ERROR: {exc}")
         return 1
 
-    diff_chk = subprocess.run(["git", "diff", "--quiet", "--", target_rel], cwd=REPO_ROOT)
-    if diff_chk.returncode != 0:
-        log(f"ERROR: target file has uncommitted edits: {target_rel}; commit or revert first.")
-        return 1
-
+    is_campaign = bool(args.campaign and args.campaign.strip())
     compiler, rocm, _ = kir.find_toolchain()
     env = build_rocm_env(rocm)
-    log(f"toolchain: {compiler} | arch={args.arch} | target={target_rel} | max_iters={args.max_iters}")
+    log(
+        f"toolchain: {compiler} | arch={args.arch} | targets={[t.name for t in campaign]} "
+        f"| max_iters_per_target={args.max_iters} | plateau_limit={args.plateau_limit}"
+    )
 
     with tempfile.TemporaryDirectory(prefix="tempest_rsi_") as tmp_s:
         tmp = pathlib.Path(tmp_s)
-        best_exe = tmp / "bench_best.exe"
-        cand_exe = tmp / "bench_cand.exe"
-
-        # Baseline ISA + compile.
-        ok, base_vgpr, base_max_spill, base_total_spill, base_isa_tbl = isa_metrics(
-            compiler, rocm, args.arch, target_path, env
-        )
-        if not ok:
-            log(f"ERROR: baseline ISA report failed:\n{base_isa_tbl}")
-            return 1
-        log(f"baseline ISA: max_vgpr={base_vgpr} max_spill={base_max_spill} total_spill={base_total_spill}")
-
-        ok, err, comp_s = compile_bench(compiler, rocm, args.arch, bench_src, target_path, best_exe, env)
-        if not ok:
-            log(f"ERROR: baseline bench compile failed:\n{err}")
-            return 1
-        log(f"baseline bench compiled in {comp_s:.2f}s -> {best_exe.name}")
-
         srv = ServerManager(args, env, tmp)
-        breaker = ParseFailBreaker(MAX_CONSECUTIVE_PARSE_FAILS)
+        any_ran = False
         try:
-            for iter_idx in range(1, args.max_iters + 1):
-                ts = dt.datetime.now().isoformat(timespec="seconds")
-                log(f"================ ITER {iter_idx}/{args.max_iters} ================")
+            for t_idx, cur_target in enumerate(campaign):
+                target_path = (REPO_ROOT / cur_target.target_rel).resolve() if not pathlib.Path(cur_target.target_rel).is_absolute() else pathlib.Path(cur_target.target_rel).resolve()
+                bench_src = (REPO_ROOT / cur_target.bench_src).resolve() if not pathlib.Path(cur_target.bench_src).is_absolute() else pathlib.Path(cur_target.bench_src).resolve()
+                target_rel = rel_posix(target_path)
+                tag_prefix = f"[{cur_target.name}] "
 
-                # 1. PROPOSE (ensure tempest.exe is loaded and ready)
-                srv.start(f"iter{iter_idx}")
-                current_src = target_path.read_text(encoding="utf-8")
-                recent_tsv = read_last_tsv_rows(results_path, limit=10)
+                if target_rel in PROTECTED_PATHS:
+                    msg = f"refusing to edit protected hot path: {target_rel}"
+                    if is_campaign:
+                        log(f"[campaign] SKIP {cur_target.name}: {msg}")
+                        if t_idx + 1 < len(campaign):
+                            log(f"[campaign] advancing target {cur_target.name} -> {campaign[t_idx + 1].name} (protected path)")
+                        continue
+                    log(f"ERROR: {msg}")
+                    return 1
+                if not target_path.is_file():
+                    log(f"ERROR: target file not found: {target_path}")
+                    return 1
+                if not bench_src.is_file():
+                    log(f"ERROR: bench source not found: {bench_src}")
+                    return 1
 
-                if args.proposer == "pi":
-                    preset_cfg = PRESETS[args.preset]
-                    pi_prompt = build_pi_user_prompt(
-                        target_rel, base_isa_tbl, recent_tsv, iter_idx, args.min_speedup_pct
-                    )
-                    log(
-                        f"proposing edit via pi ({args.pi_bin}, endpoint={args.endpoint}, "
-                        f"model={args.model}, effort={args.reasoning_effort}, timeout={args.pi_timeout_sec}s)"
-                    )
-                    pi_st, pi_out, meta = call_pi(
-                        args.pi_bin,
-                        args.endpoint,
-                        args.model,
-                        bool(preset_cfg["no_medium"]),
-                        args.reasoning_effort,
-                        pi_prompt,
-                        args.pi_timeout_sec,
-                    )
-                    if pi_st == "TIMEOUT":
-                        log(f"PARSE_FAIL (TIMEOUT): {pi_out}")
-                        git_checkout_all()
-                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, pi_out])
-                        if breaker.record("PARSE_FAIL"):
-                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
-                            return 2
-                        continue
+                diff_chk = subprocess.run(["git", "diff", "--quiet", "--", target_rel], cwd=REPO_ROOT)
+                if diff_chk.returncode != 0:
+                    log(f"ERROR: target file has uncommitted edits: {target_rel}; commit or revert first.")
+                    return 1
 
-                    changed_files = git_changed_files()
-                    scope_st, scope_detail = check_git_whitelist(target_rel, changed_files)
-                    if scope_st == "SCOPE_FAIL":
-                        log(f"SCOPE_FAIL: {scope_detail}; reverting all tracked changes")
-                        git_checkout_all()
-                        append_tsv_row(results_path, [ts, iter_idx, "SCOPE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, scope_detail])
-                        if breaker.record("SCOPE_FAIL"):
-                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
-                            return 2
-                        continue
-                    if scope_st == "NO_DIFF":
-                        git_checkout_all()
-                        if pi_st != "OK":
-                            log(f"PARSE_FAIL: {pi_out}")
-                            append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, pi_out])
-                            if breaker.record("PARSE_FAIL"):
-                                log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
-                                return 2
-                            continue
-                        log("NO_DIFF: pi produced no changes")
-                        breaker.record("NO_DIFF")
-                        append_tsv_row(results_path, [ts, iter_idx, "NO_DIFF", "-", "-", "-", "-", base_vgpr, base_total_spill, "pi made no edits"])
-                        continue
+                any_ran = True
+                best_exe = tmp / f"bench_best_{t_idx}_{cur_target.name}.exe"
+                cand_exe = tmp / f"bench_cand_{t_idx}_{cur_target.name}.exe"
 
-                    if pi_st != "OK":
-                        log(f"PARSE_FAIL (pi error after modifying target): {pi_out}")
-                        git_checkout_all()
-                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, pi_out])
-                        if breaker.record("PARSE_FAIL"):
-                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
-                            return 2
-                        continue
+                log(
+                    f"[campaign] starting target {t_idx + 1}/{len(campaign)}: {cur_target.name} "
+                    f"({target_rel}, bench={cur_target.bench_src}, shapes={cur_target.shapes})"
+                )
 
-                    log(f"pi responded: {meta}")
-                    cand_src = target_path.read_text(encoding="utf-8")
-                    if cand_src.strip() == current_src.strip():
-                        log("NO_DIFF: candidate is identical to current file")
-                        git_checkout_all()
-                        breaker.record("NO_DIFF")
-                        append_tsv_row(results_path, [ts, iter_idx, "NO_DIFF", "-", "-", "-", "-", base_vgpr, base_total_spill, "whitespace-only or empty diff"])
-                        continue
-
-                    sm = re.search(r"^\s*SUMMARY:\s*(.+)$", pi_out, re.MULTILINE)
-                    summary = sm.group(1).strip()[:120] if sm else "pi candidate edit"
-                    ok, val_err = validate_candidate(cand_src, current_src, target_rel)
-                    if not ok:
-                        log(f"PARSE_FAIL ({summary}): {val_err}")
-                        git_checkout_all()
-                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {val_err}"])
-                        if breaker.record("PARSE_FAIL"):
-                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
-                            return 2
-                        continue
-                    cand_or_err = cand_src
-                    breaker.record("ACCEPTED")
-                    log(f"proposal accepted for CPU gate: SUMMARY={summary}")
-                else:
-                    user_prompt = build_user_prompt(
-                        target_rel, current_src, base_isa_tbl, recent_tsv, iter_idx, args.min_speedup_pct
-                    )
-                    log(f"proposing edit via {args.endpoint} (model={args.model}, effort={args.reasoning_effort}, max_tokens={args.max_tokens})")
-                    ok, content, err, meta = call_llm(
-                        args.endpoint, args.model, user_prompt,
-                        args.max_tokens, args.reasoning_effort, args.llm_timeout_sec,
-                    )
-                    if not ok:
-                        log(f"PARSE_FAIL: {err}")
-                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, err])
-                        if breaker.record("PARSE_FAIL"):
-                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
-                            return 2
-                        continue
-                    log(f"LLM responded: {meta}")
-
-                    ok, summary, cand_or_err = extract_candidate(content, current_src, target_rel)
-                    if not ok:
-                        log(f"PARSE_FAIL ({summary}): {cand_or_err}")
-                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {cand_or_err}"])
-                        if breaker.record("PARSE_FAIL"):
-                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
-                            return 2
-                        continue
-                    ok, val_err = validate_candidate(cand_or_err, current_src, target_rel)
-                    if not ok:
-                        log(f"PARSE_FAIL ({summary}): {val_err}")
-                        append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary}: {val_err}"])
-                        if breaker.record("PARSE_FAIL"):
-                            log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
-                            return 2
-                        continue
-                    breaker.record("ACCEPTED")
-                    log(f"proposal accepted for CPU gate: SUMMARY={summary}")
-
-                # 2. CPU GATE (server stays warm on GPU!)
-                if cand_exe.exists():
-                    cand_exe.unlink()
-                target_path.write_text(cand_or_err, encoding="utf-8", newline="\n")
-                ok, comp_err, comp_s = compile_bench(compiler, rocm, args.arch, bench_src, target_path, cand_exe, env)
-                if not ok:
-                    first_err = comp_err.splitlines()[-1] if comp_err.splitlines() else comp_err
-                    log(f"REVERT_COMPILE ({comp_s:.2f}s): {first_err}")
-                    git_revert(target_rel)
-                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_COMPILE", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary} | {first_err[:120]}"])
-                    continue
-                log(f"CPU gate compile PASS in {comp_s:.2f}s")
-
-                ok, cand_vgpr, cand_max_spill, cand_total_spill, cand_isa_tbl = isa_metrics(
+                ok, base_vgpr, base_max_spill, base_total_spill, base_isa_tbl = isa_metrics(
                     compiler, rocm, args.arch, target_path, env
                 )
                 if not ok:
-                    log(f"REVERT_COMPILE (ISA): {cand_isa_tbl}")
-                    git_revert(target_rel)
-                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_COMPILE", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{summary} | ISA failed"])
-                    continue
-                if cand_max_spill > base_max_spill or cand_total_spill > base_total_spill:
-                    log(f"REVERT_SPILL: vgpr={cand_vgpr} max_spill={cand_max_spill}>{base_max_spill} total_spill={cand_total_spill}>{base_total_spill}")
-                    git_revert(target_rel)
-                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_SPILL", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{summary} | spill increased"])
-                    continue
-                log(f"CPU gate ISA PASS: vgpr={cand_vgpr} (base {base_vgpr}) spill={cand_total_spill} (base {base_total_spill})")
+                    log(f"ERROR: baseline ISA report failed for {cur_target.name}:\n{base_isa_tbl}")
+                    return 1
+                log(f"[{cur_target.name}] baseline ISA: max_vgpr={base_vgpr} max_spill={base_max_spill} total_spill={base_total_spill}")
 
-                # 3. GPU GATE (unload tempest.exe, poll VRAM, interleaved B vs C)
-                srv.stop()
-                free_mib = poll_free_vram(best_exe, env, min_mib=10000.0, timeout_sec=15.0)
-                log(f"GPU idle VRAM free={free_mib:.1f} MiB; running interleaved {args.pairs} pairs (timeout={args.timeout_sec}s/run)")
+                ok, err, comp_s = compile_bench(compiler, rocm, args.arch, bench_src, target_path, best_exe, env)
+                if not ok:
+                    log(f"ERROR: baseline bench compile failed for {cur_target.name}:\n{err}")
+                    return 1
+                log(f"[{cur_target.name}] baseline bench compiled in {comp_s:.2f}s -> {best_exe.name}")
 
-                st, b_med, c_med, c_bw, b_err = run_interleaved_ab(
-                    best_exe, cand_exe, env, args.pairs, args.bench_iters, args.bench_warmup, args.shapes, args.timeout_sec
-                )
-                if st == "TIMEOUT":
-                    log(f"REVERT_TIMEOUT: {b_err}")
-                    git_revert(target_rel)
-                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_TIMEOUT", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{summary} | {b_err}"])
-                    continue
-                if st == "ORACLE_FAIL":
-                    log(f"REVERT_ORACLE: {b_err}")
-                    git_revert(target_rel)
-                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_ORACLE", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{summary} | {b_err}"])
-                    continue
-                if st != "OK":
-                    log(f"REVERT_ORACLE (runtime error): {b_err}")
-                    git_revert(target_rel)
-                    append_tsv_row(results_path, [ts, iter_idx, "REVERT_ORACLE", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{summary} | {b_err[:120]}"])
-                    continue
+                breaker = ParseFailBreaker(MAX_CONSECUTIVE_PARSE_FAILS)
+                plateau = PlateauTracker(args.plateau_limit)
 
-                # 4. KEEP / REVERT
-                gm_pct, per_t_pct = gmean_speedup_pct(b_med, c_med)
-                min_t_pct = min(per_t_pct.values()) if per_t_pct else -999.0
-                per_t_str = " ".join(f"T={T}:{per_t_pct[T]:+.2f}%" for T in sorted(per_t_pct))
-                gbps_str = "/".join(f"{T}:{c_bw[T]:.1f}" for T in sorted(c_bw))
+                def check_plateau(status: str) -> bool:
+                    if plateau.record(status):
+                        if t_idx + 1 < len(campaign):
+                            log(
+                                f"[campaign] advancing target {cur_target.name} -> {campaign[t_idx + 1].name} "
+                                f"after {plateau.consecutive_non_keep} consecutive non-KEEP iters"
+                            )
+                        else:
+                            log(
+                                f"[campaign] stopping target {cur_target.name} "
+                                f"after {plateau.consecutive_non_keep} consecutive non-KEEP iters"
+                            )
+                        return True
+                    return False
 
-                if gm_pct > args.min_speedup_pct and min_t_pct >= -args.max_regress_pct:
-                    log(f"KEEP! gmean={gm_pct:+.2f}% ({per_t_str}) [min>{args.min_speedup_pct}%, worst>=-{args.max_regress_pct}%]")
-                    shutil.copy2(cand_exe, best_exe)
-                    base_vgpr = cand_vgpr
-                    base_max_spill = cand_max_spill
-                    base_total_spill = cand_total_spill
-                    base_isa_tbl = cand_isa_tbl
-                    if not args.no_commit:
-                        ck_ok, ck_msg = git_commit_keep(target_rel, iter_idx, gm_pct, summary)
-                        log(f"git commit: {'OK' if ck_ok else 'FAIL'} ({ck_msg})")
-                    append_tsv_row(
-                        results_path,
-                        [ts, iter_idx, "KEEP", fmt_shape_us(b_med), fmt_shape_us(c_med), f"{gm_pct:+.2f}", gbps_str, cand_vgpr, cand_total_spill, f"{summary} | {per_t_str}"],
+                for iter_idx in range(1, args.max_iters + 1):
+                    ts = dt.datetime.now().isoformat(timespec="seconds")
+                    log(f"================ [{cur_target.name}] ITER {iter_idx}/{args.max_iters} ================")
+
+                    # 1. PROPOSE (ensure tempest.exe is loaded and ready)
+                    srv.start(f"{cur_target.name}_iter{iter_idx}")
+                    current_src = target_path.read_text(encoding="utf-8")
+                    recent_tsv = read_last_tsv_rows(results_path, limit=10)
+
+                    if args.proposer == "pi":
+                        preset_cfg = PRESETS[args.preset]
+                        pi_prompt = build_pi_user_prompt(
+                            target_rel, base_isa_tbl, recent_tsv, iter_idx, args.min_speedup_pct, cur_target
+                        )
+                        log(
+                            f"proposing edit via pi ({args.pi_bin}, endpoint={args.endpoint}, "
+                            f"model={args.model}, effort={args.reasoning_effort}, timeout={args.pi_timeout_sec}s)"
+                        )
+                        pi_st, pi_out, meta = call_pi(
+                            args.pi_bin,
+                            args.endpoint,
+                            args.model,
+                            bool(preset_cfg["no_medium"]),
+                            args.reasoning_effort,
+                            pi_prompt,
+                            args.pi_timeout_sec,
+                        )
+                        if pi_st == "TIMEOUT":
+                            log(f"PARSE_FAIL (TIMEOUT): {pi_out}")
+                            git_checkout_all()
+                            append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, tag_prefix + pi_out])
+                            if breaker.record("PARSE_FAIL"):
+                                if is_campaign and t_idx + 1 < len(campaign):
+                                    log(f"[campaign] breaker tripped on {cur_target.name}; advancing to {campaign[t_idx + 1].name}")
+                                    break
+                                log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                                return 2
+                            if check_plateau("PARSE_FAIL"):
+                                break
+                            continue
+
+                        changed_files = git_changed_files()
+                        scope_st, scope_detail = check_git_whitelist(target_rel, changed_files)
+                        if scope_st == "SCOPE_FAIL":
+                            log(f"SCOPE_FAIL: {scope_detail}; reverting all tracked changes")
+                            git_checkout_all()
+                            append_tsv_row(results_path, [ts, iter_idx, "SCOPE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, tag_prefix + scope_detail])
+                            if breaker.record("SCOPE_FAIL"):
+                                if is_campaign and t_idx + 1 < len(campaign):
+                                    log(f"[campaign] breaker tripped on {cur_target.name}; advancing to {campaign[t_idx + 1].name}")
+                                    break
+                                log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                                return 2
+                            if check_plateau("SCOPE_FAIL"):
+                                break
+                            continue
+                        if scope_st == "NO_DIFF":
+                            git_checkout_all()
+                            if pi_st != "OK":
+                                log(f"PARSE_FAIL: {pi_out}")
+                                append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, tag_prefix + pi_out])
+                                if breaker.record("PARSE_FAIL"):
+                                    if is_campaign and t_idx + 1 < len(campaign):
+                                        log(f"[campaign] breaker tripped on {cur_target.name}; advancing to {campaign[t_idx + 1].name}")
+                                        break
+                                    log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                                    return 2
+                                if check_plateau("PARSE_FAIL"):
+                                    break
+                                continue
+                            log("NO_DIFF: pi produced no changes")
+                            breaker.record("NO_DIFF")
+                            append_tsv_row(results_path, [ts, iter_idx, "NO_DIFF", "-", "-", "-", "-", base_vgpr, base_total_spill, tag_prefix + "pi made no edits"])
+                            if check_plateau("NO_DIFF"):
+                                break
+                            continue
+
+                        if pi_st != "OK":
+                            log(f"PARSE_FAIL (pi error after modifying target): {pi_out}")
+                            git_checkout_all()
+                            append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, tag_prefix + pi_out])
+                            if breaker.record("PARSE_FAIL"):
+                                if is_campaign and t_idx + 1 < len(campaign):
+                                    log(f"[campaign] breaker tripped on {cur_target.name}; advancing to {campaign[t_idx + 1].name}")
+                                    break
+                                log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                                return 2
+                            if check_plateau("PARSE_FAIL"):
+                                break
+                            continue
+
+                        log(f"pi responded: {meta}")
+                        cand_src = target_path.read_text(encoding="utf-8")
+                        if cand_src.strip() == current_src.strip():
+                            log("NO_DIFF: candidate is identical to current file")
+                            git_checkout_all()
+                            breaker.record("NO_DIFF")
+                            append_tsv_row(results_path, [ts, iter_idx, "NO_DIFF", "-", "-", "-", "-", base_vgpr, base_total_spill, tag_prefix + "whitespace-only or empty diff"])
+                            if check_plateau("NO_DIFF"):
+                                break
+                            continue
+
+                        sm = re.search(r"^\s*SUMMARY:\s*(.+)$", pi_out, re.MULTILINE)
+                        summary = sm.group(1).strip()[:120] if sm else "pi candidate edit"
+                        ok, val_err = validate_candidate(cand_src, current_src, target_rel)
+                        if not ok:
+                            log(f"PARSE_FAIL ({summary}): {val_err}")
+                            git_checkout_all()
+                            append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{tag_prefix}{summary}: {val_err}"])
+                            if breaker.record("PARSE_FAIL"):
+                                if is_campaign and t_idx + 1 < len(campaign):
+                                    log(f"[campaign] breaker tripped on {cur_target.name}; advancing to {campaign[t_idx + 1].name}")
+                                    break
+                                log(f"ABORT: {breaker.limit} consecutive PARSE_FAIL/SCOPE_FAIL outcomes; stopping RSI loop cleanly.")
+                                return 2
+                            if check_plateau("PARSE_FAIL"):
+                                break
+                            continue
+                        cand_or_err = cand_src
+                        breaker.record("ACCEPTED")
+                        log(f"proposal accepted for CPU gate: SUMMARY={summary}")
+                    else:
+                        user_prompt = build_user_prompt(
+                            target_rel, current_src, base_isa_tbl, recent_tsv, iter_idx, args.min_speedup_pct, cur_target
+                        )
+                        log(f"proposing edit via {args.endpoint} (model={args.model}, effort={args.reasoning_effort}, max_tokens={args.max_tokens})")
+                        ok, content, err, meta = call_llm(
+                            args.endpoint, args.model, user_prompt,
+                            args.max_tokens, args.reasoning_effort, args.llm_timeout_sec,
+                        )
+                        if not ok:
+                            log(f"PARSE_FAIL: {err}")
+                            append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, tag_prefix + err])
+                            if breaker.record("PARSE_FAIL"):
+                                if is_campaign and t_idx + 1 < len(campaign):
+                                    log(f"[campaign] breaker tripped on {cur_target.name}; advancing to {campaign[t_idx + 1].name}")
+                                    break
+                                log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
+                                return 2
+                            if check_plateau("PARSE_FAIL"):
+                                break
+                            continue
+                        log(f"LLM responded: {meta}")
+
+                        ok, summary, cand_or_err = extract_candidate(content, current_src, target_rel)
+                        if not ok:
+                            log(f"PARSE_FAIL ({summary}): {cand_or_err}")
+                            append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{tag_prefix}{summary}: {cand_or_err}"])
+                            if breaker.record("PARSE_FAIL"):
+                                if is_campaign and t_idx + 1 < len(campaign):
+                                    log(f"[campaign] breaker tripped on {cur_target.name}; advancing to {campaign[t_idx + 1].name}")
+                                    break
+                                log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
+                                return 2
+                            if check_plateau("PARSE_FAIL"):
+                                break
+                            continue
+                        ok, val_err = validate_candidate(cand_or_err, current_src, target_rel)
+                        if not ok:
+                            log(f"PARSE_FAIL ({summary}): {val_err}")
+                            append_tsv_row(results_path, [ts, iter_idx, "PARSE_FAIL", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{tag_prefix}{summary}: {val_err}"])
+                            if breaker.record("PARSE_FAIL"):
+                                if is_campaign and t_idx + 1 < len(campaign):
+                                    log(f"[campaign] breaker tripped on {cur_target.name}; advancing to {campaign[t_idx + 1].name}")
+                                    break
+                                log(f"ABORT: {breaker.limit} consecutive PARSE_FAILs; stopping RSI loop cleanly.")
+                                return 2
+                            if check_plateau("PARSE_FAIL"):
+                                break
+                            continue
+                        breaker.record("ACCEPTED")
+                        log(f"proposal accepted for CPU gate: SUMMARY={summary}")
+
+                    # 2. CPU GATE (server stays warm on GPU!)
+                    if cand_exe.exists():
+                        cand_exe.unlink()
+                    target_path.write_text(cand_or_err, encoding="utf-8", newline="\n")
+                    ok, comp_err, comp_s = compile_bench(compiler, rocm, args.arch, bench_src, target_path, cand_exe, env)
+                    if not ok:
+                        first_err = comp_err.splitlines()[-1] if comp_err.splitlines() else comp_err
+                        log(f"REVERT_COMPILE ({comp_s:.2f}s): {first_err}")
+                        git_revert(target_rel)
+                        append_tsv_row(results_path, [ts, iter_idx, "REVERT_COMPILE", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{tag_prefix}{summary} | {first_err[:120]}"])
+                        if check_plateau("REVERT_COMPILE"):
+                            break
+                        continue
+                    log(f"CPU gate compile PASS in {comp_s:.2f}s")
+
+                    ok, cand_vgpr, cand_max_spill, cand_total_spill, cand_isa_tbl = isa_metrics(
+                        compiler, rocm, args.arch, target_path, env
                     )
-                else:
-                    log(f"REVERT_SLOW: gmean={gm_pct:+.2f}% ({per_t_str})")
-                    git_revert(target_rel)
-                    append_tsv_row(
-                        results_path,
-                        [ts, iter_idx, "REVERT_SLOW", fmt_shape_us(b_med), fmt_shape_us(c_med), f"{gm_pct:+.2f}", gbps_str, cand_vgpr, cand_total_spill, f"{summary} | {per_t_str}"],
+                    if not ok:
+                        log(f"REVERT_COMPILE (ISA): {cand_isa_tbl}")
+                        git_revert(target_rel)
+                        append_tsv_row(results_path, [ts, iter_idx, "REVERT_COMPILE", "-", "-", "-", "-", base_vgpr, base_total_spill, f"{tag_prefix}{summary} | ISA failed"])
+                        if check_plateau("REVERT_COMPILE"):
+                            break
+                        continue
+                    if cand_max_spill > base_max_spill or cand_total_spill > base_total_spill:
+                        log(f"REVERT_SPILL: vgpr={cand_vgpr} max_spill={cand_max_spill}>{base_max_spill} total_spill={cand_total_spill}>{base_total_spill}")
+                        git_revert(target_rel)
+                        append_tsv_row(results_path, [ts, iter_idx, "REVERT_SPILL", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{tag_prefix}{summary} | spill increased"])
+                        if check_plateau("REVERT_SPILL"):
+                            break
+                        continue
+                    log(f"CPU gate ISA PASS: vgpr={cand_vgpr} (base {base_vgpr}) spill={cand_total_spill} (base {base_total_spill})")
+
+                    # 3. GPU GATE (unload tempest.exe, poll VRAM, interleaved B vs C)
+                    srv.stop()
+                    free_mib = poll_free_vram(best_exe, env, min_mib=10000.0, timeout_sec=15.0)
+                    log(f"GPU idle VRAM free={free_mib:.1f} MiB; running interleaved {args.pairs} pairs (shapes={cur_target.shapes}, timeout={args.timeout_sec}s/run)")
+
+                    st, b_med, c_med, c_bw, b_err = run_interleaved_ab(
+                        best_exe, cand_exe, env, args.pairs, args.bench_iters, args.bench_warmup, cur_target.shapes, args.timeout_sec
                     )
+                    if st == "TIMEOUT":
+                        log(f"REVERT_TIMEOUT: {b_err}")
+                        git_revert(target_rel)
+                        append_tsv_row(results_path, [ts, iter_idx, "REVERT_TIMEOUT", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{tag_prefix}{summary} | {b_err}"])
+                        if check_plateau("REVERT_TIMEOUT"):
+                            break
+                        continue
+                    if st == "ORACLE_FAIL":
+                        log(f"REVERT_ORACLE: {b_err}")
+                        git_revert(target_rel)
+                        append_tsv_row(results_path, [ts, iter_idx, "REVERT_ORACLE", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{tag_prefix}{summary} | {b_err}"])
+                        if check_plateau("REVERT_ORACLE"):
+                            break
+                        continue
+                    if st != "OK":
+                        log(f"REVERT_ORACLE (runtime error): {b_err}")
+                        git_revert(target_rel)
+                        append_tsv_row(results_path, [ts, iter_idx, "REVERT_ORACLE", "-", "-", "-", "-", cand_vgpr, cand_total_spill, f"{tag_prefix}{summary} | {b_err[:120]}"])
+                        if check_plateau("REVERT_ORACLE"):
+                            break
+                        continue
+
+                    # 4. KEEP / REVERT
+                    gm_pct, per_t_pct = gmean_speedup_pct(b_med, c_med)
+                    min_t_pct = min(per_t_pct.values()) if per_t_pct else -999.0
+                    per_t_str = " ".join(f"T={T}:{per_t_pct[T]:+.2f}%" for T in sorted(per_t_pct))
+                    gbps_str = "/".join(f"{T}:{c_bw[T]:.1f}" for T in sorted(c_bw))
+
+                    if gm_pct > args.min_speedup_pct and min_t_pct >= -args.max_regress_pct:
+                        log(f"KEEP! gmean={gm_pct:+.2f}% ({per_t_str}) [min>{args.min_speedup_pct}%, worst>=-{args.max_regress_pct}%]")
+                        shutil.copy2(cand_exe, best_exe)
+                        base_vgpr = cand_vgpr
+                        base_max_spill = cand_max_spill
+                        base_total_spill = cand_total_spill
+                        base_isa_tbl = cand_isa_tbl
+                        check_plateau("KEEP")
+                        if not args.no_commit:
+                            ck_ok, ck_msg = git_commit_keep(target_rel, iter_idx, gm_pct, summary, cur_target)
+                            log(f"git commit: {'OK' if ck_ok else 'FAIL'} ({ck_msg})")
+                        append_tsv_row(
+                            results_path,
+                            [ts, iter_idx, "KEEP", fmt_shape_us(b_med), fmt_shape_us(c_med), f"{gm_pct:+.2f}", gbps_str, cand_vgpr, cand_total_spill, f"{tag_prefix}{summary} | {per_t_str}"],
+                        )
+                    else:
+                        log(f"REVERT_SLOW: gmean={gm_pct:+.2f}% ({per_t_str})")
+                        git_revert(target_rel)
+                        append_tsv_row(
+                            results_path,
+                            [ts, iter_idx, "REVERT_SLOW", fmt_shape_us(b_med), fmt_shape_us(c_med), f"{gm_pct:+.2f}", gbps_str, cand_vgpr, cand_total_spill, f"{tag_prefix}{summary} | {per_t_str}"],
+                        )
+                        if check_plateau("REVERT_SLOW"):
+                            break
+
+            if not any_ran:
+                log("ERROR: no runnable targets in campaign (all skipped as protected).")
+                return 1
         except KeyboardInterrupt:
             log("Interrupted by user; reverting any uncommitted target edits and shutting down server.")
-            if args.proposer == "pi":
-                git_checkout_all()
-            else:
-                git_revert(target_rel)
+            git_checkout_all()
             return 130
         finally:
             srv.stop()
