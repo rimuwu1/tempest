@@ -168,6 +168,7 @@ def build_rocm_env(rocm: pathlib.Path | None) -> dict[str, str]:
         sp = rocm.parent
         for sub in (
             sp / "_rocm_sdk_core" / "bin",
+            sp / "_rocm_sdk_libraries" / "bin",
             sp / "_rocm_sdk_libraries_custom" / "bin",
             rocm / "bin",
         ):
