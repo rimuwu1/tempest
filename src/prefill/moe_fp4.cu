@@ -3781,7 +3781,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_wide_kernel(Product p
 }
 
 
-// Native gfx12 BM=128, BN=128, BK=32 FP16 WMMA kernel (256 threads = 4x2 warps, 16 KiB XOR-swizzled LDS).
+// Native gfx12 BM=128, BN=128, BK=64 FP16 WMMA kernel (256 threads = 4x2 warps, 32 KiB XOR-swizzled LDS).
 // Doubles weight reuse (128 tokens/WG via blk_off), halves weight loads & dequant, hoists row pointers, and uses LDS-only barriers.
 template <bool Swiglu, bool Two>
 __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Product p) {
@@ -3805,7 +3805,7 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(blob_u);
     GBytePtr w = reinterpret_cast<GBytePtr>(blob_u + p.w_off);
     const int64_t row_bytes = (p.w_cols / 64) * 36;
-    const int64_t nhalf = p.w_cols / 32;
+    const int64_t nhalf = p.w_cols / 64;  // BK=64 blocks
     const bool tiled_src = (p.ids == nullptr);
     const int64_t eff_cols = Two ? (2 * p.w_cols) : p.w_cols;
     const size_t code_row_bytes  = (size_t)(eff_cols >> 1);
@@ -3814,9 +3814,10 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     const uint8_t* base_as = tiled_src ? nullptr : (base_a + tok_scale_off(p.tokens, eff_cols));
     const int32_t gtile0 = tiled_src ? (p.tile_off[e] + blk_in_e * 2) : 0;
 
-    // 16 KiB total LDS with 16-byte XOR swizzle ((row >> 1) & 3): 0 bank conflicts on ds_load_b128.
-    alignas(16) __shared__ _Float16 sa[128][32];
-    alignas(16) __shared__ _Float16 sw[128][32];
+    // 32 KiB total LDS with 16-byte XOR swizzle ((row >> 1) & 3): 0 bank conflicts on ds_load_b128.
+    // BK=64 halves the lds_sync/store phases vs BK=32 (VGPRs already cap occupancy at 2 WGs/CU).
+    alignas(16) __shared__ _Float16 sa[128][64];
+    alignas(16) __shared__ _Float16 sw[128][64];
 
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
@@ -3826,15 +3827,16 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     const int l_row = lane & 15;
     const int l_half = lane >> 4;
     const int r_swz = (l_row >> 1) & 3;
-    const int k_off0 = ((0 + l_half) ^ r_swz) * 8;
-    const int k_off1 = ((2 + l_half) ^ r_swz) * 8;
+    // K-slice ks_i (0..3) reads LDS slot ((ks_i * 2 + l_half) ^ r_swz).
 
-    // Precompute per-thread activation and weight pointers for BK=32 (1 sub-block of 16 per thread).
+    // Precompute per-thread activation and weight pointers for BK=64 (2 sub-blocks of 16 per thread: sl and sl+2).
     const int lr = tid >> 1;     // 0..127
-    const int sl = tid & 1;      // 0..1 sub-block within K=32
+    const int sl = tid & 1;      // 0..1 (sub-blocks sl and sl+2 within K=64)
     const int st_swz = (lr >> 1) & 3;
-    const int st_off0 = ((sl * 2 + 0) ^ st_swz) * 8;
-    const int st_off1 = ((sl * 2 + 1) ^ st_swz) * 8;
+    const int st_off0 = ((2 * sl + 0) ^ st_swz) * 8;
+    const int st_off1 = ((2 * sl + 1) ^ st_swz) * 8;
+    const int st_off2 = ((2 * sl + 4) ^ st_swz) * 8;
+    const int st_off3 = ((2 * sl + 5) ^ st_swz) * 8;
     const bool a_valid = (lr < blk_rows);
     const uint8_t* a_c_ptr = nullptr;
     const uint8_t* a_s_ptr = nullptr;
@@ -3862,11 +3864,11 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         w_row_ptr = wb0 + gr * row_bytes;
     }
 
-    constexpr size_t a_c_step = Two ? 32u : 16u;
-    constexpr size_t a_s_step = Two ? 4u  : 2u;
+    constexpr size_t a_c_step = Two ? 64u : 32u;
+    constexpr size_t a_s_step = Two ? 8u  : 4u;
 
-    uint2 ap0{}, ap1{}; uint8_t as0 = 0, as1 = 0;
-    uint32_t ww0 = 0, ww1 = 0; uint8_t ws0 = 0;
+    uint2 ap0{}, ap1{}, ap2{}, ap3{}; uint8_t as0 = 0, as1 = 0, as2 = 0, as3 = 0;
+    uint32_t ww0 = 0, ww1 = 0, ww2 = 0, ww3 = 0; uint8_t ws0 = 0, ws1 = 0;
 
     auto prefetch = [&](int64_t hb) {
         if (a_valid) {
@@ -3878,15 +3880,26 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 ap1 = *reinterpret_cast<const uint2*>(cp + 8);
                 as1 = sp[1];
             }
+            // Second sub-block (sl+2): +2 original groups from the first.
+            const uint8_t* cp2 = cp + (Two ? 32u : 16u);
+            const uint8_t* sp2 = sp + (Two ? 4u : 2u);
+            ap2 = *reinterpret_cast<const uint2*>(cp2);
+            as2 = sp2[0];
+            if constexpr (Two) {
+                ap3 = *reinterpret_cast<const uint2*>(cp2 + 8);
+                as3 = sp2[1];
+            }
         }
         if (w_valid) {
-            const int64_t blk = hb >> 1;
-            const int s = (int)((hb & 1) * 2 + sl);
-            GBytePtr wb = w_row_ptr + blk * 36;
-            ws0 = wb[s];
-            GBytePtr wq = wb + 4 + s * 8;
+            GBytePtr wb = w_row_ptr + hb * 36;
+            ws0 = wb[sl];
+            GBytePtr wq = wb + 4 + sl * 8;
             ww0 = *reinterpret_cast<GU32Ptr>(wq);
             ww1 = *reinterpret_cast<GU32Ptr>(wq + 4);
+            ws1 = wb[sl + 2];
+            GBytePtr wq2 = wb + 4 + (sl + 2) * 8;
+            ww2 = *reinterpret_cast<GU32Ptr>(wq2);
+            ww3 = *reinterpret_cast<GU32Ptr>(wq2 + 4);
         }
     };
 
@@ -3895,8 +3908,6 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     const int sa_needed = ((blk_rows + 31) / 32) * 32;
     auto store_tiles = [&]() {
         if (lr < sa_needed) {
-            _Float16* da0 = &sa[lr][st_off0];
-            _Float16* da1 = &sa[lr][st_off1];
             if (a_valid) {
                 v8f16 q0, q1;
                 dequant_e2m1_16(ap0, as0, q0, q1);
@@ -3906,40 +3917,75 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                     q0 = q0 + r0;
                     q1 = q1 + r1;
                 }
-                *reinterpret_cast<v8f16*>(da0) = q0;
-                *reinterpret_cast<v8f16*>(da1) = q1;
+                *reinterpret_cast<v8f16*>(&sa[lr][st_off0]) = q0;
+                *reinterpret_cast<v8f16*>(&sa[lr][st_off1]) = q1;
+                v8f16 q2, q3;
+                dequant_e2m1_16(ap2, as2, q2, q3);
+                if constexpr (Two) {
+                    v8f16 r0, r1;
+                    dequant_e2m1_16(ap3, as3, r0, r1);
+                    q2 = q2 + r0;
+                    q3 = q3 + r1;
+                }
+                *reinterpret_cast<v8f16*>(&sa[lr][st_off2]) = q2;
+                *reinterpret_cast<v8f16*>(&sa[lr][st_off3]) = q3;
             } else {
                 const v8f16 z = {0,0,0,0,0,0,0,0};
-                *reinterpret_cast<v8f16*>(da0) = z;
-                *reinterpret_cast<v8f16*>(da1) = z;
+                *reinterpret_cast<v8f16*>(&sa[lr][st_off0]) = z;
+                *reinterpret_cast<v8f16*>(&sa[lr][st_off1]) = z;
+                *reinterpret_cast<v8f16*>(&sa[lr][st_off2]) = z;
+                *reinterpret_cast<v8f16*>(&sa[lr][st_off3]) = z;
             }
         }
-        _Float16* dw0 = &sw[lr][st_off0];
-        _Float16* dw1 = &sw[lr][st_off1];
         if (w_valid) {
-            const _Float16 sc = ue4m3_to_f16(ws0);
-            const v8f16 vsc = {sc, sc, sc, sc, sc, sc, sc, sc};
-            uint32_t u0[4] = {
-                e2m1_pair_to_f16x2(ww0 & 15u, (ww0 >> 8) & 15u),
-                e2m1_pair_to_f16x2((ww0 >> 16) & 15u, (ww0 >> 24) & 15u),
-                e2m1_pair_to_f16x2(ww1 & 15u, (ww1 >> 8) & 15u),
-                e2m1_pair_to_f16x2((ww1 >> 16) & 15u, (ww1 >> 24) & 15u)
-            };
-            uint32_t u1[4] = {
-                e2m1_pair_to_f16x2((ww0 >> 4) & 15u, (ww0 >> 12) & 15u),
-                e2m1_pair_to_f16x2((ww0 >> 20) & 15u, ww0 >> 28),
-                e2m1_pair_to_f16x2((ww1 >> 4) & 15u, (ww1 >> 12) & 15u),
-                e2m1_pair_to_f16x2((ww1 >> 20) & 15u, ww1 >> 28)
-            };
-            v8f16 q0, q1;
-            __builtin_memcpy(&q0, u0, 16);
-            __builtin_memcpy(&q1, u1, 16);
-            *reinterpret_cast<v8f16*>(dw0) = q0 * vsc;
-            *reinterpret_cast<v8f16*>(dw1) = q1 * vsc;
+            {
+                const _Float16 sc = ue4m3_to_f16(ws0);
+                const v8f16 vsc = {sc, sc, sc, sc, sc, sc, sc, sc};
+                uint32_t u0[4] = {
+                    e2m1_pair_to_f16x2(ww0 & 15u, (ww0 >> 8) & 15u),
+                    e2m1_pair_to_f16x2((ww0 >> 16) & 15u, (ww0 >> 24) & 15u),
+                    e2m1_pair_to_f16x2(ww1 & 15u, (ww1 >> 8) & 15u),
+                    e2m1_pair_to_f16x2((ww1 >> 16) & 15u, (ww1 >> 24) & 15u)
+                };
+                uint32_t u1[4] = {
+                    e2m1_pair_to_f16x2((ww0 >> 4) & 15u, (ww0 >> 12) & 15u),
+                    e2m1_pair_to_f16x2((ww0 >> 20) & 15u, ww0 >> 28),
+                    e2m1_pair_to_f16x2((ww1 >> 4) & 15u, (ww1 >> 12) & 15u),
+                    e2m1_pair_to_f16x2((ww1 >> 20) & 15u, ww1 >> 28)
+                };
+                v8f16 q0, q1;
+                __builtin_memcpy(&q0, u0, 16);
+                __builtin_memcpy(&q1, u1, 16);
+                *reinterpret_cast<v8f16*>(&sw[lr][st_off0]) = q0 * vsc;
+                *reinterpret_cast<v8f16*>(&sw[lr][st_off1]) = q1 * vsc;
+            }
+            {
+                const _Float16 sc = ue4m3_to_f16(ws1);
+                const v8f16 vsc = {sc, sc, sc, sc, sc, sc, sc, sc};
+                uint32_t u0[4] = {
+                    e2m1_pair_to_f16x2(ww2 & 15u, (ww2 >> 8) & 15u),
+                    e2m1_pair_to_f16x2((ww2 >> 16) & 15u, (ww2 >> 24) & 15u),
+                    e2m1_pair_to_f16x2(ww3 & 15u, (ww3 >> 8) & 15u),
+                    e2m1_pair_to_f16x2((ww3 >> 16) & 15u, (ww3 >> 24) & 15u)
+                };
+                uint32_t u1[4] = {
+                    e2m1_pair_to_f16x2((ww2 >> 4) & 15u, (ww2 >> 12) & 15u),
+                    e2m1_pair_to_f16x2((ww2 >> 20) & 15u, ww2 >> 28),
+                    e2m1_pair_to_f16x2((ww3 >> 4) & 15u, (ww3 >> 12) & 15u),
+                    e2m1_pair_to_f16x2((ww3 >> 20) & 15u, ww3 >> 28)
+                };
+                v8f16 q0, q1;
+                __builtin_memcpy(&q0, u0, 16);
+                __builtin_memcpy(&q1, u1, 16);
+                *reinterpret_cast<v8f16*>(&sw[lr][st_off2]) = q0 * vsc;
+                *reinterpret_cast<v8f16*>(&sw[lr][st_off3]) = q1 * vsc;
+            }
         } else {
             const v8f16 z = {0,0,0,0,0,0,0,0};
-            *reinterpret_cast<v8f16*>(dw0) = z;
-            *reinterpret_cast<v8f16*>(dw1) = z;
+            *reinterpret_cast<v8f16*>(&sw[lr][st_off0]) = z;
+            *reinterpret_cast<v8f16*>(&sw[lr][st_off1]) = z;
+            *reinterpret_cast<v8f16*>(&sw[lr][st_off2]) = z;
+            *reinterpret_cast<v8f16*>(&sw[lr][st_off3]) = z;
         }
     };
 
@@ -3964,8 +4010,8 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
             if (hb + 1 < nhalf) prefetch(hb + 1);
             if (warp_active) {
 #pragma unroll
-            for (int ks_i = 0; ks_i < 2; ++ks_i) {
-                const int k_off = (ks_i == 0) ? k_off0 : k_off1;
+            for (int ks_i = 0; ks_i < 4; ++ks_i) {
+                const int k_off = ((ks_i * 2 + l_half) ^ r_swz) * 8;
                 const v8f16 a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
                 const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
                 const v8f16 bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0  + l_row][k_off]);
@@ -4060,8 +4106,8 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
             if (hb + 1 < nhalf) prefetch(hb + 1);
             if (warp_active) {
 #pragma unroll
-            for (int ks_i = 0; ks_i < 2; ++ks_i) {
-                const int k_off = (ks_i == 0) ? k_off0 : k_off1;
+            for (int ks_i = 0; ks_i < 4; ++ks_i) {
+                const int k_off = ((ks_i * 2 + l_half) ^ r_swz) * 8;
                 const v8f16 a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
                 const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
 #pragma unroll
