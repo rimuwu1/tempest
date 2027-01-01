@@ -19,11 +19,20 @@
   `paseo_binary` under `<TEMPEST_HOME>`.
 - `--dry-run` reports the planned commands without downloading or installing
   (`PaseoInstallResult.dry_run: true`, `installed_binary: null`).
-- Real gap: `tempest-ctl` has **no `paseo start` or `paseo stop` subcommand**
-  — `usage_value()` lists only `paseo status` and `paseo install`
-  (`--dry-run`, `--node-source`, `--node-sha256`). Starting/stopping Paseo
-  is done from the UI (`start_paseo`/`stop_paseo` Tauri commands in
-  `main.rs`), not the CLI.
+- `paseo start [--port <u16>]` / `paseo stop` (`core/paseo.rs`
+  `start_paseo` / `stop_paseo`, sharing `paseo_mgr::build_start_spec` /
+  `build_config_commands` / `DEFAULT_PASEO_PORT`). `start` defaults to
+  `cfg.paseo.port` (else 6767), configures `daemon.listen` +
+  `features.webUi.enabled`, spawns detached with logs in
+  `<TEMPEST_HOME>\logs\paseo.{out,err}` and state in
+  `<TEMPEST_HOME>\state\paseo.json`, and polls `http://127.0.0.1:<port>/`
+  (30s). A second `start` on the same port returns the existing running
+  status (`already_running: true`); a different port errors telling the
+  user to run `paseo stop` first. `stop` kills only the managed PID/tree
+  from `paseo.json` (`taskkill /PID <pid> /T`, then `/T /F`) and is
+  idempotent when already stopped. `paseo status` reports `running`,
+  `pid`, `port`, and `web_url` from `paseo.json` (stale dead PIDs are
+  cleared and reported `running: false`).
 
 ## How to get to it (user POV)
 
@@ -55,15 +64,26 @@ Expect the first `status` to report `strategy: "install_portable_node"`,
 `<TEMPEST_HOME>\tools\node\npm.cmd` exist, and that no `node.exe` whose
 `ExecutablePath` is under `<TEMPEST_HOME>` is still running afterwards.
 
-Record the gap explicitly (do not fail the feature for it):
+Then drive the managed daemon lifecycle:
 
 ```powershell
-<ctl> --json paseo start   # expect rc=1, usage: tempest-ctl paseo <status|install>
-<ctl> --json paseo stop    # expect rc=1, same
+<ctl> --json paseo start --port 6767   # rc=0, paseo.running: true, pid/port/web_url set
+<ctl> --json paseo status              # running: true with pid/port/web_url
+<ctl> --json paseo start --port 6767   # rc=0, already_running: true (no second copy)
+<ctl> --json paseo start --port 7777   # rc=1, "already running ... run `tempest-ctl paseo stop` first"
+<ctl> --json paseo stop                # rc=0, paseo.running: false, stopped: true
+<ctl> --json paseo stop                # rc=0 again, stopped: false (idempotent no-op)
+<ctl> --json paseo status              # running: false, pid/port/web_url: null
 ```
 
-Unit-level backup: `cargo test --lib core::paseo::tests` (node-major parsing
-and the strategy decision tree).
+Verify `<TEMPEST_HOME>\state\paseo.json` exists while running (with
+`pid`, `port`, `web_url`, `binary`, `log_out`, `log_err`) and is deleted
+by `stop`; verify `<TEMPEST_HOME>\logs\paseo.out` / `paseo.err` exist;
+verify no unrelated `node.exe` processes were killed by `stop`.
+
+Unit-level backup: `cargo test --lib core::paseo::tests` (node-major parsing,
+the strategy decision tree, state roundtrip / stale-PID handling, the
+`start` idempotency guard, `stop` no-op, and portable-Node `PATH` prepend).
 
 ## Gotchas
 
@@ -77,6 +97,7 @@ and the strategy decision tree).
   `--node-sha256` fails the local-file path before extraction, and a URL
   source goes through `download_with_resume` (same Range/SHA rules as the
   catalog — see `catalog-downloads.md`).
-- `paseo install` only installs; it never starts a server. Do not write a
-  test that expects a Paseo process or port after install — that is the
-  recorded `start`/`stop` GAP, and the UI owns it via `start_paseo`.
+- `paseo install` only installs; it never starts a server. A Paseo
+  process/port appears only after `paseo start` (the UI's `start_paseo`
+  in `main.rs` / `paseo_mgr` is a separate, in-process path — do not
+  confuse its `PaseoStatus` with `core::paseo`'s `PaseoProbe`).

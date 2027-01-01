@@ -119,6 +119,8 @@ fn usage_value() -> Value {
             "runtime install-python [--source <zip-or-url>] [--sha256 <hex>]",
             "paseo status",
             "paseo install [--dry-run] [--node-source <zip-or-url>] [--node-sha256 <hex>]",
+            "paseo start [--port <u16>]",
+            "paseo stop",
             "daemon start [--timeout-secs <N>]",
             "daemon status",
             "daemon stop"
@@ -331,7 +333,28 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                     .await?;
                     Ok(json!({ "ok": true, "paseo": res }))
                 }
-                _ => Err("usage: tempest-ctl paseo <status|install>".into()),
+                "start" => {
+                    let (port_opt, _) = take_flag(tail, "--port")?;
+                    let port: Option<u16> = match port_opt {
+                        Some(v) => {
+                            let p: u16 = v
+                                .parse()
+                                .map_err(|_| format!("invalid --port '{v}' (expected 1..=65535)"))?;
+                            if p == 0 {
+                                return Err(format!("invalid --port '{v}' (expected 1..=65535)"));
+                            }
+                            Some(p)
+                        }
+                        None => None,
+                    };
+                    let res = paseo::start_paseo(home, port)?;
+                    Ok(json!({ "ok": true, "paseo": res }))
+                }
+                "stop" => {
+                    let res = paseo::stop_paseo(home);
+                    Ok(json!({ "ok": true, "paseo": res }))
+                }
+                _ => Err("usage: tempest-ctl paseo <status|install|start|stop>".into()),
             }
         }
         "daemon" => {
