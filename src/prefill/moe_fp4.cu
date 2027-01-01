@@ -4008,19 +4008,18 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         for (int64_t hb = 0; hb < nhalf; ++hb) {
             if (hb + 1 < nhalf) prefetch(hb + 1);
             if (warp_active) {
+                // Carry the next K-slice's first A/B fragments (the only two
+                // the next slice's first WMMA waits on) into registers during
+                // the last WMMA pair of this slice, so their LDS latency is
+                // hidden by those WMMAs instead of stalling the next slice.
+                const int k_off0 = ((l_half ^ r_swz) * 8);
+                v8f16 next_a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0 + l_row][k_off0]);
+                v8f16 next_bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0 + l_row][k_off0]);
 #pragma unroll
             for (int ks_i = 0; ks_i < 4; ++ks_i) {
                 const int k_off = ((ks_i * 2 + l_half) ^ r_swz) * 8;
-                // Defer a1 (and bg1) until after the first WMMA: the first
-                // WMMA waits only on a0/bg0, and the a1/bg1 LDS latency is
-                // hidden by it. Peak live set stays at four fragments
-                // (a0/a1 + bg0/bg1), no higher than the up phase below.
-                // Interleave each LDS fragment load with the WMMA that only
-                // needs the previous fragment: peak live set is a0/a1 plus
-                // one B fragment (was four fragments), and each load's
-                // latency is hidden by the intervening WMMA.
-                const v8f16 a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
-                const v8f16 bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0  + l_row][k_off]);
+                const v8f16 a0  = next_a0;
+                const v8f16 bg0 = next_bg0;
                 acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg0, acc_g[0][0]);
                 const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
                 acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg0, acc_g[1][0]);
@@ -4031,6 +4030,11 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 acc_u[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu0, acc_u[0][0]);
                 acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu0, acc_u[1][0]);
                 const v8f16 bu1 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 16 + l_row][k_off]);
+                if (ks_i + 1 < 4) {
+                    const int k_next = (((ks_i + 1) * 2 + l_half) ^ r_swz) * 8;
+                    next_a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0 + l_row][k_next]);
+                    next_bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0 + l_row][k_next]);
+                }
                 acc_u[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu1, acc_u[0][1]);
                 acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu1, acc_u[1][1]);
                 __builtin_amdgcn_sched_barrier(0);
@@ -4107,19 +4111,16 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
         for (int64_t hb = 0; hb < nhalf; ++hb) {
             if (hb + 1 < nhalf) prefetch(hb + 1);
             if (warp_active) {
+                // Carry the next K-slice's first A/B fragments into registers
+                // during the last WMMA pair of this slice (see gate/up loop).
+                const int k_off0 = ((l_half ^ r_swz) * 8);
+                v8f16 next_a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0 + l_row][k_off0]);
+                v8f16 next_b0 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 0 + l_row][k_off0]);
 #pragma unroll
             for (int ks_i = 0; ks_i < 4; ++ks_i) {
                 const int k_off = ((ks_i * 2 + l_half) ^ r_swz) * 8;
-                // Defer a1 (and b1) until after the first WMMA: the first
-                // WMMA waits only on a0/b0, and the a1/b1 LDS latency is
-                // hidden by it. Peak live set stays at four fragments
-                // (a0/a1 + b0/b1), no higher than the b2/b3 phase below.
-                // Interleave each LDS fragment load with the WMMA that only
-                // needs the previous fragment: peak live set is a0/a1 plus
-                // one B fragment (was four fragments), and each load's
-                // latency is hidden by the intervening WMMA.
-                const v8f16 a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
-                const v8f16 b0 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 0  + l_row][k_off]);
+                const v8f16 a0 = next_a0;
+                const v8f16 b0 = next_b0;
                 acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, acc[0][0]);
                 const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
                 acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][0]);
@@ -4130,6 +4131,11 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b2, acc[0][2]);
                 acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b2, acc[1][2]);
                 const v8f16 b3 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 48 + l_row][k_off]);
+                if (ks_i + 1 < 4) {
+                    const int k_next = (((ks_i + 1) * 2 + l_half) ^ r_swz) * 8;
+                    next_a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0 + l_row][k_next]);
+                    next_b0 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 0 + l_row][k_next]);
+                }
                 acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b3, acc[0][3]);
                 acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b3, acc[1][3]);
                 __builtin_amdgcn_sched_barrier(0);
