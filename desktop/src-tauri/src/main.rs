@@ -74,7 +74,9 @@ fn should_set_disable_gpu(existing: Option<&str>) -> bool {
 
 fn unload_and_exit(handle: tauri::AppHandle, daemon: DaemonHandle) {
     tauri::async_runtime::spawn(async move {
-        daemon.unload_now("App quit").await;
+        if daemon.attach_model_to_app() {
+            daemon.unload_now("App quit").await;
+        }
         let _ = tauri::async_runtime::spawn_blocking(paseo_mgr::stop_if_owned).await;
         handle.exit(0);
     });
@@ -1199,7 +1201,9 @@ fn main() {
                                     daemon.unload_now("Tray unload").await;
                                 }
                                 tray::TrayCommand::Quit => {
-                                    daemon.unload_now("App quit").await;
+                                    if daemon.attach_model_to_app() {
+                                        daemon.unload_now("App quit").await;
+                                    }
                                     let _ = tauri::async_runtime::spawn_blocking(
                                         paseo_mgr::stop_if_owned,
                                     )

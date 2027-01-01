@@ -165,6 +165,8 @@ impl DaemonHandle {
         g.attach_model_to_app = enabled;
     }
 
+    pub fn attach_model_to_app(&self) -> bool { self.inner.lock().expect("DaemonHandle mutex poisoned").attach_model_to_app }
+
     pub fn set_active_pi_sessions(&self, count: usize) {
         if let Ok(mut g) = self.inner.lock() {
             g.active_pi_sessions = count;
