@@ -951,7 +951,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             bg->tried = true;
             size_t vfree = 0, vtot = 0;
             const int64_t min_mb = (int64_t) basalt::core::exp_flag("df_graph_min_mb", 450);
-            const bool vram_ok = basalt::core::gpu_mem_info(&vfree, &vtot) == cudaSuccess &&
+            const bool vram_ok = basalt::core::gpu_mem_info_runtime(&vfree, &vtot) == cudaSuccess &&
                                  (min_mb <= 0 || vfree >= (size_t) min_mb * 1048576ull);
             if (!vram_ok) {
                 (void) cudaGetLastError();
@@ -1204,7 +1204,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             bg->tried = true;
             size_t vfree = 0, vtot = 0;
             const int64_t min_mb = (int64_t) basalt::core::exp_flag("df_graph_min_mb", 450);
-            const bool vram_ok = basalt::core::gpu_mem_info(&vfree, &vtot) == cudaSuccess &&
+            const bool vram_ok = basalt::core::gpu_mem_info_runtime(&vfree, &vtot) == cudaSuccess &&
                                  (min_mb <= 0 || vfree >= (size_t) min_mb * 1048576ull);
             if (!vram_ok) {
                 (void) cudaGetLastError();
