@@ -838,7 +838,7 @@ async fn core_runtime_install(
         false,
         None,
     );
-    let runtime = match core::runtime::install_runtime(
+    let _runtime = match core::runtime::install_runtime(
         &home,
         &arch,
         &rocm_mode,
@@ -861,6 +861,7 @@ async fn core_runtime_install(
             return Err(e);
         }
     };
+    let runtime = core::runtime::inspect_runtime(&home, &rocm_mode);
     emit("done", "Runtime and isolated Python installed", true, None);
     Ok(serde_json::json!({ "runtime": runtime, "python": python, "source": install_source }))
 }

@@ -63,41 +63,54 @@ pub fn find_pth_file(python_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Pure helper: enables `import site` in an embeddable `._pth` file.
-///
-/// Replaces the commented `#import site` line; appends `import site` when the
-/// file has no site directive at all. Returns `true` when the file changed.
+/// Pure helper: enables `import site` and adds `..\..\runtime` in an embeddable
+/// `._pth` file so `python.exe -m serve.server` finds `<TEMPEST_HOME>\runtime\serve\`
+/// while keeping strict `._pth` isolation from poisoned host `PYTHONPATH`/`PYTHONHOME`.
+/// Returns `true` when the file changed.
 pub fn enable_import_site(pth_path: &Path) -> Result<bool, String> {
+    const RUNTIME_REL: &str = "..\\..\\runtime";
     let raw = std::fs::read_to_string(pth_path)
         .map_err(|e| format!("Failed to read {}: {e}", pth_path.display()))?;
-    let had_site = raw.lines().any(|l| l.trim() == "import site");
     let mut changed = false;
-    let out: Vec<String> = raw
+    let mut has_site = false;
+    let mut has_runtime = false;
+    let mut lines: Vec<String> = raw
         .lines()
         .map(|line| {
-            if line.trim() == "#import site" {
+            let trimmed = line.trim();
+            if trimmed == "#import site" {
                 changed = true;
+                has_site = true;
                 "import site".to_string()
             } else {
+                if trimmed == "import site" {
+                    has_site = true;
+                }
+                if trimmed.eq_ignore_ascii_case(RUNTIME_REL)
+                    || trimmed.eq_ignore_ascii_case("../../runtime")
+                {
+                    has_runtime = true;
+                }
                 line.to_string()
             }
         })
         .collect();
-    if !changed && !had_site {
-        let mut text = out.join("\n");
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str("import site\n");
-        std::fs::write(pth_path, text)
-            .map_err(|e| format!("Failed to write {}: {e}", pth_path.display()))?;
-        return Ok(true);
+    if !has_runtime {
+        // Insert before `import site` when present so `runtime\` is on `sys.path` before site hooks.
+        let insert_at = lines
+            .iter()
+            .position(|l| l.trim() == "import site")
+            .unwrap_or(lines.len());
+        lines.insert(insert_at, RUNTIME_REL.to_string());
+        changed = true;
+    }
+    if !has_site {
+        lines.push("import site".to_string());
+        changed = true;
     }
     if changed {
-        let mut text = out.join("\n");
-        if raw.ends_with('\n') {
-            text.push('\n');
-        }
+        let mut text = lines.join("\n");
+        text.push('\n');
         std::fs::write(pth_path, text)
             .map_err(|e| format!("Failed to write {}: {e}", pth_path.display()))?;
     }
@@ -329,7 +342,7 @@ mod tests {
 
         assert!(enable_import_site(&pth).unwrap());
         let text = std::fs::read_to_string(&pth).unwrap();
-        assert!(text.contains("\nimport site\n") || text.starts_with("import site"));
+        assert!(text.contains("..\\..\\runtime\nimport site\n"));
         assert!(!text.contains("#import site"));
 
         // Second run: already enabled -> no change.

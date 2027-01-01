@@ -292,6 +292,7 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                     if with_python {
                         let py = python_env::install_python(home, None, None).await?;
                         out["python"] = json!(py);
+                        out["runtime"] = json!(runtime::inspect_runtime(home, &rocm_mode));
                     }
                     Ok(out)
                 }
@@ -356,7 +357,11 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                     let st = daemon_ctl::stop_daemon(home).await?;
                     Ok(json!({ "ok": true, "daemon": st }))
                 }
-                _ => Err("usage: tempest-ctl daemon <start|status|stop>".into()),
+                "logs" => {
+                    let logs = daemon_ctl::read_daemon_logs(home);
+                    Ok(json!({ "ok": true, "logs": logs }))
+                }
+                _ => Err("usage: tempest-ctl daemon <start|status|stop|logs>".into()),
             }
         }
         other => Err(format!("unknown command '{other}' (run `tempest-ctl --help`)")),
