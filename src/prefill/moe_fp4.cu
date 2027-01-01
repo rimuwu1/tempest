@@ -3871,35 +3871,34 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
     uint32_t ww0 = 0, ww1 = 0, ww2 = 0, ww3 = 0; uint8_t ws0 = 0, ws1 = 0;
 
     auto prefetch = [&](int64_t hb) {
+        // Issue all wide (uint2) global loads first, then the scalar scale
+        // bytes: the wide loads are independent and pipeline better when
+        // back-to-back, and the scale bytes then land in the same L1 lines.
         if (a_valid) {
             const uint8_t* cp = a_c_ptr + (size_t) hb * a_c_step;
             const uint8_t* sp = a_s_ptr + (size_t) hb * a_s_step;
             ap0 = *reinterpret_cast<const uint2*>(cp);
-            as0 = sp[0];
-            if constexpr (Two) {
-                ap1 = *reinterpret_cast<const uint2*>(cp + 8);
-                as1 = sp[1];
-            }
+            if constexpr (Two) ap1 = *reinterpret_cast<const uint2*>(cp + 8);
             // Second sub-block (sl+2): +2 original groups from the first.
             const uint8_t* cp2 = cp + (Two ? 32u : 16u);
             const uint8_t* sp2 = sp + (Two ? 4u : 2u);
             ap2 = *reinterpret_cast<const uint2*>(cp2);
+            if constexpr (Two) ap3 = *reinterpret_cast<const uint2*>(cp2 + 8);
+            as0 = sp[0];
+            if constexpr (Two) as1 = sp[1];
             as2 = sp2[0];
-            if constexpr (Two) {
-                ap3 = *reinterpret_cast<const uint2*>(cp2 + 8);
-                as3 = sp2[1];
-            }
+            if constexpr (Two) as3 = sp2[1];
         }
         if (w_valid) {
             GBytePtr wb = w_row_ptr + hb * 36;
-            ws0 = wb[sl];
             const uint2 g2 = *reinterpret_cast<const uint2*>(wb + 4 + sl * 8);
             ww0 = g2.x;
             ww1 = g2.y;
-            ws1 = wb[sl + 2];
             const uint2 u2 = *reinterpret_cast<const uint2*>(wb + 4 + (sl + 2) * 8);
             ww2 = u2.x;
             ww3 = u2.y;
+            ws0 = wb[sl];
+            ws1 = wb[sl + 2];
         }
     };
 
@@ -4015,14 +4014,13 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 const v8f16 a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
                 const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
                 const v8f16 bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0  + l_row][k_off]);
-                const v8f16 bg1 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 16 + l_row][k_off]);
                 acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg0, acc_g[0][0]);
                 acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg0, acc_g[1][0]);
-                // Issue the up-fragment LDS loads after the first gate WMMA pair
-                // (mirroring the down path's b2/b3 preload): the bg1 WMMA pair
-                // then hides their latency, instead of exposing it before any
-                // up WMMA issues. bg0 is dead after its pair, so the live set
-                // during bg1 is a0/a1 + bg1 + bu pair (no extra B pair).
+                // Defer the remaining gate and up fragments until after the
+                // first gate WMMA pair: their LDS latency is then hidden by
+                // the in-flight pair, and bg0 is dead, so the peak live set
+                // is a0/a1 + bg1 + bu pair instead of all four B fragments.
+                const v8f16 bg1 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 16 + l_row][k_off]);
                 const v8f16 bu0 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 0  + l_row][k_off]);
                 const v8f16 bu1 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 16 + l_row][k_off]);
                 acc_g[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg1, acc_g[0][1]);
@@ -4111,14 +4109,14 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 const int k_off = ((ks_i * 2 + l_half) ^ r_swz) * 8;
                 const v8f16 a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
                 const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
-                // Preload the first two B fragments so their LDS latency is hidden
-                // behind the first WMMA pair; load the remaining pair only after
-                // those WMMA ops issue, keeping at most three B fragments live
-                // instead of all four (bounds VGPR pressure vs. full preload).
+                // Preload only b0, then defer b1/b2/b3 until after the first
+                // WMMA pair: b0 is dead after its pair, so the peak live set
+                // is a0/a1 + three B fragments instead of all four, and the
+                // b2/b3 latency is hidden by the b1 WMMA pair.
                 const v8f16 b0 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 0  + l_row][k_off]);
-                const v8f16 b1 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 16 + l_row][k_off]);
                 acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, acc[0][0]);
                 acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][0]);
+                const v8f16 b1 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 16 + l_row][k_off]);
                 const v8f16 b2 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 32 + l_row][k_off]);
                 const v8f16 b3 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 48 + l_row][k_off]);
                 acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b1, acc[0][1]);
