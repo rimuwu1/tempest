@@ -1037,6 +1037,8 @@ let runtimeListenerRegistered = false;
 let downloadListenerRegistered = false;
 let autoRuntimeBusy = false;
 const downloadUIs = new Map(); // id -> Set<{ fill, status, downloadBtn, cancelBtn }>
+let catalogHfRepos = null; // Map<id, hf_repo> from core_catalog_list (ModelFit has no hf_repo)
+let catalogHfReposPromise = null;
 
 async function loadCoreProbe() {
   try {
@@ -1224,8 +1226,28 @@ function registerRuntimeProgressListener() {
   if (unlisten && typeof unlisten.then === "function") unlisten.catch(() => {});
 }
 
+async function loadCatalogHfRepos() {
+  if (catalogHfRepos) return catalogHfRepos;
+  if (catalogHfReposPromise) return catalogHfReposPromise;
+  catalogHfReposPromise = (async () => {
+    try {
+      const cat = await invoke("core_catalog_list");
+      const map = new Map();
+      (cat?.models || []).forEach(m => {
+        if (m?.id && typeof m.hf_repo === "string" && m.hf_repo.trim()) map.set(m.id, m.hf_repo.trim());
+      });
+      catalogHfRepos = map;
+      return map;
+    } catch {
+      catalogHfReposPromise = null;
+      return new Map();
+    }
+  })();
+  return catalogHfReposPromise;
+}
+
 /* Shared catalog renderer (Onboarding + Models tab) */
-function renderCatalogRows(container, fits) {
+function renderCatalogRows(container, fits, hfReposById) {
   if (!container) return;
   container.replaceChildren();
   if (!fits || !fits.length) {
@@ -1260,7 +1282,27 @@ function renderCatalogRows(container, fits) {
     const status = el("span", "", "catalog-status mono");
     dlBtn.addEventListener("click", () => startDownload(fit.id, { fill, status, downloadBtn: dlBtn, cancelBtn }));
     cancelBtn.addEventListener("click", () => cancelDownload(fit.id));
-    actions.append(dlBtn, cancelBtn, bar, status);
+    let hfRepo = "";
+    if (typeof fit.hf_repo === "string" && fit.hf_repo.trim()) hfRepo = fit.hf_repo.trim();
+    else if (hfReposById instanceof Map) hfRepo = hfReposById.get(fit.id) || "";
+    else if (hfReposById && typeof hfReposById === "object") hfRepo = hfReposById[fit.id] || "";
+    let hfBtn = null;
+    if (hfRepo) {
+      hfBtn = el("button", "HF \u2197", "hf-link");
+      hfBtn.type = "button";
+      hfBtn.title = `https://huggingface.co/${hfRepo}`;
+      hfBtn.setAttribute("aria-label", `Open ${fit.name || fit.id} on Hugging Face`);
+      hfBtn.addEventListener("click", async () => {
+        try {
+          await invoke("open_external_url", { url: `https://huggingface.co/${hfRepo}` });
+        } catch (err) {
+          status.textContent = `Open Hugging Face failed: ${err}`;
+        }
+      });
+    }
+    actions.append(dlBtn);
+    if (hfBtn) actions.append(hfBtn);
+    actions.append(cancelBtn, bar, status);
     row.append(actions);
     container.append(row);
     if (!fit.installed) {
@@ -1304,8 +1346,10 @@ async function refreshCatalogViews() {
     try { probe = await loadCoreProbe(); } catch (err) { probe = null; }
   }
   const fits = probe?.recommendations || [];
-  renderCatalogRows($("catalog-list"), fits);
-  renderCatalogRows($("onboarding-catalog"), fits);
+  let hfReposById = null;
+  try { hfReposById = await loadCatalogHfRepos(); } catch { hfReposById = null; }
+  renderCatalogRows($("catalog-list"), fits, hfReposById);
+  renderCatalogRows($("onboarding-catalog"), fits, hfReposById);
   renderRegisteredRows($("registered-list"), probe?.registered_models || []);
 }
 async function startDownload(id, ui) {
