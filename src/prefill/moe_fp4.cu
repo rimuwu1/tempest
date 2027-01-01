@@ -4011,16 +4011,16 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
 #pragma unroll
             for (int ks_i = 0; ks_i < 4; ++ks_i) {
                 const int k_off = ((ks_i * 2 + l_half) ^ r_swz) * 8;
+                // Defer a1 (and bg1) until after the first WMMA: the first
+                // WMMA waits only on a0/bg0, and the a1/bg1 LDS latency is
+                // hidden by it. Peak live set stays at four fragments
+                // (a0/a1 + bg0/bg1), no higher than the up phase below.
                 const v8f16 a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
-                const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
                 const v8f16 bg0 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 0  + l_row][k_off]);
                 acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg0, acc_g[0][0]);
-                acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg0, acc_g[1][0]);
-                // Defer the remaining gate and up fragments until after the
-                // first gate WMMA pair: their LDS latency is then hidden by
-                // the in-flight pair, and bg0 is dead, so the peak live set
-                // is a0/a1 + bg1 + bu pair instead of all four B fragments.
+                const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
                 const v8f16 bg1 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 16 + l_row][k_off]);
+                acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg0, acc_g[1][0]);
                 acc_g[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg1, acc_g[0][1]);
                 acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg1, acc_g[1][1]);
                 // Defer the up fragments until after the gate pair: their LDS
@@ -4110,16 +4110,16 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
 #pragma unroll
             for (int ks_i = 0; ks_i < 4; ++ks_i) {
                 const int k_off = ((ks_i * 2 + l_half) ^ r_swz) * 8;
+                // Defer a1 (and b1) until after the first WMMA: the first
+                // WMMA waits only on a0/b0, and the a1/b1 LDS latency is
+                // hidden by it. Peak live set stays at four fragments
+                // (a0/a1 + b0/b1), no higher than the b2/b3 phase below.
                 const v8f16 a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0  + l_row][k_off]);
-                const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
-                // Preload only b0, then defer b1/b2/b3 until after the first
-                // WMMA pair: b0 is dead after its pair, so the peak live set
-                // is a0/a1 + three B fragments instead of all four, and the
-                // b2/b3 latency is hidden by the b1 WMMA pair.
                 const v8f16 b0 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 0  + l_row][k_off]);
                 acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, acc[0][0]);
-                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][0]);
+                const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
                 const v8f16 b1 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 16 + l_row][k_off]);
+                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][0]);
                 acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b1, acc[0][1]);
                 acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, acc[1][1]);
                 // Defer b2/b3 until after the b1 pair: their LDS latency is
