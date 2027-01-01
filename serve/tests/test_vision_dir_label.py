@@ -139,8 +139,14 @@ class Label(unittest.TestCase):
 class Gating(unittest.TestCase):
     """The dir is labeled Low only when the encoder image is Low; an ordinary encoder keeps tempfile's private dir."""
 
+    @staticmethod
+    def _copyable_exe():
+        """An image that can be copied: the Store python's `sys.executable` is a stub no file call may read."""
+        src = Path(sys.base_prefix) / "python.exe"
+        return src if src.is_file() and src.stat().st_size else Path(os.environ["WINDIR"]) / "System32" / "cmd.exe"
+
     def _labeled_copy(self, tmp, level):
-        src = Path(sys.executable)
+        src = self._copyable_exe()
         dst = tmp / f"{src.stem}-{level}.exe"
         shutil.copy2(src, dst)
         if not _set_label(dst, level):
@@ -151,7 +157,7 @@ class Gating(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
             medium = tmp / "plain.exe"
-            shutil.copy2(sys.executable, medium)
+            shutil.copy2(self._copyable_exe(), medium)
             self.assertFalse(vision._runs_low(medium))        # no mandatory label: not Low
             self.assertFalse(vision._runs_low(None))
             self.assertFalse(vision._runs_low(tmp / "missing.exe"))
@@ -163,7 +169,7 @@ class Gating(unittest.TestCase):
     def test_vision_dir_keeps_an_ordinary_encoder_unlabeled(self):
         with tempfile.TemporaryDirectory() as d:
             medium = Path(d) / "plain.exe"
-            shutil.copy2(sys.executable, medium)
+            shutil.copy2(self._copyable_exe(), medium)
             normal = vision._vision_dir(medium)
             try:
                 self.assertNotIn(LOW_LABEL, _sddl(normal))    # an ordinary encoder: no Low write opened to the box
