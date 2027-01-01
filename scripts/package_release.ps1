@@ -77,6 +77,27 @@ Copy-Item -Force (Join-Path $RepoRoot "requirements.txt") (Join-Path $stageDir "
 $serveSizeMb = ((Get-ChildItem $serveDst -Recurse -File | Measure-Object Length -Sum).Sum) / 1MB
 Write-Host ("Bundled serve\ ({0:N2} MiB) + tools\{{tokenizer,model_file,config_v1_to_v2}}.py + requirements.txt" -f $serveSizeMb)
 
+# Bundle docs\ markdown for the Salty console assistant (/api/docs/search and
+# /api/docs/read read ROOT/docs beside serve/). Mirrors serve/docs_api.py SKIP:
+# only the top-level community/, img/ and assets/ directories are web-only;
+# nested directories with those names and top-level *.md files are kept.
+$docsSrc = Join-Path $RepoRoot "docs"
+if (-not (Test-Path $docsSrc)) { throw "Missing required directory: $docsSrc" }
+$docsDst = Join-Path $stageDir "docs"
+$docsSkip = @("community", "img", "assets")
+$docsFiles = Get-ChildItem $docsSrc -Recurse -File -Filter "*.md" | Where-Object {
+  $relParts = $_.FullName.Substring($docsSrc.Length).TrimStart('\', '/') -split '\\|/'
+  -not ($relParts.Count -gt 1 -and $docsSkip -contains $relParts[0])
+}
+foreach ($f in $docsFiles) {
+  $rel = $f.FullName.Substring($docsSrc.Length).TrimStart('\', '/')
+  $dst = Join-Path $docsDst $rel
+  $dstDir = Split-Path -Parent $dst
+  if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Force -Path $dstDir | Out-Null }
+  Copy-Item -Force $f.FullName $dst
+}
+Write-Host ("Bundled docs\ ({0} markdown file(s)) for /api/docs/*" -f $docsFiles.Count)
+
 # Bundle required ROCm/HIP runtime DLLs alongside bin\tempest.exe
 $rocmBinDirs = @(
   (Join-Path $RocmRoot "Lib\site-packages\_rocm_sdk_core\bin"),
