@@ -453,6 +453,7 @@ pub fn migrate_legacy_settings(
             "start_with_windows": legacy.start_with_windows,
             "attach_model_to_app": legacy.attach_model_to_app,
             "topbar_collapsed": legacy.topbar_collapsed,
+            "model_dirs": legacy.model_dirs,
         });
         let text = serde_json::to_string_pretty(&ui)
             .map_err(|e| format!("Failed to serialize ui_state: {e}"))?;

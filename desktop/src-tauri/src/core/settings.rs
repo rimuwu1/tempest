@@ -222,11 +222,23 @@ impl TempestSettings {
     }
 }
 
+/// Base config directory. On Windows, honour `$APPDATA` first: `dirs::config_dir()`
+/// resolves via `SHGetKnownFolderPath` and ignores the env var, which would make
+/// the legacy-settings migration untestable in an isolated `APPDATA` sandbox.
+/// In production `$APPDATA` is set by Windows to the same Roaming folder.
+pub fn config_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub fn settings_file() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("tempest")
-        .join("settings.json")
+    config_base_dir().join("tempest").join("settings.json")
 }
 
 /// Legacy v0.1.x settings location (`%APPDATA%\tempest\settings.json` on Windows),
@@ -236,10 +248,7 @@ pub fn legacy_settings_file() -> PathBuf {
 }
 
 pub fn tempest_log_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("tempest")
-        .join("logs")
+    config_base_dir().join("tempest").join("logs")
 }
 
 pub fn load_settings() -> TempestSettings {

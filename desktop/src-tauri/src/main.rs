@@ -767,7 +767,7 @@ async fn core_runtime_status() -> Result<core::runtime::RuntimeStatus, String> {
     .map_err(|e| format!("core_runtime_status task failed: {e}"))?
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn core_runtime_install(
     app: tauri::AppHandle,
     arch: Option<String>,
@@ -873,7 +873,7 @@ async fn core_paseo_status() -> Result<core::paseo::PaseoProbe, String> {
         .map_err(|e| format!("core_paseo_status task failed: {e}"))?)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn core_paseo_install(dry_run: bool) -> Result<core::paseo::PaseoInstallResult, String> {
     core::paseo::install_paseo(&core_home(), dry_run, None, None).await
 }
