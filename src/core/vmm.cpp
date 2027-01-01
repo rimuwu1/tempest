@@ -6,9 +6,11 @@
 
 #if defined(BASALT_BACKEND_HIP)
 
+#include "basalt/gpu/hip_policy.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 
@@ -74,12 +76,28 @@ hipMemAllocationProp device_prop(int dev) {
 
 }  // namespace
 
+// gpu::hip_vmm_allowed on this process's runtime, decided (and said) once. Windows stays flat: WDDM HIP drivers
+// can report VMM support while failing or stalling on virtual address reservation/mapping during KV growth.
+bool vmm_allowed() {
+    static const bool allowed = [] {
+        int version = 0;
+        if (hipRuntimeGetVersion(&version) != hipSuccess) {
+            (void) hipGetLastError();
+            version = 0;
+        }
+        const bool ok = basalt::gpu::hip_vmm_allowed(basalt::platform::is_windows(), std::getenv("BASALT_DISABLE_VMM"), version);
+        if (!ok && !basalt::platform::is_windows() && (std::getenv("BASALT_DISABLE_VMM") == nullptr ||
+                                                       std::getenv("BASALT_DISABLE_VMM")[0] == '\0'))
+            basalt::log::warn("basalt memory", "HIP runtime %d.%d: virtual memory is off, a GPU write to a new mapping can fault "
+                              "before HIP 7.14 (ROCm 10); flat allocations instead (BASALT_DISABLE_VMM=0 uses it anyway)",
+                              version / 10000000, version / 100000 % 100);
+        return ok;
+    }();
+    return allowed;
+}
+
 bool supported() {
-    if (basalt::platform::is_windows()) {
-        // WDDM HIP drivers can report VMM support while failing or stalling on virtual address
-        // reservation/mapping during KV growth; route callers to flat hipMalloc allocations on Windows.
-        return false;
-    }
+    if (!vmm_allowed()) return false;
     int sup = 0;
     if (hipDeviceGetAttribute(&sup, hipDeviceAttributeVirtualMemoryManagementSupported, current_device()) != hipSuccess) {
         (void) hipGetLastError();
@@ -109,9 +127,7 @@ bool cow_supported() {
 }
 
 uint64_t granularity() {
-    if (basalt::platform::is_windows()) {
-        return 0;
-    }
+    if (!vmm_allowed()) return 0;
     return cow_granularity();
 }
 
