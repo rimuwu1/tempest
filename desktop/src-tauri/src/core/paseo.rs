@@ -197,7 +197,7 @@ pub fn paseo_web_reachable(port: u16) -> bool {
 }
 
 #[cfg(windows)]
-fn kill_paseo_tree(pid: u32) {
+pub fn kill_paseo_tree(pid: u32) {
     let _ = win_proc::hidden_cmd("taskkill")
         .args(["/PID", &pid.to_string(), "/T"])
         .output();
@@ -215,7 +215,7 @@ fn kill_paseo_tree(pid: u32) {
 }
 
 #[cfg(not(windows))]
-fn kill_paseo_tree(pid: u32) {
+pub fn kill_paseo_tree(pid: u32) {
     let _ = win_proc::hidden_cmd("kill")
         .args(["-TERM", &pid.to_string()])
         .output();
@@ -316,8 +316,9 @@ fn has_system_npm() -> bool {
 }
 
 /// Isolated `tools/paseo` binary first, then any `paseo` on `PATH`.
-/// Returns `(path, isolated)`.
-fn locate_paseo_binary(home: &TempestHome) -> (Option<PathBuf>, bool) {
+/// Returns `(path, isolated)`. Public so the GUI `paseo_mgr` path can reuse
+/// the same isolated-first resolution instead of PATH-only detection.
+pub fn locate_paseo_binary(home: &TempestHome) -> (Option<PathBuf>, bool) {
     if let Some(p) = locate_isolated_paseo(home) {
         return (Some(p), true);
     }

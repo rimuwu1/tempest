@@ -403,6 +403,7 @@ fn save_settings(
             return Err("Invalid proxy port '0' (expected 1..=65535)".into());
         }
     }
+    let sync_model_dirs = model_dirs.is_some();
     let mut s = state.settings.lock().unwrap();
     if let Some(t) = theme {
         s.theme = if t == "light" {
@@ -435,6 +436,23 @@ fn save_settings(
         s.proxy_port = p;
     }
     settings::save_settings(&s)?;
+    if sync_model_dirs {
+        // Keep <TEMPEST_HOME>\\ui_state.json in sync (preserves other keys);
+        // without this, model_dirs diverge between settings.json and the
+        // ui_state that catalog::model_dirs_from_ui_state reads.
+        core::config::update_ui_state_model_dirs(&core_home(), &s.model_dirs)?;
+    }
+    if let Some(p) = proxy_port {
+        // Best-effort: keep config.json `port` in sync with proxy_port.
+        let home = core_home();
+        if let Ok(mut cfg) = core::config::load_config(&home) {
+            if cfg.port != p {
+                if core::config::set_value(&mut cfg, "port", &p.to_string()).is_ok() {
+                    let _ = core::config::save_config(&home, &cfg);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -610,6 +628,18 @@ async fn core_config_set(key: String, value: String) -> Result<serde_json::Value
         let mut cfg = core::config::load_config(&home)?;
         let _ = core::config::set_value(&mut cfg, &key, &value)?;
         core::config::save_config(&home, &cfg)?;
+        if key.trim() == "port" {
+            // Best-effort: keep settings.json proxy_port in sync with
+            // config.json `port` (the daemon proxy reads one, tempest-ctl
+            // the other). model_defaults in settings.json are untouched.
+            if let Ok(port) = value.trim().parse::<u16>() {
+                let mut s = settings::load_settings();
+                if s.proxy_port != port {
+                    s.proxy_port = port;
+                    let _ = settings::save_settings(&s);
+                }
+            }
+        }
         serde_json::to_value(&cfg).map_err(|e| format!("serialize config: {e}"))
     })
     .await
@@ -767,22 +797,10 @@ fn dedupe_model_dirs(existing: &[String], new_dir: &str) -> Vec<String> {
 }
 
 /// Persists `model_dirs` into `<TEMPEST_HOME>\\ui_state.json` (preserving other keys).
+/// Delegates to `core::config::update_ui_state_model_dirs` so the GUI and
+/// lib-level tests exercise the same code path.
 fn update_ui_state_model_dirs(home: &core::home::TempestHome, dirs: &[String]) -> Result<(), String> {
-    let path = home.ui_state_file();
-    let mut val: serde_json::Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if !val.is_object() {
-        val = serde_json::json!({});
-    }
-    val["model_dirs"] = serde_json::to_value(dirs).map_err(|e| format!("serialize model_dirs: {e}"))?;
-    home.ensure_layout()?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&val).map_err(|e| format!("serialize ui_state: {e}"))?)
-        .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("Failed to commit {}: {e}", path.display()))?;
-    Ok(())
+    core::config::update_ui_state_model_dirs(home, dirs)
 }
 
 #[tauri::command]

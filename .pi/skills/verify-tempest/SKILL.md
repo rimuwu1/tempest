@@ -196,12 +196,68 @@ registrations, `listen()` vs `.emit()`, and `$("id")` vs `id="..."` in
 mismatches; exit 1 lists each `CASING/ARG`, `MISSING-ARG`, `EVENT-…`, or
 `DOM-ID-MISSING` problem. See `features/ui-ipc-contract.md`.
 
+### GUI-path checks (do not rely on `tempest-ctl` alone)
+
+`tempest-ctl` exercises `core::daemon_ctl` / `core::paseo`, but the GUI uses
+different code paths: `core::daemon::DaemonHandle` (`main.rs` `wake_model` /
+`unload_model`) and `paseo_mgr` (Agents tab `get_paseo_status` /
+`start_paseo` / `stop_paseo`). Verify those directly with the `#[ignore]`
+live tests — they need a GPU and a real install, so they are manual, never
+CI, and must never run against the real `%LOCALAPPDATA%\Tempest`:
+
+```powershell
+# Paseo (Agents tab): isolated tools\paseo + tools\node only, bare PATH.
+# Install into a disposable home first: tempest-ctl --home <home> paseo install
+$env:TEMPEST_LIVE_PASEO_HOME = '<disposable home>'
+cargo test --lib gui_paseo_mgr_live_isolated -- --ignored --nocapture
+
+# Daemon (Wake): DaemonHandle::ensure_ready -> chat -> unload_now -> re-wake.
+$env:TEMPEST_LIVE_MODEL = '<path to .basalt pack>'
+$env:TEMPEST_LIVE_RUNTIME_DIR = '<dir containing bin\tempest.exe>'
+cargo test --lib gui_daemon_live -- --ignored --nocapture
+```
+
+- `paseo_mgr::tests::gui_paseo_mgr_live_isolated` sets `TEMPEST_HOME` +
+  `PASEO_PORT` (free port) and a bare OS `PATH`, then checks
+  `probe_status()` (installed, not running) -> `start_paseo()` -> HTTP 200
+  on `web_url` -> `stop_paseo()` -> `probe_status()` (`running: false`).
+  It only passes because `paseo_mgr` resolves `<TEMPEST_HOME>\tools\paseo`
+  via `core::paseo::locate_paseo_binary` and prepends
+  `<TEMPEST_HOME>\tools\node` to child `PATH` (`build_paseo_child_path`).
+  Without `TEMPEST_LIVE_PASEO_HOME` (fallback: `TEMPEST_HOME`) it fails
+  with an actionable message.
+- `core::daemon::tests::gui_daemon_live` uses a fresh home with spaces in
+  its path, copies the runtime from `TEMPEST_LIVE_RUNTIME_DIR` into
+  `<home>\runtime`, writes `rocm_mode: "isolated"` in `config.json`, and
+  poisons the env (`ROCM_PATH`, `HIP_PATH`, `HIP_PATH_70`,
+  `HSA_OVERRIDE_GFX_VERSION=99.9.9`, `MIOPEN_FIND_MODE=POISON`,
+  `HIP_VISIBLE_DEVICES=99`, `PYTHONPATH`, `PYTHONHOME`) with a fake
+  `TheRock\bin` (corrupt `amdhip64_7.dll`) + poison `sitecustomize.py` at
+  the front of `PATH`. It builds a `LaunchRecipe` (`ctx=32768`,
+  `kv=nvfp4`, `spec=8`, `vision=off`, free port e.g. 11457), wakes via
+  `ensure_ready()`, asserts the isolated `runtime\bin\tempest.exe` is
+  running and `17 * 23` answers `391`, unloads with
+  `unload_now("test unload")` (port closed, 0 `tempest.exe` from the test
+  home), re-wakes with `set_attach_model_to_app(true)`, then tears down
+  and asserts 0 lingering processes. Env vars are restored and the home
+  is removed by a Drop guard. Without `TEMPEST_LIVE_MODEL` /
+  `TEMPEST_LIVE_RUNTIME_DIR` it fails with an actionable message.
+- Settings/config/`ui_state` restart round-trip is **not** ignored:
+  `core::config::tests::settings_config_ui_state_restart_roundtrip_no_clobber`
+  runs in plain `cargo test --lib` against explicit paths and proves
+  editing `config.json`, `settings.json`, or `ui_state.json` never clobbers
+  the other two (including `model_defaults` surviving a `config` edit and
+  `ui_state` key preservation on `model_dirs` updates). See
+  `features/daemon-wake-and-logs.md` and `features/paseo-onboarding.md`.
+
 ### Static gates
 
 ```powershell
 python scripts\ci_guards.py
 node --check desktop\ui\app.js
 cargo test --lib --manifest-path desktop\src-tauri\Cargo.toml
+cargo test --bins --manifest-path desktop\src-tauri\Cargo.toml
+cargo check --release --bins --manifest-path desktop\src-tauri\Cargo.toml
 ```
 
 `scripts/ci_guards.py` runs 8 checks (personal paths, reqwest singletons,

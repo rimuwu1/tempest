@@ -252,8 +252,13 @@ pub fn tempest_log_dir() -> PathBuf {
 }
 
 pub fn load_settings() -> TempestSettings {
-    let path = settings_file();
-    if let Ok(raw) = std::fs::read_to_string(&path) {
+    load_settings_from(&settings_file())
+}
+
+/// Loads settings from an explicit path (defaults when missing/corrupt).
+/// Lets tests run against an isolated `APPDATA` without touching env vars.
+pub fn load_settings_from(path: &std::path::Path) -> TempestSettings {
+    if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(s) = serde_json::from_str::<TempestSettings>(&raw) {
             return s;
         }
@@ -262,7 +267,13 @@ pub fn load_settings() -> TempestSettings {
 }
 
 pub fn save_settings(settings: &TempestSettings) -> Result<(), String> {
-    let path = settings_file();
+    save_settings_to(&settings_file(), settings)
+}
+
+/// Writes settings atomically (temp file + rename) to an explicit path,
+/// so a crash mid-write never leaves a truncated `settings.json` behind.
+/// Touches only this one file — never `config.json` or `ui_state.json`.
+pub fn save_settings_to(path: &std::path::Path, settings: &TempestSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             format!(
@@ -273,8 +284,11 @@ pub fn save_settings(settings: &TempestSettings) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    std::fs::write(&path, json)
-        .map_err(|e| format!("Failed to write settings file {}: {e}", path.display()))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)
+        .map_err(|e| format!("Failed to write temp settings file {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| format!("Failed to commit settings file {}: {e}", path.display()))?;
     Ok(())
 }
 

@@ -85,6 +85,32 @@ Unit-level backup: `cargo test --lib core::paseo::tests` (node-major parsing,
 the strategy decision tree, state roundtrip / stale-PID handling, the
 `start` idempotency guard, `stop` no-op, and portable-Node `PATH` prepend).
 
+## GUI path: `paseo_mgr` (Agents tab) — `gui_paseo_mgr_live_isolated`
+
+The Agents tab does **not** use `core::paseo` / `tempest-ctl`; it calls
+`paseo_mgr::probe_status()` / `start_paseo()` / `stop_paseo()` from
+`main.rs`. Verify that path with the `#[ignore]` test
+`paseo_mgr::tests::gui_paseo_mgr_live_isolated` (manual; install into a
+disposable home first, then):
+
+```powershell
+<ctl> --home <home> paseo install
+$env:TEMPEST_LIVE_PASEO_HOME = '<home>'
+cargo test --lib gui_paseo_mgr_live_isolated -- --ignored --nocapture
+```
+
+It sets `TEMPEST_HOME` + `PASEO_PORT` (free port) and a bare OS `PATH`
+(no Node/npm/paseo), then checks `probe_status()` (installed, not
+running) -> `start_paseo()` -> HTTP 200 on `web_url` -> `stop_paseo()` ->
+`probe_status()` (`running: false`). This only passes because
+`paseo_mgr` now delegates to `core::paseo::locate_paseo_binary` /
+`build_paseo_child_path` (isolated `tools\paseo` first, `tools\node`
+prepended to child `PATH`) instead of PATH-only `detect_paseo_binary` /
+hardcoded `cmd /C paseo daemon stop`. Without `TEMPEST_LIVE_PASEO_HOME`
+(fallback: `TEMPEST_HOME`) it fails with an actionable message. The
+non-ignored `isolated_binary_resolution_prepends_portable_node_path`
+unit test covers the resolution/prepend logic in `cargo test --lib`.
+
 ## Gotchas
 
 - If `paseo install` reports `strategy: "use_system_npm"`, your `PATH` was
@@ -100,4 +126,5 @@ the strategy decision tree, state roundtrip / stale-PID handling, the
 - `paseo install` only installs; it never starts a server. A Paseo
   process/port appears only after `paseo start` (the UI's `start_paseo`
   in `main.rs` / `paseo_mgr` is a separate, in-process path — do not
-  confuse its `PaseoStatus` with `core::paseo`'s `PaseoProbe`).
+  confuse its `PaseoStatus` with `core::paseo`'s `PaseoProbe`). Prove the
+  GUI path with `gui_paseo_mgr_live_isolated`, not only `paseo start`.

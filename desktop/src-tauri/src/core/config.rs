@@ -367,6 +367,27 @@ pub fn set_value(cfg: &mut TempestConfig, key: &str, raw: &str) -> Result<Value,
     get_value(cfg, Some(k))
 }
 
+/// Persists `model_dirs` into `<TEMPEST_HOME>\\ui_state.json`, preserving
+/// every other key already present (theme, close_action, ...). Touches only
+/// `ui_state.json` — never `config.json` or `settings.json`.
+pub fn update_ui_state_model_dirs(home: &TempestHome, dirs: &[String]) -> Result<(), String> {
+    let path = home.ui_state_file();
+    let mut val: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    if !val.is_object() {
+        val = json!({});
+    }
+    val["model_dirs"] = serde_json::to_value(dirs).map_err(|e| format!("serialize model_dirs: {e}"))?;
+    home.ensure_layout()?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&val).map_err(|e| format!("serialize ui_state: {e}"))?)
+        .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Failed to commit {}: {e}", path.display()))?;
+    Ok(())
+}
+
 /// Marker written after a successful legacy migration so it never re-runs
 /// (and never clobbers later user edits).
 pub fn legacy_migration_marker(home: &TempestHome) -> PathBuf {
@@ -712,5 +733,98 @@ mod tests {
         let cfg = load_config(&home).unwrap();
         assert!(cfg.port >= 1);
         let _ = std::fs::remove_dir_all(home.root());
+    }
+
+    #[test]
+    fn settings_config_ui_state_restart_roundtrip_no_clobber() {
+        // Simulates write -> fresh reload from disk across all three files
+        // in an isolated home (explicit paths only, no env vars touched):
+        // editing one file must never clobber another.
+        let tmp = std::env::temp_dir().join(format!(
+            "tempest_roundtrip_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = TempestHome::from_override(Some(&tmp));
+        home.ensure_layout().unwrap();
+        // Disable legacy migration so load_config cannot seed files from
+        // the real %APPDATA% legacy settings.json mid-test.
+        std::fs::write(legacy_migration_marker(&home), "{}").unwrap();
+        let settings_path = tmp.join("appdata").join("tempest").join("settings.json");
+
+        // Initial writes: distinct sentinel values in each file.
+        let mut settings = TempestSettings::default();
+        settings.proxy_port = 11500;
+        settings.model_dirs = vec![r"D:\Models A".into()];
+        settings.model_defaults.insert(
+            "qwen4-35b-a3b".into(),
+            settings::ModelDefaults {
+                ctx: "128K".into(),
+                kv: "q4_0".into(),
+                budget: "8".into(),
+                vision: "cpu".into(),
+                spec: 16,
+                pass_budget: true,
+                env: std::collections::BTreeMap::from([("BASALT_KRATER_MOE".into(), "1".into())]),
+                extra_args: vec!["--live".into()],
+            },
+        );
+        settings::save_settings_to(&settings_path, &settings).unwrap();
+        let mut cfg = TempestConfig::default();
+        cfg.port = 11434;
+        cfg.kv = "nvfp4".into();
+        save_config(&home, &cfg).unwrap();
+        std::fs::write(
+            home.ui_state_file(),
+            serde_json::to_string_pretty(&json!({
+                "theme": "light",
+                "close_action": "minimize",
+                "idle_timeout_mins": 15,
+                "model_dirs": [r"D:\Models A"],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. core_config_set equivalent: change only config.kv, reload all.
+        let mut cfg = load_config(&home).unwrap();
+        set_value(&mut cfg, "kv", "int8").unwrap();
+        save_config(&home, &cfg).unwrap();
+        assert_eq!(load_config(&home).unwrap().kv, "int8");
+        assert_eq!(load_config(&home).unwrap().port, 11434);
+        let s = settings::load_settings_from(&settings_path);
+        assert_eq!(s.proxy_port, 11500, "config edit clobbered settings proxy_port");
+        assert_eq!(s.defaults_for("qwen4-35b-a3b", 8).kv, "q4_0", "config edit clobbered model_defaults");
+        assert_eq!(s.defaults_for("qwen4-35b-a3b", 8).extra_args, vec!["--live".to_string()]);
+        let ui: Value = serde_json::from_str(&std::fs::read_to_string(home.ui_state_file()).unwrap()).unwrap();
+        assert_eq!(ui["theme"], json!("light"), "config edit clobbered ui_state");
+
+        // 2. save_settings equivalent: change only theme, reload all.
+        let mut s = settings::load_settings_from(&settings_path);
+        s.theme = settings::ThemeMode::Dark;
+        settings::save_settings_to(&settings_path, &s).unwrap();
+        let reloaded = settings::load_settings_from(&settings_path);
+        assert_eq!(reloaded.theme, settings::ThemeMode::Dark);
+        assert_eq!(reloaded.proxy_port, 11500);
+        assert_eq!(reloaded.defaults_for("qwen4-35b-a3b", 8).spec, 16, "settings edit clobbered model_defaults");
+        assert_eq!(load_config(&home).unwrap().kv, "int8", "settings edit clobbered config.json");
+        assert_eq!(load_config(&home).unwrap().port, 11434);
+        let ui: Value = serde_json::from_str(&std::fs::read_to_string(home.ui_state_file()).unwrap()).unwrap();
+        assert_eq!(ui["theme"], json!("light"), "settings edit clobbered ui_state");
+
+        // 3. ui_state model_dirs update: other keys + other files survive.
+        update_ui_state_model_dirs(&home, &[r"D:\Models A".into(), r"E:\Models B".into()]).unwrap();
+        let ui: Value = serde_json::from_str(&std::fs::read_to_string(home.ui_state_file()).unwrap()).unwrap();
+        assert_eq!(ui["theme"], json!("light"));
+        assert_eq!(ui["close_action"], json!("minimize"));
+        assert_eq!(ui["idle_timeout_mins"], json!(15));
+        assert_eq!(ui["model_dirs"], json!([r"D:\Models A", r"E:\Models B"]));
+        assert_eq!(settings::load_settings_from(&settings_path).proxy_port, 11500);
+        assert_eq!(load_config(&home).unwrap().kv, "int8");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

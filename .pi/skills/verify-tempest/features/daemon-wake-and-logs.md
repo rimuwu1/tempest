@@ -84,6 +84,36 @@ Double-Wake / close-mid-Wake are UI-level (`wake_model` / `unload_model` /
 the last-60-lines log tail). Copy `logs\daemon.{out,err}` into the evidence
 directory before `daemon stop` cleanup.
 
+## GUI path: `DaemonHandle` directly (`gui_daemon_live`)
+
+`daemon_ctl` (`tempest-ctl daemon start`) is **not** the GUI Wake path.
+The GUI calls `core::daemon::DaemonHandle::ensure_ready()` /
+`unload_now()` / `set_attach_model_to_app()` from `main.rs`, so verify
+that directly with the `#[ignore]` test
+`core::daemon::tests::gui_daemon_live` (manual, GPU required):
+
+```powershell
+$env:TEMPEST_LIVE_MODEL = '<path to .basalt pack>'
+$env:TEMPEST_LIVE_RUNTIME_DIR = '<dir containing bin\tempest.exe>'
+cargo test --lib gui_daemon_live -- --ignored --nocapture
+```
+
+It uses a fresh home with spaces in the path (Drop-guard cleanup),
+`rocm_mode: "isolated"` in `config.json`, and a `LaunchRecipe`
+(`ctx=32768`, `kv=nvfp4`, `spec=8`, `vision=off`, free port e.g. 11457).
+Under the poisoned env (fake `TheRock\bin` with corrupt `amdhip64_7.dll`,
+poison `sitecustomize.py`, `HSA_OVERRIDE_GFX_VERSION=99.9.9`, etc. at the
+front of `PATH`) it asserts: no `0xc0000135` crash, the isolated
+`runtime\bin\tempest.exe` is the one running, `17 * 23` -> `391` on the
+backend port directly (no proxy tasks are started), then
+`unload_now("test unload")` closes the port with 0 `tempest.exe` from the
+test home, re-wake with `attach_model_to_app = true` works, and teardown
+(unload + drop) leaves 0 lingering. Env vars are restored on exit.
+Without `TEMPEST_LIVE_MODEL` / `TEMPEST_LIVE_RUNTIME_DIR` it fails with
+an actionable message. The settings/config/`ui_state` restart round-trip
+(`core::config::tests::settings_config_ui_state_restart_roundtrip_no_clobber`)
+proves the three files do not clobber each other in plain `cargo test --lib`.
+
 ## Gotchas
 
 - The no-model and port-in-use checks must be **fast** (seconds, not the

@@ -1965,4 +1965,206 @@ mod tests {
             .unwrap()
             .starts_with("VRAM SPILL"));
     }
+
+    // Serializes env mutation (TEMPEST_HOME / poisoned vars / PATH) between
+    // ignored live tests in this binary.
+    static LIVE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct GuiDaemonLiveGuard {
+        home_root: std::path::PathBuf,
+        fake_rock: std::path::PathBuf,
+        fake_py: std::path::PathBuf,
+        saved_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl Drop for GuiDaemonLiveGuard {
+        fn drop(&mut self) {
+            for (key, val) in &self.saved_env {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.fake_rock);
+            let _ = std::fs::remove_dir_all(&self.fake_py);
+            let _ = std::fs::remove_dir_all(&self.home_root);
+        }
+    }
+
+    fn tempest_exe_paths_from_home(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let script = r#"Get-CimInstance Win32_Process -Filter "Name='tempest.exe'" -ErrorAction SilentlyContinue | ForEach-Object { $_.ExecutablePath }"#;
+        let out = crate::win_proc::hidden_cmd("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output();
+        let Ok(out) = out else { return Vec::new() };
+        let home_norm = home.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase().starts_with(&home_norm))
+            .collect()
+    }
+
+    async fn post_chat(port: u16, model_id: &str) -> Result<String, String> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": model_id,
+            "messages": [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}],
+            "max_tokens": 32,
+            "temperature": 0.0,
+            "reasoning_effort": "none"
+        })).map_err(|e| format!("serialize chat body: {e}"))?;
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(30),
+            TcpStream::connect(format!("127.0.0.1:{port}")),
+        ).await.map_err(|_| format!("connect to backend :{port} timed out"))?.map_err(|e| format!("connect to backend :{port}: {e}"))?;
+        let mut req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        req.extend_from_slice(&body);
+        stream.write_all(&req).await.map_err(|e| format!("write chat request: {e}"))?;
+        let mut resp = Vec::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(120), async {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => resp.extend_from_slice(&chunk[..n]),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        }).await.map_err(|_| "chat response timed out after 120s".to_string())?;
+        read_res.map_err(|e| format!("read chat response: {e}"))?;
+        Ok(String::from_utf8_lossy(&resp).into_owned())
+    }
+
+    /// Live GUI-path check for `DaemonHandle` (the Wake path `main.rs` uses),
+    /// NOT `tempest-ctl`/`daemon_ctl`. Drives `ensure_ready()` -> chat ->
+    /// `unload_now()` -> re-wake with `attach_model_to_app` -> tear down,
+    /// under a poisoned environment with a fake `TheRock\\bin` at the front
+    /// of `PATH`, using a fresh home with spaces in its path.
+    ///
+    /// Usage (Windows, GPU required):
+    /// `TEMPEST_LIVE_MODEL=<path to .basalt> TEMPEST_LIVE_RUNTIME_DIR=<dir containing bin\\tempest.exe> cargo test --lib gui_daemon_live -- --ignored --nocapture`
+    /// `TEMPEST_LIVE_RUNTIME_DIR` may point at an existing `<home>\\runtime`;
+    /// it is copied into the fresh test home. Never run against the real home.
+    #[ignore]
+    #[tokio::test]
+    async fn gui_daemon_live() {
+        if !cfg!(windows) {
+            panic!("gui_daemon_live requires Windows (poisoned ROCm/TheRock env + process enumeration)");
+        }
+        let _lock = LIVE_ENV_LOCK.lock().unwrap();
+        let model_path = std::env::var("TEMPEST_LIVE_MODEL")
+            .ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+            .unwrap_or_else(|| panic!("gui_daemon_live: set TEMPEST_LIVE_MODEL to a local .basalt pack (e.g. the qwen4-35b-a3b pack) before running with -- --ignored"));
+        let model_path = std::path::PathBuf::from(&model_path);
+        assert!(model_path.is_file(), "TEMPEST_LIVE_MODEL not found: {}", model_path.display());
+        assert!(matches!(model_path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("basalt") | Some("caldera")), "TEMPEST_LIVE_MODEL must be a .basalt/.caldera pack: {}", model_path.display());
+        // Runtime source: TEMPEST_LIVE_RUNTIME_DIR, else the pre-existing
+        // TEMPEST_HOME\\runtime (captured before we override TEMPEST_HOME).
+        let runtime_src = std::env::var("TEMPEST_LIVE_RUNTIME_DIR").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var("TEMPEST_HOME").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).map(|h| std::path::PathBuf::from(h).join("runtime")))
+            .unwrap_or_else(|| panic!("gui_daemon_live: set TEMPEST_LIVE_RUNTIME_DIR to a directory containing bin\\tempest.exe (e.g. an installed <home>\\runtime) before running with -- --ignored"));
+        assert!(runtime_src.join("bin").join("tempest.exe").is_file(), "no isolated runtime at {} (expected {}/bin/tempest.exe); install it first (tempest-ctl runtime install --with-python)", runtime_src.display(), runtime_src.display());
+        let uniq = format!("Tempest GUI Daemon Live {} {}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        let home_root = std::env::temp_dir().join(&uniq);
+        let fake_rock = std::env::temp_dir().join(format!("Tempest GUI Fake TheRock {}", std::process::id()));
+        let fake_py = std::env::temp_dir().join(format!("Tempest GUI Poison Py {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home_root);
+        let _ = std::fs::remove_dir_all(&fake_rock);
+        let _ = std::fs::remove_dir_all(&fake_py);
+        let home = crate::core::home::TempestHome::from_override(Some(&home_root));
+        home.ensure_layout().unwrap();
+        crate::core::runtime::copy_dir_recursive(&runtime_src, &home.runtime_dir()).unwrap_or_else(|e| panic!("copy runtime {} -> {}: {e}", runtime_src.display(), home.runtime_dir().display()));
+        // Also copy isolated embeddable Python when present (sibling tools\python or TEMPEST_LIVE_PYTHON_DIR).
+        let py_src = std::env::var("TEMPEST_LIVE_PYTHON_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| runtime_src.parent().map(|p| p.join("tools").join("python")));
+        if let Some(src) = py_src.filter(|p| p.join("python.exe").is_file()) {
+            crate::core::runtime::copy_dir_recursive(&src, &home.python_dir())
+                .unwrap_or_else(|e| panic!("copy python {} -> {}: {e}", src.display(), home.python_dir().display()));
+        }
+        let isolated_exe = home.runtime_dir().join("bin").join("tempest.exe");
+        assert!(isolated_exe.is_file(), "copied runtime missing {}", isolated_exe.display());
+        // config.json: isolated ROCm mode.
+        crate::core::config::save_config(&home, &crate::core::config::TempestConfig::default()).unwrap();
+        assert_eq!(crate::core::config::load_config(&home).unwrap().rocm_mode, "isolated");
+        assert_eq!(choose_backend_exe(&home, "isolated", "tempest.exe").unwrap(), isolated_exe.to_string_lossy().into_owned());
+        // Poisoned env + fake TheRock/bin at front of PATH (OS dirs kept).
+        std::fs::create_dir_all(&fake_rock).unwrap();
+        std::fs::create_dir_all(&fake_py).unwrap();
+        std::fs::write(fake_rock.join("amdhip64_7.dll"), b"CORRUPT-DLL-POISON").unwrap();
+        std::fs::write(fake_py.join("sitecustomize.py"), "raise RuntimeError('poisoned')\n").unwrap();
+        let mut saved_env = Vec::new();
+        for key in ["TEMPEST_HOME", "ROCM_PATH", "HIP_PATH", "HIP_PATH_70", "HSA_OVERRIDE_GFX_VERSION", "MIOPEN_FIND_MODE", "HIP_VISIBLE_DEVICES", "PYTHONPATH", "PYTHONHOME", "PATH"] {
+            saved_env.push((key, std::env::var_os(key)));
+        }
+        std::env::set_var("TEMPEST_HOME", &home_root);
+        std::env::set_var("ROCM_PATH", &fake_rock);
+        std::env::set_var("HIP_PATH", &fake_rock);
+        std::env::set_var("HIP_PATH_70", &fake_rock);
+        std::env::set_var("HSA_OVERRIDE_GFX_VERSION", "99.9.9");
+        std::env::set_var("MIOPEN_FIND_MODE", "POISON");
+        std::env::set_var("HIP_VISIBLE_DEVICES", "99");
+        std::env::set_var("PYTHONPATH", &fake_py);
+        std::env::set_var("PYTHONHOME", &fake_py);
+        std::env::set_var("PATH", format!("{};C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\WindowsPowerShell\\v1.0", fake_rock.display()));
+        let _guard = GuiDaemonLiveGuard { home_root: home_root.clone(), fake_rock, fake_py, saved_env };
+        let port = if check_port_available(11457).is_ok() { 11457 } else { std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port() };
+        let recipe = LaunchRecipe {
+            backend_exe: isolated_exe.to_string_lossy().into_owned(),
+            backend_style: "basalt".into(),
+            model_id: "gui-daemon-live".into(),
+            model_name: "GUI daemon live".into(),
+            model_path: model_path.to_string_lossy().into_owned(),
+            config_path: None,
+            ctx_tokens: 32768,
+            kv_format: "nvfp4".into(),
+            budget_gib: "10".into(),
+            vision_mode: "off".into(),
+            spec_tokens: 8,
+            backend_port: port,
+            pass_budget: true,
+            env: std::collections::BTreeMap::from([("BASALT_KRATER_MOE".into(), "1".into()), ("TEMPEST_ROCM_MODE".into(), "isolated".into())]),
+            extra_args: vec![],
+        };
+        let handle = DaemonHandle::new(recipe);
+        handle.set_idle_timeout(0);
+        handle.set_attach_model_to_app(true);
+        // 1. Wake: must not crash with 0xc0000135 (missing-DLL) under poison.
+        if let Err(e) = handle.ensure_ready().await {
+            handle.unload_now("cleanup after failed wake").await;
+            panic!("gui_daemon_live: first ensure_ready failed: {e}");
+        }
+        assert_eq!(handle.snapshot().phase, DaemonPhase::Ready);
+        let running = tempest_exe_paths_from_home(&home_root);
+        assert!(running.iter().any(|p| p == &isolated_exe), "expected tempest.exe from isolated runtime {isolated_exe:?}, found {running:?}");
+        let chat = post_chat(port, "gui-daemon-live").await.unwrap_or_else(|e| panic!("gui_daemon_live: chat request failed: {e}"));
+        assert!(chat.contains("391"), "expected 17*23=391 in chat response, got: {chat}");
+        // 2. Unload: port closed, zero tempest.exe from this home.
+        handle.unload_now("test unload").await;
+        for _ in 0..20 { if check_port_available(port).is_ok() { break; } tokio::time::sleep(Duration::from_millis(500)).await; }
+        assert!(check_port_available(port).is_ok(), "backend port {port} still in use after unload_now");
+        for _ in 0..20 { if tempest_exe_paths_from_home(&home_root).is_empty() { break; } tokio::time::sleep(Duration::from_millis(500)).await; }
+        assert!(tempest_exe_paths_from_home(&home_root).is_empty(), "lingering tempest.exe from test home after unload_now");
+        // 3. Re-wake with attach_model_to_app, then tear down (unload + drop).
+        handle.set_attach_model_to_app(true);
+        if let Err(e) = handle.ensure_ready().await {
+            handle.unload_now("cleanup after failed re-wake").await;
+            panic!("gui_daemon_live: re-wake ensure_ready failed: {e}");
+        }
+        assert_eq!(handle.snapshot().phase, DaemonPhase::Ready);
+        let chat2 = post_chat(port, "gui-daemon-live").await.unwrap_or_else(|e| panic!("gui_daemon_live: second chat request failed: {e}"));
+        assert!(chat2.contains("391"), "expected 17*23=391 in second chat response, got: {chat2}");
+        handle.unload_now("test unload 2").await;
+        drop(handle);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(tempest_exe_paths_from_home(&home_root).is_empty(), "lingering tempest.exe from test home after teardown");
+        // _guard restores env vars and removes the home/fake trees on drop.
+    }
 }
