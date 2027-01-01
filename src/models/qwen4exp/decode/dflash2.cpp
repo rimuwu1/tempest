@@ -134,6 +134,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
     if (h_draws_) cudaFreeHost(h_draws_);
+    if (h_solo_draw_) cudaFreeHost(h_solo_draw_);
     if (pred_host_) cudaFreeHost(pred_host_);
     if (succ_host_) cudaFreeHost(succ_host_);
     for (Lane& ln : lane_)
@@ -465,11 +466,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     q_ids_ = (int32_t*) dev((size_t) kBatchSlots * (size_t) (B - 1) * (size_t) c_.top_k * 4, ok);
     q_p_ = (float*) dev((size_t) kBatchSlots * (size_t) (B - 1) * (size_t) c_.top_k * 4, ok);
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
+    d_solo_draw_ = (kernels::CandidateDraw*) dev(sizeof(kernels::CandidateDraw), ok);
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_draws_, (size_t) kBatchSlots * sizeof(kernels::CandidateDraw), cudaHostAllocDefault) !=
-            cudaSuccess) {
+            cudaSuccess ||
+        cudaHostAlloc((void**) &h_solo_draw_, sizeof(kernels::CandidateDraw), cudaHostAllocDefault) != cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
     }
@@ -899,6 +902,16 @@ void Dflash2Drafter::emit_solo_draft(int sess, int64_t pos, bool use_pos_dev, cu
         gemm(w, r, y, 1, N, act_, D1, lane_[0].ws, s);
     }
     pdl.reset();
+    // the draft round's tail, inside the captured graph too: upload this call's draw (draft() populated
+    // h_solo_draw_ before any launch), pick the path, and land the ids/conf in pinned memory, so a captured
+    // solo draft is one graph launch instead of a graph plus three eager calls.  nslots=1 of
+    // candidate_path_slots is the same kernel draft_pass uses, reading draws[0] from the device.
+    cudaMemcpyAsync(d_solo_draw_, h_solo_draw_, sizeof(kernels::CandidateDraw), cudaMemcpyHostToDevice, s);
+    kernels::candidate_path_slots(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_,
+                                  conf_, 1, (int64_t) B * kernels::kLogprobStride, (int64_t) B * c_.rank, B, D1, s,
+                                  {col_of_, pred_all_, succ_all_}, d_solo_draw_);
+    cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
 }
 
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
@@ -924,6 +937,14 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     if (pos_ok) {
         std::lock_guard<std::mutex> guard(from_mu_);
         if (from_[(size_t) sess] > 0 && pos - c_.window < from_[(size_t) sess]) pos_ok = false;
+    }
+    // the solo draw, in pinned memory before any launch: emit_solo_draft uploads it (inside the captured
+    // graph too, so a launch re-reads the current contents).  Zeroed: temperature <= 0 picks the best score.
+    *h_solo_draw_ = kernels::CandidateDraw{};
+    if (draw_in != nullptr && draw_in->temperature > 0.0f) {
+        *h_solo_draw_ = *draw_in;
+        h_solo_draw_->q_ids = q_ids_;
+        h_solo_draw_->q_p = q_p_;
     }
     bool launched_graph = false;
     if (df_batch_graph_on_ && pos_ok && topk_scr_ != nullptr) {
@@ -990,16 +1011,6 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         }
     }
     if (!launched_graph) emit_solo_draft(sess, pos, false, s);
-    kernels::CandidateDraw draw;
-    if (draw_in != nullptr && draw_in->temperature > 0.0f) {
-        draw = *draw_in;
-        draw.q_ids = q_ids_;
-        draw.q_p = q_p_;
-    }
-    kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw, s,
-                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_});
-    cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++rounds;

@@ -235,6 +235,8 @@ private:
     float* q_p_ = nullptr;       // [kBatchSlots][block-1][top_k] proposal probs on device (drawn drafts)
     kernels::CandidateDraw* d_draws_ = nullptr;   // [kBatchSlots] per-slot CandidateDraw on device
     kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
+    kernels::CandidateDraw* d_solo_draw_ = nullptr;   // device, 1 element: the solo draft's CandidateDraw
+    kernels::CandidateDraw* h_solo_draw_ = nullptr;   // pinned host staging for d_solo_draw_
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
