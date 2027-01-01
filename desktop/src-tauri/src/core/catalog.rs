@@ -535,13 +535,31 @@ pub fn part_path_for(dest: &Path) -> PathBuf {
     dest.with_file_name(name)
 }
 
-fn parse_content_range_total(resp: &reqwest::Response) -> Option<u64> {
-    let raw = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
-    let total = raw.rsplit('/').next()?.trim();
-    if total == "*" {
+fn parse_content_range_header(raw: &str) -> Option<(Option<u64>, u64)> {
+    let range = raw.trim().strip_prefix("bytes ")?;
+    let (span, total) = range.split_once('/')?;
+    if total.trim() == "*" {
         return None;
     }
-    total.parse().ok()
+    let total: u64 = total.trim().parse().ok()?;
+    // `bytes */total` (416) has no start; `bytes start-end/total` does.
+    let start = if span.trim() == "*" {
+        None
+    } else {
+        let (start, _end) = span.split_once('-')?;
+        Some(start.trim().parse().ok()?)
+    };
+    Some((start, total))
+}
+
+fn parse_content_range_total(resp: &reqwest::Response) -> Option<u64> {
+    let raw = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    parse_content_range_header(raw).map(|(_, total)| total)
+}
+
+fn parse_content_range_start(resp: &reqwest::Response) -> Option<u64> {
+    let raw = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    parse_content_range_header(raw).and_then(|(start, _)| start)
 }
 
 /// Resumable HTTP Range downloader writing to `<dest>.part`, moving atomically to `<dest>`
@@ -592,6 +610,19 @@ pub async fn download_with_resume_with_progress(
         .map_err(|e| format!("Download request failed ({url}): {e}"))?;
 
     let status = resp.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
+        // 416 with a known total that does not match our .part means the
+        // partial file is corrupt/oversized: discard it instead of hashing
+        // garbage or renaming it as a complete download.
+        if let Some(total) = parse_content_range_total(&resp) {
+            if existing != total {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!(
+                    "Download range not satisfiable for {url}: .part has {existing} bytes but server total is {total}; partial file discarded"
+                ));
+            }
+        }
+    }
     let total: Option<u64> = if status == reqwest::StatusCode::PARTIAL_CONTENT {
         parse_content_range_total(&resp)
             .or_else(|| resp.content_length().map(|remaining| existing + remaining))
@@ -602,16 +633,32 @@ pub async fn download_with_resume_with_progress(
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
         // Server says our .part already covers EOF; proceed to hash verification.
     } else if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        // Trust Content-Range, not the requested offset: a server may
+        // answer 206 starting earlier than requested (truncate) or later
+        // (gap -> corrupt partial, discard and fail).
+        if let Some(start) = parse_content_range_start(&resp) {
+            if start > existing {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!(
+                    "Download range start {start} is ahead of .part ({existing} bytes) for {url}; partial file discarded"
+                ));
+            }
+            downloaded = start;
+        }
         let f = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .open(&part)
             .await
             .map_err(|e| format!("Failed to open .part {}: {e}", part.display()))?;
-        let std_pos = existing;
         let mut std_f = f.into_std().await;
+        if downloaded < existing {
+            std_f
+                .set_len(downloaded)
+                .map_err(|e| format!("Failed to truncate .part {}: {e}", part.display()))?;
+        }
         std_f
-            .seek(SeekFrom::Start(std_pos))
+            .seek(SeekFrom::Start(downloaded))
             .map_err(|e| format!("Failed to seek .part {}: {e}", part.display()))?;
         let mut out_f = tokio::fs::File::from_std(std_f);
         while let Some(chunk) = resp
@@ -677,7 +724,10 @@ pub async fn download_with_resume_with_progress(
     let mut verified = false;
     if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
         if !actual_sha.eq_ignore_ascii_case(exp) {
+            // Drop both the corrupt partial and any stale final file so a
+            // retry starts fresh and callers never see a bad dest.
             let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(dest);
             return Err(format!(
                 "SHA256 mismatch for {url}: expected {exp}, got {actual_sha}"
             ));
@@ -818,6 +868,95 @@ mod tests {
         assert_eq!(c8.fit, FitStatus::FitsTight);
         assert_eq!(c8.recommended_context, 65_536);
         assert_eq!(evaluate_fit(qwen_stq, "rdna3", 16, 16, false).fit, FitStatus::Recommended);
+    }
+
+    #[test]
+    fn parse_content_range_header_extracts_start_and_total() {
+        assert_eq!(parse_content_range_header("bytes 40000-131071/131072"), Some((Some(40_000), 131_072)));
+        assert_eq!(parse_content_range_header("bytes */131072"), Some((None, 131_072)));
+        assert_eq!(parse_content_range_header("garbage"), None);
+        assert_eq!(parse_content_range_header("bytes 0-9/*"), None);
+    }
+
+    #[tokio::test]
+    async fn sha256_mismatch_deletes_stale_dest_and_part() {
+        let payload = b"hello tempest".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).as_bytes()).await.unwrap();
+            sock.write_all(&payload).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        let tmp = std::env::temp_dir().join(format!("tempest_dl_sha_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("model.basalt");
+        std::fs::write(&dest, b"stale good-looking file").unwrap();
+        let err = download_with_resume(&format!("http://{addr}/m"), &dest, Some("0000000000000000")).await.unwrap_err();
+        assert!(err.contains("SHA256 mismatch"));
+        assert!(!dest.exists(), "stale dest must be removed on mismatch");
+        assert!(!part_path_for(&dest).exists());
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn range_206_starting_before_part_truncates_instead_of_appending() {
+        let payload: Vec<u8> = (0..32_000u32).map(|i| (i % 251) as u8).collect();
+        let mut hasher = Sha256::new();
+        hasher.update(&payload);
+        let good_sha = bytes_to_hex(&hasher.finalize());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data = payload.clone();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            // Server ignores the requested offset and restarts at 0.
+            sock.write_all(format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len() - 1, data.len(), data.len()).as_bytes()).await.unwrap();
+            sock.write_all(&data).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        let tmp = std::env::temp_dir().join(format!("tempest_dl_206_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("model.basalt");
+        // Stale partial with extra garbage beyond the real payload.
+        std::fs::write(part_path_for(&dest), [payload[..40_000.min(payload.len())].to_vec(), b"GARBAGE".to_vec()].concat()).unwrap();
+        let out = download_with_resume(&format!("http://{addr}/m"), &dest, Some(&good_sha)).await.unwrap();
+        assert_eq!(out.bytes_total, payload.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn range_416_with_oversized_part_discards_partial() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        let tmp = std::env::temp_dir().join(format!("tempest_dl_416_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dest = tmp.join("model.basalt");
+        std::fs::write(part_path_for(&dest), vec![0u8; 110]).unwrap();
+        let err = download_with_resume(&format!("http://{addr}/m"), &dest, None).await.unwrap_err();
+        assert!(err.contains("range not satisfiable"), "{err}");
+        assert!(!part_path_for(&dest).exists());
+        assert!(!dest.exists());
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

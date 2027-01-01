@@ -293,6 +293,23 @@ pub fn pid_is_alive(pid: u32) -> bool {
     }
 }
 
+/// Pure pre-flight: fails immediately when `port` is already bound by
+/// another process (e.g. Ollama), instead of spawning `tempest.exe` into
+/// a doomed bind and then reporting the wrong server as healthy.
+pub fn check_port_available(port: u16) -> Result<(), String> {
+    std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|_| {
+        format!("Port {port} is already in use by another process")
+    })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn kill_child_tree(pid: u32) {
+    let _ = win_proc::hidden_cmd("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .output();
+}
+
 pub async fn probe_health(port: u16) -> bool {
     let Some(client) = health_client() else {
         return false;
@@ -332,6 +349,9 @@ pub async fn start_daemon(
         }
         let _ = std::fs::remove_file(home.daemon_state_file());
     }
+    // Fail fast before spawning: a foreign server on cfg.port would
+    // otherwise answer /health and be mistaken for a healthy Tempest.
+    check_port_available(cfg.port)?;
 
     let rt = runtime::inspect_runtime(home, &cfg.rocm_mode);
     let exe_path = rt.exe_path.ok_or_else(|| {
@@ -423,8 +443,15 @@ pub async fn start_daemon(
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_f))
         .stderr(Stdio::from(err_f));
+    let rt_env_has_pythonpath = rt_env.iter().any(|(k, _)| k == "PYTHONPATH");
     for (k, v) in rt_env {
         cmd.env(k, v);
+    }
+    // When `serve/` is absent resolve_runtime_env sets no PYTHONPATH, so
+    // drop a poisoned inherited one (and PYTHONHOME) in every mode.
+    if !rt_env_has_pythonpath {
+        cmd.env_remove("PYTHONPATH");
+        cmd.env_remove("PYTHONHOME");
     }
     if cfg.rocm_mode == "isolated" {
         for key in runtime::isolated_rocm_unset_vars(std::env::vars().map(|(k, _)| k)) {
@@ -490,7 +517,15 @@ pub async fn start_daemon(
             .map(|d| d.as_secs())
             .unwrap_or(0),
     };
-    save_state(home, &state)?;
+    if let Err(e) = save_state(home, &state) {
+        // Do not orphan a live child when state persistence fails.
+        #[cfg(windows)]
+        kill_child_tree(pid);
+        #[cfg(not(windows))]
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     while Instant::now() < deadline {
@@ -508,6 +543,11 @@ pub async fn start_daemon(
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
+    // Kill the whole tree (descendants included), not just the root:
+    // `Child::kill` alone leaves spawned children orphaned.
+    #[cfg(windows)]
+    kill_child_tree(pid);
+    #[cfg(not(windows))]
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_file(home.daemon_state_file());
@@ -632,6 +672,16 @@ pub async fn stop_daemon(home: &TempestHome) -> Result<DaemonStatus, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_port_available_rejects_bound_port_and_accepts_free() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let err = check_port_available(port).unwrap_err();
+        assert_eq!(err, format!("Port {port} is already in use by another process"));
+        drop(listener);
+        assert!(check_port_available(port).is_ok());
+    }
 
     #[test]
     fn partition_separates_managed_tree_from_orphans() {

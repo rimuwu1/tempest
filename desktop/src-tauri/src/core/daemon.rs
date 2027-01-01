@@ -243,6 +243,25 @@ impl DaemonHandle {
             }
         };
 
+        // Double-Wake: a second caller while `Starting` must wait on the
+        // owner's phase transition instead of polling /health (which can
+        // still report a stale previous engine as Loaded) or resetting
+        // the phase when its own 90s window expires.
+        if recipe.is_none() {
+            for _ in 0..180 {
+                let phase = self.inner.lock().unwrap().phase;
+                match phase {
+                    DaemonPhase::Ready => return Ok(()),
+                    DaemonPhase::Idle | DaemonPhase::Stopping => {
+                        return Err("Backend start was cancelled or failed".into())
+                    }
+                    DaemonPhase::Starting => {}
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            return Err("Backend did not become healthy within 90s".into());
+        }
+
         let mut headroom_note = String::new();
         if let Some(r) = recipe {
             let note = tokio::task::spawn_blocking({
@@ -285,6 +304,12 @@ impl DaemonHandle {
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
 
+            // Close mid-Wake: `unload_now` may have run while we were
+            // probing / clearing ports. Do not spawn after it.
+            if self.inner.lock().unwrap().phase != DaemonPhase::Starting {
+                return Err("Backend start was cancelled by unload".into());
+            }
+
             match spawn_backend(&r, target_port) {
                 Ok(mut child) => {
                     let attach = self
@@ -304,8 +329,22 @@ impl DaemonHandle {
                             ));
                         }
                     }
-                    let mut g = self.inner.lock().expect("DaemonHandle mutex poisoned");
-                    g.child = Some(child);
+                    // Re-check under the same lock that stores the child:
+                    // an unload that slipped in after spawn must not leave
+                    // an untracked (unkillable) child behind.
+                    let mut orphaned = Some(child);
+                    {
+                        let mut g = self.inner.lock().expect("DaemonHandle mutex poisoned");
+                        if g.phase == DaemonPhase::Starting {
+                            g.child = orphaned.take();
+                        }
+                    }
+                    if let Some(mut child) = orphaned {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        win_proc::stop_engine_processes();
+                        return Err("Backend start was cancelled by unload".into());
+                    }
                 }
                 Err(e) => {
                     if let Ok(mut g) = self.inner.lock() {
@@ -319,6 +358,7 @@ impl DaemonHandle {
 
         // Poll internal /health up to 90 seconds while model loads
         for _ in 0..180 {
+            let mut exited_msg: Option<String> = None;
             if let Ok(mut g) = self.inner.lock() {
                 if let Some(child) = g.child.as_mut() {
                     if let Ok(Some(status)) = child.try_wait() {
@@ -328,9 +368,14 @@ impl DaemonHandle {
                             .unwrap_or_else(|| format!("exited with status {status}"));
                         let msg = format!("Load failed: {detail}");
                         g.last_event = msg.clone();
-                        return Err(msg);
+                        exited_msg = Some(msg);
                     }
                 }
+            }
+            if let Some(msg) = exited_msg {
+                // Root is dead but descendants may survive: clean them.
+                win_proc::stop_engine_processes();
+                return Err(msg);
             }
             match backend_health_state(target_port).await {
                 HealthState::Loaded => {
@@ -374,6 +419,14 @@ impl DaemonHandle {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
+        // Timeout must not leave a still-loading engine running: take
+        // and kill the child (plus descendants), then go Idle.
+        let taken = self.inner.lock().unwrap().child.take();
+        if let Some(mut child) = taken {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        win_proc::stop_engine_processes();
         if let Ok(mut g) = self.inner.lock() {
             g.phase = DaemonPhase::Idle;
             g.last_event = "Backend startup timed out waiting for /health".into();
@@ -592,6 +645,17 @@ fn format_spill_note(model_id: &str, over_mib: f64, eng_shared_mib: f64) -> Opti
     } else {
         None
     }
+}
+
+/// Pre-flight bind check: fails immediately when `port` is occupied by a
+/// foreign server (e.g. Ollama) instead of spawning a doomed child.
+/// Callers that attach to an already-`Loaded` backend return before
+/// reaching `spawn_backend`, so this never blocks a legitimate attach.
+fn check_port_available(port: u16) -> Result<(), String> {
+    std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|_| {
+        format!("Port {port} is already in use by another process")
+    })?;
+    Ok(())
 }
 
 fn port_in_use(port: u16) -> bool {
@@ -818,6 +882,7 @@ fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
     if recipe.model_path.trim().is_empty() && recipe.config_path.is_none() {
         return Err(EMPTY_CATALOG_MSG.into());
     }
+    check_port_available(port)?;
 
     let mut cmd = win_proc::hidden_tokio_cmd(&recipe.backend_exe);
 
@@ -862,6 +927,10 @@ fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
         }
     }
 
+    // Drop poisoned interpreter search paths before applying recipe env
+    // (which may legitimately re-set them); never inherit them raw.
+    cmd.env_remove("PYTHONPATH");
+    cmd.env_remove("PYTHONHOME");
     for (k, v) in resolve_backend_env(recipe) {
         cmd.env(k, v);
     }
@@ -1429,6 +1498,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn check_port_available_rejects_bound_port_and_accepts_free() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            check_port_available(port).unwrap_err(),
+            format!("Port {port} is already in use by another process")
+        );
+        drop(listener);
+        assert!(check_port_available(port).is_ok());
+    }
+
+    #[test]
     fn only_post_inference_wakes_gpu() {
         assert!(should_wake_for_request("POST", "/v1/chat/completions"));
         assert!(should_wake_for_request("POST", "/v1/messages?stream=true"));
@@ -1700,11 +1781,11 @@ mod tests {
         } else {
             "/usr/bin:/opt/rocm/bin:/opt/therock/bin:/opt/hip/bin:/opt/shipping"
         };
-        let keys = ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "PATH", "HOME"]
+        let keys = ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "HSA_OVERRIDE_GFX_VERSION", "MIOPEN_CACHE_DIR", "PYTHONPATH", "PYTHONHOME", "HIP_VISIBLE_DEVICES", "PATH", "HOME"]
             .into_iter()
             .map(String::from);
         let (unset, path_opt) = resolve_spawn_rocm_env("C:\\nonexistent\\tempest.exe", "isolated", dirty_path, keys);
-        for must_unset in ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH"] {
+        for must_unset in ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "HSA_OVERRIDE_GFX_VERSION", "MIOPEN_CACHE_DIR", "PYTHONPATH", "PYTHONHOME", "HIP_VISIBLE_DEVICES"] {
             assert!(unset.iter().any(|k| k == must_unset), "missing {must_unset} in {unset:?}");
         }
         let path = path_opt.expect("isolated mode should return stripped PATH");

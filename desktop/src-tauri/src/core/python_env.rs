@@ -117,8 +117,17 @@ pub fn parse_python_version(stdout: &str) -> Option<String> {
     Some(format!("{major}.{minor}"))
 }
 
+/// Drops inherited interpreter search paths so the embeddable Python
+/// (whose `._pth` file defines `sys.path`) is never redirected by a
+/// poisoned `PYTHONPATH`/`PYTHONHOME` from the parent environment.
+fn apply_isolated_python_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd.env_remove("PYTHONPATH");
+    cmd.env_remove("PYTHONHOME");
+    cmd
+}
+
 fn query_python_version(python_exe: &Path) -> Option<String> {
-    let out = win_proc::hidden_cmd(python_exe.to_string_lossy().as_ref())
+    let out = apply_isolated_python_env(&mut win_proc::hidden_cmd(python_exe.to_string_lossy().as_ref()))
         .arg("-V")
         .output()
         .ok()?;
@@ -159,7 +168,8 @@ fn now_unix_secs() -> u64 {
 }
 
 fn run_python(python_exe: &Path, args: &[&str], cwd: &Path) -> Result<(), String> {
-    let out = win_proc::hidden_cmd(python_exe.to_string_lossy().as_ref())
+    // `Command::args` (not a shell) keeps paths containing spaces intact.
+    let out = apply_isolated_python_env(&mut win_proc::hidden_cmd(python_exe.to_string_lossy().as_ref()))
         .args(args)
         .current_dir(cwd)
         .output()
@@ -231,7 +241,10 @@ pub async fn install_python(
     let py_dir = home.python_dir();
     let staging = home.cache_dir().join("python-staging");
     let _ = std::fs::remove_dir_all(&staging);
-    extract_zip_strip_root(&zip_path, &staging)?;
+    if let Err(e) = extract_zip_strip_root(&zip_path, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     if py_dir.exists() {
         let _ = std::fs::remove_dir_all(&py_dir);
     }
@@ -335,6 +348,24 @@ mod tests {
         assert!(enable_import_site(&pth).unwrap());
         assert!(std::fs::read_to_string(&pth).unwrap().contains("import site"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn isolated_python_env_drops_poisoned_pythonpath_and_home() {
+        // Seed a poisoned environment on the command, then prove the
+        // helper strips both variables before the child sees them.
+        // `cmd /c set NAME` prints nothing when the variable is unset.
+        for (name, poison) in [("PYTHONPATH", r"C:\dev\poison"), ("PYTHONHOME", r"C:\dev\poison-home")] {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.env(name, poison);
+            apply_isolated_python_env(&mut cmd);
+            let out = cmd.args(["/c", "set", name]).output().unwrap();
+            assert!(
+                String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+                "poisoned {name} leaked"
+            );
+        }
     }
 
     #[test]

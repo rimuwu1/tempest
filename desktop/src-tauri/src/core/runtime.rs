@@ -326,7 +326,17 @@ pub async fn install_runtime(
     let is_url = source.starts_with("http://") || source.starts_with("https://");
     let (zip_path, actual_sha) = if is_url {
         let dl_dest = home.cache_dir().join("runtime-download.zip");
-        let dl = download_with_resume(source, &dl_dest, expected_sha256).await?;
+        let dl = match download_with_resume(source, &dl_dest, expected_sha256).await {
+            Ok(dl) => dl,
+            Err(e) if e.contains("SHA256 mismatch") => {
+                // download_with_resume already drops .part; also drop the
+                // final file so a retry cannot mistake a bad zip for fresh.
+                let _ = std::fs::remove_file(&dl_dest);
+                let _ = std::fs::remove_file(crate::core::catalog::part_path_for(&dl_dest));
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         (PathBuf::from(dl.dest), dl.sha256)
     } else {
         let p = PathBuf::from(source);
@@ -347,7 +357,12 @@ pub async fn install_runtime(
     let rt_dir = home.runtime_dir();
     let staging = home.cache_dir().join("runtime-staging");
     let _ = std::fs::remove_dir_all(&staging);
-    extract_zip_strip_root(&zip_path, &staging)?;
+    if let Err(e) = extract_zip_strip_root(&zip_path, &staging) {
+        // Partial extraction must not linger (next install would reuse it via
+        // rename) and must not touch an already-working runtime\ directory.
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
 
     // Swap staged runtime into <home>\runtime\.
     if rt_dir.exists() {
@@ -433,7 +448,14 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 /// Returns true when a single `PATH` entry belongs to a system/external ROCm,
 /// TheRock, or HIP SDK installation that must not bleed into `isolated` mode.
 pub fn is_rocm_path_entry(entry: &str) -> bool {
-    let norm = entry.trim().replace('\\', "/").to_ascii_lowercase();
+    // Quoted PATH entries ("C:\Program Files\AMD\ROCm\6.2\bin") and
+    // trailing backslashes must not bypass detection.
+    let trimmed = entry.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    let norm = unquoted.replace('\\', "/").to_ascii_lowercase();
     if norm.is_empty() {
         return false;
     }
@@ -477,13 +499,42 @@ pub fn should_unset_in_isolated_mode(key: &str) -> bool {
             | "HIP_CLANG_PATH"
             | "HIPBLASLT_TENSILE_LIBPATH"
             | "ROCBLAS_TENSILE_LIBPATH"
+            // Inherited device/arch selection would override the isolated
+            // runtime's own GPU detection (wrong gfx arch / hidden device).
+            | "HSA_OVERRIDE_GFX_VERSION"
+            | "HIP_PLATFORM"
+            | "HIP_DEVICE_ORDINAL"
+            | "HIP_VISIBLE_DEVICES"
+            | "ROCR_VISIBLE_DEVICES"
+            | "CUDA_VISIBLE_DEVICES"
+            // Poisoned interpreter search paths break the bundled Python
+            // and any `serve/` import, even when no serve dir is present.
+            | "PYTHONHOME"
+            | "PYTHONPATH"
     ) || upper.starts_with("HIP_PATH_")
+        || upper.starts_with("MIOPEN_")
 }
 
 /// Computes the deduplicated list of env var names to remove from child processes
 /// when `rocm_mode == "isolated"`. Always includes `ROCM_PATH` and `HIP_PATH`.
 pub fn isolated_rocm_unset_vars(inherited_keys: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut keys: Vec<String> = vec!["ROCM_PATH".into(), "HIP_PATH".into()];
+    // Seed every fixed-name leak unconditionally so callers do not depend
+    // on enumerating the parent environment to drop a poisoned variable.
+    let mut keys: Vec<String> = [
+        "ROCM_PATH",
+        "HIP_PATH",
+        "HSA_OVERRIDE_GFX_VERSION",
+        "HIP_PLATFORM",
+        "HIP_DEVICE_ORDINAL",
+        "HIP_VISIBLE_DEVICES",
+        "ROCR_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+        "PYTHONHOME",
+        "PYTHONPATH",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     for k in inherited_keys {
         if should_unset_in_isolated_mode(&k) && !keys.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
             keys.push(k);
@@ -634,6 +685,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[tokio::test]
+    async fn install_runtime_extract_failure_preserves_working_runtime() {
+        let tmp = std::env::temp_dir().join(format!("tempest_rt_extract_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let home = TempestHome::from_override(Some(&tmp.join("home")));
+        let good = tmp.join("good.zip");
+        make_fake_runtime_zip(&good, true);
+        let sha = sha256_file_hex(&good).unwrap();
+        install_runtime(&home, "rdna4", "isolated", good.to_str().unwrap(), Some(&sha)).await.unwrap();
+        assert!(home.runtime_dir().join("bin").join("tempest.exe").is_file());
+        let bad = tmp.join("bad.zip");
+        std::fs::write(&bad, b"not a zip").unwrap();
+        assert!(install_runtime(&home, "rdna4", "isolated", bad.to_str().unwrap(), None).await.is_err());
+        assert!(home.runtime_dir().join("bin").join("tempest.exe").is_file(), "working runtime must survive failed extract");
+        assert!(!home.cache_dir().join("runtime-staging").exists(), "staging must be cleaned up");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn runtime_zip_rejects_zip_slip() {
         let tmp = std::env::temp_dir().join(format!("tempest_zipslip_{}", std::process::id()));
@@ -686,6 +756,53 @@ mod tests {
         assert!(resolve_release_asset("not json", "rdna4").is_err());
         assert!(resolve_release_asset(r#"{"assets": []}"#, "rdna4").is_err());
         assert!(resolve_release_asset("{}", "rdna4").is_err());
+    }
+
+    #[test]
+    fn isolated_unset_covers_hsa_miopen_python_and_device_vars() {
+        for must in [
+            "HSA_OVERRIDE_GFX_VERSION",
+            "MIOPEN_CACHE_DIR",
+            "miopen_config",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_PLATFORM",
+            "HIP_DEVICE_ORDINAL",
+            "HIP_PATH_64",
+            "ROCM_PATH",
+        ] {
+            assert!(should_unset_in_isolated_mode(must), "{must} should be unset");
+        }
+        // Diagnostic / perf tuning only: not a functional redirect.
+        assert!(!should_unset_in_isolated_mode("AMD_LOG_LEVEL"));
+        assert!(!should_unset_in_isolated_mode("HSA_ENABLE_SDMA"));
+        assert!(!should_unset_in_isolated_mode("PATH"));
+        assert!(!should_unset_in_isolated_mode("HOME"));
+        // Fixed names are seeded even when the caller enumerates nothing.
+        let seeded = isolated_rocm_unset_vars(std::iter::empty());
+        for must in ["PYTHONPATH", "PYTHONHOME", "HSA_OVERRIDE_GFX_VERSION", "HIP_VISIBLE_DEVICES"] {
+            assert!(seeded.iter().any(|k| k == must), "missing {must} in {seeded:?}");
+        }
+        // Prefix-only leaks are picked up from the inherited enumeration.
+        let with_miopen = isolated_rocm_unset_vars(["MIOPEN_CACHE_DIR".to_string()]);
+        assert!(with_miopen.iter().any(|k| k == "MIOPEN_CACHE_DIR"));
+    }
+
+    #[test]
+    fn strip_rocm_from_path_handles_quoted_trailing_and_mixed_case() {
+        let dirty = "\"C:\\Program Files\\AMD\\ROCm\\6.2\\bin\";C:\\AMD\\HIP\\bin\\;c:\\therock\\bin;C:\\Windows\\System32;\"C:\\dev\\shipping\"";
+        let cleaned = strip_rocm_from_path(dirty, ";");
+        assert!(!cleaned.to_ascii_lowercase().contains("rocm"), "{cleaned}");
+        assert!(!cleaned.to_ascii_lowercase().contains("therock"), "{cleaned}");
+        assert!(!cleaned.contains("\\HIP\\"), "{cleaned}");
+        assert!(cleaned.contains("C:\\Windows\\System32"), "{cleaned}");
+        assert!(cleaned.contains("shipping"), "{cleaned}");
+        assert!(is_rocm_path_entry("\"C:\\AMD\\HIP\\bin\""));
+        assert!(is_rocm_path_entry("C:\\AMD\\HIP\\bin\\"));
+        assert!(!is_rocm_path_entry("C:\\tools\\shipping"));
     }
 
     #[test]
