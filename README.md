@@ -3,7 +3,7 @@
 **Tempest is a consumer single-GPU Windows & RDNA 3/4 inference engine** for **8–16 GB VRAM and 16–32 GB DDR5 RAM**. It runs full **256K** filled contexts on a 16 GB card, with a one-click desktop app, fast prefill, and speculative decoding tuned for daily-driver work — coding, file edits, JSON, reasoning, and long multi-turn sessions.
 
 <p align="center">
-  <img src="docs/img/tempest-showcase.png" alt="Tempest Qwen4-35B-A3B RX 9070 XT performance showcase" width="840">
+  <img src="docs/img/tempest-v020-hero.jpg" alt="Tempest v0.2.0 RX 9070 XT performance showcase" width="840">
 </p>
 
 ## Quickstart
@@ -49,6 +49,16 @@ cmake -S . -B build -G Ninja -DBASALT_BACKEND=HIP -DBASALT_MODELS=all -DBASALT_H
 cmake --build build --target basalt basalt-bench basalt-device -j
 ```
 
+## Muse-Glimmer-1.5-30B (30B Dense) — same-machine RX 9070 XT comparison
+
+Same machine (1× AMD Radeon RX 9070 XT, 16 GB VRAM · Ryzen 5 7500F · 32 GB DDR5 · Windows 11), same model family, decode `code / math / prose` in tok/s. Full details in [docs/benchmarks/rx-9070-xt.md](docs/benchmarks/rx-9070-xt.md).
+
+| Engine | Decode `code` / `math` / `prose` (t/s) | VRAM / RAM | Load | Context & vision |
+| --- | ---: | --- | ---: | --- |
+| **Tempest v0.2.0** | **`218.6` / `132.0` / `108.5`** | **`11.5 GiB VRAM + 0.7 GiB RAM`** | **`3.2s`** | `256K` fit · dynamic GPU vision |
+| Strata v0.2.41 HIP | `186.1` / `93.4` / `68.6` | `14.1 GiB VRAM` | `14.9s` cold load | `128K` · GPU vision |
+| Stock Caldera v0.7.1 | `26.5` / `20.4` / `25.0` | `12.2 GiB VRAM` | `4s` | no vision |
+
 ## Benchmarks — Tempest v0.2.0 vs stock Caldera v0.7.3
 
 Measured on **1× AMD Radeon RX 9070 XT (`gfx1201`, 16 GB VRAM) · Ryzen 5 7500F · 32 GB DDR5 · Windows 11 · NVMe SSD**, with **`Swift-Qwen4-35B-A3B-NVFP4`**, **256K** context, **`spec=8`**, **`temp=0.7`** — 10-pass BetterBench, same model file, same machine, `0.0 GiB` SSD spill for both engines. Full tables in [docs/benchmarks/rx-9070-xt.md](docs/benchmarks/rx-9070-xt.md).
@@ -56,7 +66,7 @@ Measured on **1× AMD Radeon RX 9070 XT (`gfx1201`, 16 GB VRAM) · Ryzen 5 7500F
 | Metric | Tempest v0.2.0 | Tempest v0.1.2 | Caldera v0.7.3 |
 | --- | ---: | ---: | ---: |
 | **Weighted decode** | **`224.4 t/s`** | `193.8 t/s` | `192.2 t/s` |
-| `code` / `math` / `json` | **`256.0`** / **`285.7`** / **`267.1`** | — | `210.4` / `232.5` / `225.7` |
+| `code` / `math` / `json` | **`256.0`** / **`285.7`** / **`267.1`** | `217.5` / `232.2` / `217.5` | `210.4` / `232.5` / `225.7` |
 | `file_edit` / `prose` / `reasoning` | **`242.6`** / **`167.8`** / **`181.4`** | — | `196.3` / `143.9` / `165.3` |
 | `summarization` / `chat` | **`218.3`** / **`186.1`** | — | `209.0` / `169.4` |
 | **Prefill 2K / 8K / 16K / 32K / 64K** | **`3,346` / `4,926` / `7,997` / `7,552` / `7,584 t/s`** | `2,883` / `4,358` / `6,889` / `7,106` / `7,132 t/s` | `1,549` / `3,500` / `4,225` / `4,300` / `3,775 t/s` |
@@ -115,14 +125,18 @@ Half a million tokens of filled context, on a 16 GB card, with no SSD spill and 
 The Tauri v2 desktop app ([`desktop/`](desktop/)) bundles all shared Rust core modules under `desktop/src-tauri/src/core/` and provides:
 
 - **Lazy-start daemon** with configurable idle unload, JSON-driven model launch recipes, and clean engine unload on quit (unless "Attach model to app" is off).
-- **Console tab** served from the active backend (`:11435` Qwen4 / `:11436` Glimmer) with live decode/prefill sparklines, request log, slots view, hardware stats, and an interactive hex expert spill map.
+- **Console tab** served from the active backend (`:11435` Qwen4 / `:11436` Glimmer) with live decode/prefill sparklines, request log, slots view, hardware stats, and an interactive hex expert spill map — plus the built-in **Salty** docs assistant in the chat drawer, which answers questions about the server and loaded model using read-only doc search.
 - **Agents tab** with the integrated Paseo UI on `:6767`.
 - **One-click model & hardware presets** for RDNA 4 (`16G/32G`, `16G/16G`, `12G/32G`, `8G/32G`) and RDNA 3 (`24G/32G`, `16G/32G`, `12G/32G`, `8G/32G`), wired to `--kv-disk auto` / `--kv-resident auto`.
 - **Live `/metrics` & ADLX GPU telemetry**, plus a **Windows VRAM/RAM cleaner** for apps holding GPU memory.
 
 <p align="center">
-  <img src="docs/img/desktop-console-light.png" alt="Tempest Desktop live Console (Light, pill mode)" width="49%">
-  <img src="docs/img/desktop-agents-dark.png" alt="Tempest Desktop Agents tab with integrated Paseo UI (Dark, pill mode)" width="49%">
+  <img src="docs/img/desktop-models-dark.png" alt="Tempest Desktop Models tab (Dark)" width="49%">
+  <img src="docs/img/desktop-agents-dark.png" alt="Tempest Desktop Agents tab with integrated Paseo UI (Dark)" width="49%">
+</p>
+<p align="center">
+  <img src="docs/img/desktop-settings-dark.png" alt="Tempest Desktop Settings tab (Dark)" width="49%">
+  <img src="docs/img/desktop-console-light.png" alt="Tempest Desktop live Console (Light)" width="49%">
 </p>
 
 Build the installer locally with `desktop\scripts\build_nsis.ps1` (requires `cargo`, `cargo-tauri`, and NSIS). See [docs/building.md](docs/building.md) and [docs/running.md](docs/running.md) for full build/test details.
