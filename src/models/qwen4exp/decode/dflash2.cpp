@@ -456,7 +456,6 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     selh_ = (float*) dev((size_t) RB * c_.rank * 4, ok);
     mask_x_ = (float*) dev((size_t) (B - 1) * N * 4, ok);
     mask_x_set_ = false;
-    pairs_ = (float*) dev(kernels::candidate_path_pair_floats(B - 1, c_.top_k) * 4, ok);
     hq_ = dev((size_t) RB * N * 2 + 4096, ok);
     lp_ = (float*) dev((size_t) RB * kernels::kLogprobStride * 4, ok);
     tok_ = (int32_t*) dev((size_t) (4 * RB + 64) * 4, ok);   // draft_batch: the tokens, then 3 positions a row
@@ -1157,6 +1156,12 @@ void Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
         }
     }
     pdl.reset();
+    cudaMemcpyAsync(d_draws_ + out0, h_draws_ + out0, (size_t) count * sizeof(kernels::CandidateDraw), cudaMemcpyHostToDevice, s);
+    int32_t* pass_ids = ids_ + (size_t) out0 * (size_t) D1;
+    float* pass_conf = conf_ + (size_t) out0 * (size_t) D1;
+    kernels::candidate_path_slots(lp_ + (size_t) kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + (size_t) c_.rank, pred_, succ_, c_.rank, tok_, D1, pass_ids, pass_conf, count, (int64_t) B * kernels::kLogprobStride, (int64_t) B * c_.rank, B, D1, s, {col_of_, pred_all_, succ_all_}, d_draws_ + out0);
+    cudaMemcpyAsync(h_ids_ + (size_t) out0 * D1, pass_ids, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(h_conf_ + (size_t) out0 * D1, pass_conf, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
 }
 
 // One pass of draft_batch: the blocks of slots out0 .. out0 + count - 1 of the call.  Each pass stages its tokens and
@@ -1184,6 +1189,16 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             ht[i * B + t] = t == 0 ? anchor[i] : c_.mask_id;
             int32_t* p3 = hp + (size_t) (i * B + t) * 3;
             p3[0] = p3[1] = p3[2] = (int32_t) (pos[i] + t);
+        }
+    }
+    kernels::CandidateDraw* hd = h_draws_ + out0;
+    for (int i = 0; i < count; ++i) {
+        if (draws != nullptr && draws[i].temperature > 0.0f) {
+            hd[i] = draws[i];
+            hd[i].q_ids = q_ids_ + (size_t) (out0 + i) * (size_t) D1 * (size_t) c_.top_k;
+            hd[i].q_p = q_p_ + (size_t) (out0 + i) * (size_t) D1 * (size_t) c_.top_k;
+        } else {
+            hd[i] = kernels::CandidateDraw{};
         }
     }
     bool launched_graph = false;
@@ -1254,29 +1269,6 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         }
     }
     if (!launched_graph) emit_draft_pass(sess, pos, count, out0, false, s);
-    const kernels::CandidateDraw* d_draws = nullptr;
-    if (draws != nullptr) {
-        kernels::CandidateDraw* hd = h_draws_ + out0;
-        for (int i = 0; i < count; ++i) {
-            hd[i] = draws[i];
-            if (hd[i].temperature > 0.0f) {
-                hd[i].q_ids = q_ids_ + (size_t) (out0 + i) * (size_t) D1 * (size_t) c_.top_k;
-                hd[i].q_p = q_p_ + (size_t) (out0 + i) * (size_t) D1 * (size_t) c_.top_k;
-            } else {
-                hd[i].q_ids = nullptr;
-                hd[i].q_p = nullptr;
-            }
-        }
-        cudaMemcpyAsync(d_draws_ + out0, hd, (size_t) count * sizeof(kernels::CandidateDraw), cudaMemcpyHostToDevice, s);
-        d_draws = d_draws_ + out0;
-    }
-    int32_t* pass_ids = ids_ + (size_t) out0 * (size_t) D1;
-    float* pass_conf = conf_ + (size_t) out0 * (size_t) D1;
-    kernels::candidate_path_slots(lp_ + (size_t) kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + (size_t) c_.rank,
-                                  pred_, succ_, c_.rank, tok_, D1, pass_ids, pass_conf, count, (int64_t) B * kernels::kLogprobStride,
-                                  (int64_t) B * c_.rank, B, D1, s, {col_of_, pred_all_, succ_all_}, d_draws);
-    cudaMemcpyAsync(h_ids_ + (size_t) out0 * D1, pass_ids, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(h_conf_ + (size_t) out0 * D1, pass_conf, (size_t) count * D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: batch draft failed on the device"; return false; }
     return true;
 }
