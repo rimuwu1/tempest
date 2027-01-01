@@ -92,6 +92,7 @@
       <p class="preset-note">Hardware-ranked catalog. Downloads go to the isolated Tempest home and register automatically.</p>
       <div class="actions">
         <button id="catalog-register-local" type="button">Register Local .basalt</button>
+        <button id="catalog-pick-models-folder" type="button">Select Models Folder</button>
         <button id="catalog-refresh" type="button">Refresh Catalog</button>
         <span id="catalog-msg" class="mono"></span>
       </div>
@@ -285,6 +286,7 @@
 </main>
 <div id="onboarding-modal" role="dialog" aria-modal="true" hidden>
   <div class="modal-card onboarding-card">
+    <div class="onboarding-body">
     <h2>Welcome to Tempest</h2>
     <p class="preset-note">Connect Paseo and pick a model to get started. If no runtime is installed yet, Tempest sets up a temporary isolated copy automatically and removes it if you uninstall.</p>
     <div id="onboarding-probe" class="stat-grid">
@@ -306,10 +308,12 @@
     <h3 class="subhead">Models</h3>
     <div class="actions">
       <button id="ob-register-local" type="button">Register Local .basalt</button>
+      <button id="ob-pick-models-folder" type="button">Select Models Folder</button>
       <span id="ob-catalog-msg" class="mono"></span>
     </div>
     <div id="onboarding-catalog"></div>
-    <div class="actions">
+    </div>
+    <div class="actions onboarding-footer">
       <button id="ob-continue" class="primary">Continue to Tempest</button>
       <button id="ob-skip" type="button">Skip for now</button>
     </div>

@@ -156,7 +156,11 @@ pub fn run_probe(home: &TempestHome) -> Result<ProbeReport, String> {
     let rt = runtime::inspect_runtime(home, &cfg.rocm_mode);
     let paseo = paseo::inspect_paseo(home);
     let registered_models = catalog::load_registry(home).unwrap_or_default();
-    let recommendations = catalog::recommend_models(home, arch_family, vram_gib, ram_gib)?;
+    // Pass configured model_dirs (ui_state.json / settings.json) explicitly so
+    // catalog rows match .basalt/.caldera files in external folders too.
+    let model_dirs = catalog::configured_model_dirs(home);
+    let recommendations =
+        catalog::recommend_models_with_dirs(home, arch_family, vram_gib, ram_gib, &model_dirs)?;
 
     Ok(ProbeReport {
         tempest_home: home.root().to_string_lossy().to_string(),

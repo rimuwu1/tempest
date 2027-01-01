@@ -470,21 +470,118 @@ pub fn evaluate_fit(
     }
 }
 
-pub fn recommend_models(
+/// `model_dirs` from `<TEMPEST_HOME>\\ui_state.json` (empty when absent/corrupt).
+pub fn model_dirs_from_ui_state(home: &TempestHome) -> Vec<PathBuf> {
+    let Ok(raw) = std::fs::read_to_string(home.ui_state_file()) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    val.get("model_dirs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `model_dirs` from legacy `%APPDATA%\\tempest\\settings.json` (empty when absent/corrupt).
+pub fn model_dirs_from_settings_file() -> Vec<PathBuf> {
+    let Ok(raw) = std::fs::read_to_string(crate::core::settings::legacy_settings_file()) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    val.get("model_dirs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// All directories that may hold installed packs: `<home>\\models`, then
+/// `ui_state.json` `model_dirs`, then legacy `settings.json` `model_dirs`.
+/// Deduplicated case-insensitively, preserving first-seen order.
+pub fn configured_model_dirs(home: &TempestHome) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for dir in std::iter::once(home.models_dir())
+        .chain(model_dirs_from_ui_state(home))
+        .chain(model_dirs_from_settings_file())
+    {
+        let key = dir.to_string_lossy().to_ascii_lowercase();
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// Lowercased file names of `.basalt`/`.caldera` packs directly inside `dirs`.
+pub fn collect_model_filenames(dirs: &[PathBuf]) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext == "basalt" || ext == "caldera" {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    names.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Installed when registered (by id/catalog_id) or when a file matching the
+/// entry's `filename` exists in any scanned directory (home `models/` or any
+/// configured `model_dirs`).
+pub fn is_catalog_entry_installed(
+    entry: &CatalogModelEntry,
+    registry: &[RegisteredModel],
+    present_filenames: &std::collections::HashSet<String>,
+) -> bool {
+    registry
+        .iter()
+        .any(|r| r.id == entry.id || r.catalog_id.as_deref() == Some(entry.id.as_str()))
+        || present_filenames.contains(&entry.filename.to_ascii_lowercase())
+}
+
+pub fn recommend_models_with_dirs(
     home: &TempestHome,
     arch_family: &str,
     vram_gib: u32,
     ram_gib: u32,
+    model_dirs: &[PathBuf],
 ) -> Result<Vec<ModelFit>, String> {
     let cat = load_catalog(home)?;
     let reg = load_registry(home).unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = vec![home.models_dir()];
+    dirs.extend(model_dirs.iter().cloned());
+    let present = collect_model_filenames(&dirs);
     let mut fits: Vec<ModelFit> = cat
         .models
         .iter()
         .map(|entry| {
-            let inst = reg
-                .iter()
-                .any(|r| r.id == entry.id || r.catalog_id.as_deref() == Some(entry.id.as_str()));
+            let inst = is_catalog_entry_installed(entry, &reg, &present);
             evaluate_fit(entry, arch_family, vram_gib, ram_gib, inst)
         })
         .collect();
@@ -498,6 +595,16 @@ pub fn recommend_models(
         (fit_rank, tier_rank, m.id.clone())
     });
     Ok(fits)
+}
+
+pub fn recommend_models(
+    home: &TempestHome,
+    arch_family: &str,
+    vram_gib: u32,
+    ram_gib: u32,
+) -> Result<Vec<ModelFit>, String> {
+    let dirs = configured_model_dirs(home);
+    recommend_models_with_dirs(home, arch_family, vram_gib, ram_gib, &dirs)
 }
 
 pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
@@ -868,6 +975,34 @@ mod tests {
         assert_eq!(c8.fit, FitStatus::FitsTight);
         assert_eq!(c8.recommended_context, 65_536);
         assert_eq!(evaluate_fit(qwen_stq, "rdna3", 16, 16, false).fit, FitStatus::Recommended);
+    }
+
+    #[test]
+    fn external_model_dirs_file_marks_catalog_row_installed() {
+        let tmp = std::env::temp_dir().join(format!("tempest_cat_ext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = TempestHome::from_override(Some(&tmp.join("home")));
+        let external = tmp.join("external-models");
+        std::fs::create_dir_all(&external).unwrap();
+        let cat = load_bundled_catalog().unwrap();
+        let entry = cat.models.iter().find(|m| m.id == "swift-qwen4-35b-a3b-nvfp4").unwrap();
+        // No registration, no home\\models file: only the external folder has it.
+        std::fs::write(external.join(&entry.filename), b"fake pack").unwrap();
+        let fits = recommend_models_with_dirs(&home, "rdna4", 16, 32, std::slice::from_ref(&external)).unwrap();
+        let hit = fits.iter().find(|f| f.id == entry.id).unwrap();
+        assert!(hit.installed, "external model_dirs file should mark installed");
+        let other = fits.iter().find(|f| f.id != entry.id).unwrap();
+        assert!(!other.installed);
+        // ui_state.json model_dirs alone (via recommend_models) must also work.
+        std::fs::create_dir_all(home.root()).unwrap();
+        std::fs::write(
+            home.ui_state_file(),
+            serde_json::json!({ "model_dirs": [external.to_string_lossy().to_string()] }).to_string(),
+        )
+        .unwrap();
+        let fits2 = recommend_models(&home, "rdna4", 16, 32).unwrap();
+        assert!(fits2.iter().find(|f| f.id == entry.id).unwrap().installed);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

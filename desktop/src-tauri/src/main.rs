@@ -484,6 +484,30 @@ fn save_model_defaults(
     Ok(())
 }
 
+fn rescan_models_inner(state: &AppState) -> Vec<InstalledModel> {
+    let dirs = state.settings.lock().unwrap().model_dir_paths();
+    let found = models_catalog::scan_installed_models(&dirs);
+    let (catalog, recipe) = {
+        let mut idx_guard = state.selected_model_idx.lock().unwrap();
+        *idx_guard = clamp_selected_idx(*idx_guard, found.len());
+        let backend = state.backend.lock().unwrap().clone();
+        let settings = state.settings.lock().unwrap();
+        let catalog = build_catalog_recipes(&backend, &found, &settings).unwrap_or_default();
+        let r = if found.is_empty() {
+            None
+        } else {
+            build_launch_recipe(&backend, found.get(*idx_guard), &settings, None).ok()
+        };
+        *state.models.lock().unwrap() = found.clone();
+        (catalog, r)
+    };
+    state.daemon.set_catalog(catalog);
+    if let Some(r) = recipe {
+        state.daemon.update_recipe(r);
+    }
+    found
+}
+
 #[tauri::command]
 fn rescan_models(state: State<'_, AppState>) -> Result<Vec<InstalledModel>, String> {
     let dirs = state.settings.lock().unwrap().model_dir_paths();
@@ -730,27 +754,114 @@ async fn core_model_remove(id: String) -> Result<bool, String> {
         .map_err(|e| format!("core_model_remove task failed: {e}"))?
 }
 
+/// Deduplicates model dirs case-insensitively, appending `new_dir` if new.
+fn dedupe_model_dirs(existing: &[String], new_dir: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in existing.iter().chain(std::iter::once(&new_dir.to_string())) {
+        let t = d.trim();
+        if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Persists `model_dirs` into `<TEMPEST_HOME>\\ui_state.json` (preserving other keys).
+fn update_ui_state_model_dirs(home: &core::home::TempestHome, dirs: &[String]) -> Result<(), String> {
+    let path = home.ui_state_file();
+    let mut val: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !val.is_object() {
+        val = serde_json::json!({});
+    }
+    val["model_dirs"] = serde_json::to_value(dirs).map_err(|e| format!("serialize model_dirs: {e}"))?;
+    home.ensure_layout()?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&val).map_err(|e| format!("serialize ui_state: {e}"))?)
+        .map_err(|e| format!("Failed to write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("Failed to commit {}: {e}", path.display()))?;
+    Ok(())
+}
+
 #[tauri::command]
-fn pick_basalt_file() -> Option<String> {
+fn pick_basalt_file() -> Vec<String> {
     #[cfg(windows)]
     {
-        let script = r#"Add-Type -AssemblyName System.Windows.Forms; $dlg = New-Object System.Windows.Forms.OpenFileDialog; $dlg.Filter = 'Basalt/Caldera models (*.basalt;*.caldera)|*.basalt;*.caldera|All files (*.*)|*.*'; $dlg.Title = 'Pick a Basalt/Caldera model'; if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }"#;
-        let out = std::process::Command::new("powershell")
+        let script = r#"Add-Type -AssemblyName System.Windows.Forms; $dlg = New-Object System.Windows.Forms.OpenFileDialog; $dlg.Filter = 'Basalt/Caldera models (*.basalt;*.caldera)|*.basalt;*.caldera|All files (*.*)|*.*'; $dlg.Title = 'Pick Basalt/Caldera models'; $dlg.Multiselect = $true; if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileNames | ForEach-Object { Write-Output $_ } }"#;
+        let out = win_proc::hidden_cmd("powershell")
             .args(["-NoProfile", "-STA", "-Command", script])
             .output()
-            .ok()?;
+            .ok();
+        let Some(out) = out else { return Vec::new() };
         if !out.status.success() {
-            return None;
+            return Vec::new();
         }
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .map(str::trim)
-            .find(|line| !line.is_empty())
+            .filter(|line| !line.is_empty())
             .map(str::to_string)
+            .collect()
     }
     #[cfg(not(windows))]
     {
-        None
+        Vec::new()
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn pick_models_folder(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        let script = r#"Add-Type -AssemblyName System.Windows.Forms; $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; $dlg.Description = 'Select a folder containing .basalt / .caldera models'; $dlg.ShowNewFolderButton = $false; if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }"#;
+        let out = win_proc::hidden_cmd("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .map_err(|e| format!("Failed to open folder picker: {e}"))?;
+        if !out.status.success() {
+            return Ok(serde_json::json!({ "folder": null, "added_models": 0 }));
+        }
+        let folder = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_string);
+        let Some(folder) = folder.filter(|f| std::path::Path::new(f).is_dir()) else {
+            return Ok(serde_json::json!({ "folder": null, "added_models": 0 }));
+        };
+        // Persist to both legacy settings and ui_state (deduped), then rescan.
+        let dirs = {
+            let mut s = state.settings.lock().unwrap();
+            s.model_dirs = dedupe_model_dirs(&s.model_dirs, &folder);
+            let dirs = s.model_dirs.clone();
+            settings::save_settings(&s)?;
+            dirs
+        };
+        let _ = update_ui_state_model_dirs(&core_home(), &dirs);
+        // Register every .basalt/.caldera pack directly in the folder.
+        let home = core_home();
+        if let Ok(entries) = std::fs::read_dir(&folder) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                if ext == "basalt" || ext == "caldera" {
+                    let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+                    let _ = core::catalog::register_local_model(&home, &p, &id, None, "registered", None);
+                }
+            }
+        }
+        let found = rescan_models_inner(&*state);
+        let added = found.iter().filter(|m| {
+            std::path::Path::new(&m.path).parent().map(|p| p.to_string_lossy().eq_ignore_ascii_case(&folder)).unwrap_or(false)
+        }).count();
+        Ok(serde_json::json!({ "folder": folder, "added_models": added }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &state;
+        Ok(serde_json::json!({ "folder": null, "added_models": 0 }))
     }
 }
 
@@ -992,6 +1103,7 @@ fn main() {
             core_model_register,
             core_model_remove,
             pick_basalt_file,
+            pick_models_folder,
             core_runtime_status,
             core_runtime_install,
             core_paseo_status,
@@ -1205,6 +1317,13 @@ mod tests {
         assert!(parse_ctx_tokens("99999999999999999999M").is_err());
         assert!(parse_ctx_tokens("bogus").is_err());
         assert!(parse_ctx_tokens("").is_err());
+    }
+
+    #[test]
+    fn dedupe_model_dirs_is_case_insensitive_and_appends_new() {
+        assert_eq!(dedupe_model_dirs(&["C:\\Models".into()], "c:\\models"), vec!["C:\\Models"]);
+        assert_eq!(dedupe_model_dirs(&["C:\\Models".into()], "D:\\Packs"), vec!["C:\\Models", "D:\\Packs"]);
+        assert_eq!(dedupe_model_dirs(&[], "  "), Vec::<String>::new());
     }
 
     #[test]

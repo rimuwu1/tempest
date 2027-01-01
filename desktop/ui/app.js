@@ -905,10 +905,26 @@ async function maybeShowOnboarding() {
   onboardingChecked = true;
   try {
     const probe = await loadCoreProbe();
+    // Already-configured users: at least one discovered model AND a working
+    // runtime means no blocking Welcome modal on launch.
+    const hasModel = Boolean(
+      (probe?.registered_models || []).length > 0
+      || (probe?.recommendations || []).some(r => r.installed)
+      || (state?.models || []).length > 0
+    );
     // A detected system ROCm install alone does not satisfy runtime readiness:
     // only count it when the user has explicitly opted into rocm_mode "system".
-    const hasRuntime = Boolean(probe?.runtime?.installed || (probe?.system_rocm_path && probe?.config?.rocm_mode === "system"));
-    if (!hasRuntime || !(probe?.registered_models || []).length) showOnboarding();
+    const hasRuntime = Boolean(
+      probe?.runtime?.installed
+      || (probe?.system_rocm_path && probe?.config?.rocm_mode === "system")
+      || state?.live?.online
+      || state?.snapshot?.phase === "Ready"
+    );
+    if (hasModel && hasRuntime) return;
+    // Model present but runtime/Python still missing: handle silently in
+    // the background instead of trapping the user in the modal.
+    if (hasModel) { ensureRuntimeInBackground().catch(() => {}); return; }
+    showOnboarding();
   } catch (err) {
     console.warn("Onboarding probe failed:", err);
   }
@@ -924,7 +940,26 @@ function renderOnboardingProbe(probe) {
   set("ob-vram", `${hw.vram_gib ?? "—"} GiB (${hw.vram_mib ?? 0} MiB)`);
   const usable = hw.ram_usable_mib != null ? Math.round(hw.ram_usable_mib / 1024) : null;
   set("ob-ram", `${usable ?? "—"} / ${hw.ram_gib ?? "—"} GiB`);
-  set("ob-paseo", paseo.installed ? `connected (${paseoStrategyLabel(paseo.strategy)})` : `not installed (${paseoStrategyLabel(paseo.strategy)})`);
+  const paseoEl = $("ob-paseo");
+  if (paseoEl) {
+    const detail = paseo.installed
+      ? `connected (${paseoStrategyLabel(paseo.strategy)})${paseo.paseo_binary ? ` · ${paseo.paseo_binary}` : ""}`
+      : `not installed (${paseoStrategyLabel(paseo.strategy)})`;
+    paseoEl.textContent = paseo.installed ? "Connected" : detail;
+    paseoEl.title = detail;
+  }
+  const installBtn = $("ob-install-paseo");
+  if (installBtn) {
+    if (paseo.installed) {
+      installBtn.classList.remove("primary");
+      installBtn.disabled = true;
+      installBtn.textContent = "Connected";
+    } else {
+      installBtn.classList.add("primary");
+      installBtn.disabled = false;
+      installBtn.textContent = "Install / Connect Paseo";
+    }
+  }
   const ps = $("ob-paseo-status");
   if (ps && !ps.dataset.busy) ps.textContent = paseo.installed ? "" : `Will install via ${paseoStrategyLabel(paseo.strategy)}.`;
 }
@@ -1148,12 +1183,27 @@ function registerDownloadProgressListener() {
 async function registerLocalBasalt(msgEl) {
   try {
     const picked = await invoke("pick_basalt_file");
-    if (!picked) return;
-    await invoke("core_model_register", { path: picked, id: null });
-    if (msgEl) msgEl.textContent = `Registered ${picked}`;
+    const files = Array.isArray(picked) ? picked.filter(Boolean) : (picked ? [picked] : []);
+    if (!files.length) return;
+    for (const file of files) {
+      await invoke("core_model_register", { path: file, id: null });
+    }
+    if (msgEl) msgEl.textContent = files.length === 1 ? `Registered ${files[0]}` : `Registered ${files.length} models`;
     await refreshCatalogViews();
   } catch (err) {
     if (msgEl) msgEl.textContent = `Register failed: ${err}`;
+  }
+}
+
+async function pickModelsFolder(msgEl) {
+  try {
+    const res = await invoke("pick_models_folder");
+    if (!res?.folder) return;
+    if (msgEl) msgEl.textContent = `Added folder ${res.folder} (${res.added_models ?? 0} model${res.added_models === 1 ? "" : "s"})`;
+    await refreshCatalogViews();
+    await refresh().catch(() => {});
+  } catch (err) {
+    if (msgEl) msgEl.textContent = `Select folder failed: ${err}`;
   }
 }
 
@@ -1237,7 +1287,9 @@ $("ob-continue")?.addEventListener("click", async () => {
 });
 $("ob-skip")?.addEventListener("click", hideOnboarding);
 $("ob-register-local")?.addEventListener("click", () => registerLocalBasalt($("ob-catalog-msg")));
+$("ob-pick-models-folder")?.addEventListener("click", () => pickModelsFolder($("ob-catalog-msg")));
 $("catalog-register-local")?.addEventListener("click", () => registerLocalBasalt($("catalog-msg")));
+$("catalog-pick-models-folder")?.addEventListener("click", () => pickModelsFolder($("catalog-msg")));
 $("catalog-refresh")?.addEventListener("click", () => refreshCatalogViews().then(() => { const m = $("catalog-msg"); if (m) m.textContent = "Catalog refreshed"; }));
 $("engine-setup")?.addEventListener("click", showOnboarding);
 $("engine-save")?.addEventListener("click", saveEngineConfig);

@@ -851,31 +851,98 @@ fn rocm_path_prefix(backend_exe: &str) -> Option<String> {
     Some(format!("{}{sep}{current}", existing.join(sep)))
 }
 
-/// Computes `(unset_vars, path_override)` for `spawn_backend` according to `rocm_mode`.
-/// In `isolated` mode, unsets `ROCM_PATH`/`HIP_PATH*`/tensile overrides and strips
-/// external ROCm/TheRock/HIP entries from `PATH` instead of prepending `.rocm-win`.
+/// True when `dir` contains a sibling `amdhip64_*.dll` next to a backend exe.
+pub fn has_amdhip_dll(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("amdhip64_") && name.ends_with(".dll")
+    })
+}
+
+/// Chooses the exe to spawn in `isolated` mode: the installed isolated
+/// `<TEMPEST_HOME>\runtime\bin\tempest.exe` when present, else the recipe exe.
+/// Errors clearly (instead of letting Windows pop a missing-DLL modal) when
+/// neither an isolated runtime nor a sibling `amdhip64_*.dll` is available.
+pub fn choose_backend_exe(
+    home: &crate::core::home::TempestHome,
+    rocm_mode: &str,
+    recipe_exe: &str,
+) -> Result<String, String> {
+    if rocm_mode != "isolated" {
+        return Ok(recipe_exe.to_string());
+    }
+    let status = crate::core::runtime::inspect_runtime(home, rocm_mode);
+    if let Some(exe) = status.exe_path.filter(|p| std::path::Path::new(p).is_file()) {
+        return Ok(exe);
+    }
+    let exe_dir = std::path::Path::new(recipe_exe).parent();
+    if exe_dir.map(has_amdhip_dll).unwrap_or(false) {
+        return Ok(recipe_exe.to_string());
+    }
+    Err(format!(
+        "No isolated runtime installed and no amdhip64_*.dll beside {recipe_exe}; install the isolated runtime (Settings > Setup Wizard) before Wake, otherwise Windows would show a missing-DLL System Error."
+    ))
+}
+
+/// Computes `(unset_vars, env_entries)` for `spawn_backend` according to `rocm_mode`.
+/// In `isolated` mode, delegates to `resolve_runtime_env` (which strips external
+/// ROCm/TheRock/HIP from `PATH` and prepends `<home>\tools\python`,
+/// `<home>\runtime\bin`, and `<home>\runtime`), ensures the chosen exe's
+/// directory is on `PATH`, and unsets `ROCM_PATH`/`HIP_PATH*`/tensile/device
+/// overrides (including `PYTHONHOME`/`PYTHONPATH` when no `serve\` dir exists).
 fn resolve_spawn_rocm_env(
+    home: &crate::core::home::TempestHome,
     backend_exe: &str,
     rocm_mode: &str,
     base_path: &str,
     inherited_keys: impl IntoIterator<Item = String>,
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Vec<(String, String)>) {
     if rocm_mode == "isolated" {
-        let sep = if cfg!(windows) { ";" } else { ":" };
         let unset = crate::core::runtime::isolated_rocm_unset_vars(inherited_keys);
-        let stripped = crate::core::runtime::strip_rocm_from_path(base_path, sep);
-        let exe_dir = std::path::Path::new(backend_exe)
+        let mut env_entries =
+            crate::core::runtime::resolve_runtime_env(home, "isolated", base_path, None);
+        // Ensure the chosen exe's directory is on PATH (runtime\bin already
+        // is when resolve_runtime_env found it, but a fallback exe elsewhere
+        // still needs its sibling DLL directory first).
+        if let Some(exe_dir) = std::path::Path::new(backend_exe)
             .parent()
             .filter(|p| p.is_dir())
-            .map(|p| p.to_string_lossy().to_string());
-        let path_val = match (exe_dir, stripped.is_empty()) {
-            (Some(dir), true) => dir,
-            (Some(dir), false) => format!("{dir}{sep}{stripped}"),
-            (None, _) => stripped,
-        };
-        return (unset, Some(path_val));
+            .map(|p| p.to_string_lossy().to_string())
+        {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let norm = |s: &str| s.trim().trim_matches('"').replace('\\', "/").to_ascii_lowercase();
+            let already = env_entries.iter().any(|(k, v)| {
+                k == "PATH"
+                    && v.split(sep).any(|entry| norm(entry) == norm(&exe_dir))
+            });
+            if !already {
+                match env_entries.iter_mut().find(|(k, _)| k == "PATH") {
+                    Some((_, path)) => {
+                        *path = if path.is_empty() {
+                            exe_dir
+                        } else {
+                            format!("{exe_dir}{sep}{path}")
+                        };
+                    }
+                    None => env_entries.insert(0, ("PATH".into(), exe_dir)),
+                }
+            }
+        }
+        return (unset, env_entries);
     }
-    (Vec::new(), rocm_path_prefix(backend_exe))
+    // Non-isolated: keep legacy .rocm-win PATH prefix, but still drop
+    // poisoned interpreter search paths (recipe env may re-set them).
+    let mut env_entries = Vec::new();
+    if let Some(p) = rocm_path_prefix(backend_exe) {
+        env_entries.push(("PATH".into(), p));
+    }
+    (
+        vec!["PYTHONPATH".to_string(), "PYTHONHOME".to_string()],
+        env_entries,
+    )
 }
 
 fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
@@ -884,20 +951,24 @@ fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
     }
     check_port_available(port)?;
 
-    let mut cmd = win_proc::hidden_tokio_cmd(&recipe.backend_exe);
-
+    let home = crate::core::home::TempestHome::default();
     let rocm_mode = recipe
         .env
         .get("TEMPEST_ROCM_MODE")
         .cloned()
         .unwrap_or_else(|| {
-            crate::core::config::load_config(&crate::core::home::TempestHome::default())
+            crate::core::config::load_config(&home)
                 .map(|c| c.rocm_mode)
                 .unwrap_or_else(|_| "isolated".into())
         });
+    // Prefer the isolated runtime exe; fail readable instead of a missing-DLL modal.
+    let backend_exe = choose_backend_exe(&home, &rocm_mode, &recipe.backend_exe)?;
+    let mut cmd = win_proc::hidden_tokio_cmd(&backend_exe);
+
     let current_path = std::env::var("PATH").unwrap_or_default();
-    let (unset_vars, new_path) = resolve_spawn_rocm_env(
-        &recipe.backend_exe,
+    let (unset_vars, env_entries) = resolve_spawn_rocm_env(
+        &home,
+        &backend_exe,
         &rocm_mode,
         &current_path,
         std::env::vars().map(|(k, _)| k),
@@ -905,12 +976,14 @@ fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
     for key in unset_vars {
         cmd.env_remove(key);
     }
-    if let Some(p) = new_path {
-        cmd.env("PATH", p);
+    // Apply ALL runtime entries (PATH, PYTHON, PYTHONPATH when serve\ exists,
+    // TEMPEST_ROCM_MODE) after the removals so they win over inherited leaks.
+    for (k, v) in env_entries {
+        cmd.env(k, v);
     }
 
     // Run from repo root when executable lives inside `<root>\bin\tempest.exe`.
-    let exe_path = std::path::Path::new(&recipe.backend_exe);
+    let exe_path = std::path::Path::new(&backend_exe);
     if let Some(parent) = exe_path.parent() {
         let workdir = if parent
             .file_name()
@@ -927,10 +1000,10 @@ fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
         }
     }
 
-    // Drop poisoned interpreter search paths before applying recipe env
-    // (which may legitimately re-set them); never inherit them raw.
-    cmd.env_remove("PYTHONPATH");
-    cmd.env_remove("PYTHONHOME");
+    // In non-isolated mode the unset list above already dropped poisoned
+    // interpreter paths; in isolated mode resolve_runtime_env may have
+    // legitimately re-set PYTHONPATH (serve\ present), so do not drop it.
+    // Recipe env is applied last and may re-set them intentionally.
     for (k, v) in resolve_backend_env(recipe) {
         cmd.env(k, v);
     }
@@ -955,7 +1028,7 @@ fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
         .stderr(stderr_cfg)
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("Could not launch {}: {e}", recipe.backend_exe))
+        .map_err(|e| format!("Could not launch {backend_exe}: {e}",))
 }
 
 fn dedupe_models_for_api(catalog: &[LaunchRecipe]) -> Vec<serde_json::Value> {
@@ -1776,6 +1849,12 @@ mod tests {
 
     #[test]
     fn spawn_rocm_env_isolated_strips_path_and_unsets_rocm_hip_vars() {
+        let tmp = std::env::temp_dir().join(format!("tempest_daemon_iso_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = crate::core::home::TempestHome::from_override(Some(&tmp));
+        std::fs::create_dir_all(home.runtime_dir().join("bin")).unwrap();
+        std::fs::create_dir_all(home.python_dir()).unwrap();
+        std::fs::write(home.python_dir().join("python.exe"), b"MZ-fake").unwrap();
         let dirty_path = if cfg!(windows) {
             "C:\\Windows\\System32;C:\\Program Files\\AMD\\ROCm\\6.2\\bin;C:\\TheRock\\bin;C:\\dev\\.rocm-win\\Lib\\site-packages\\_rocm_sdk_core\\bin;C:\\AMD\\HIP\\bin;C:\\tools\\shipping"
         } else {
@@ -1784,14 +1863,77 @@ mod tests {
         let keys = ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "HSA_OVERRIDE_GFX_VERSION", "MIOPEN_CACHE_DIR", "PYTHONPATH", "PYTHONHOME", "HIP_VISIBLE_DEVICES", "PATH", "HOME"]
             .into_iter()
             .map(String::from);
-        let (unset, path_opt) = resolve_spawn_rocm_env("C:\\nonexistent\\tempest.exe", "isolated", dirty_path, keys);
+        let (unset, env_entries) = resolve_spawn_rocm_env(
+            &home,
+            &home.runtime_dir().join("bin").join("tempest.exe").to_string_lossy().to_string(),
+            "isolated",
+            dirty_path,
+            keys,
+        );
         for must_unset in ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "HSA_OVERRIDE_GFX_VERSION", "MIOPEN_CACHE_DIR", "PYTHONPATH", "PYTHONHOME", "HIP_VISIBLE_DEVICES"] {
             assert!(unset.iter().any(|k| k == must_unset), "missing {must_unset} in {unset:?}");
         }
-        let path = path_opt.expect("isolated mode should return stripped PATH");
+        let path = env_entries.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).expect("isolated mode should return PATH");
         assert!(!path.to_ascii_lowercase().contains("rocm"), "rocm leaked: {path}");
         assert!(!path.to_ascii_lowercase().contains("therock"), "therock leaked: {path}");
         assert!(path.contains("shipping"), "unrelated path stripped: {path}");
+        assert!(path.contains(&home.runtime_dir().join("bin").to_string_lossy().to_string()), "runtime\\bin missing: {path}");
+        assert!(env_entries.iter().any(|(k, _)| k == "PYTHON"), "PYTHON entry missing: {env_entries:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spawn_rocm_env_isolated_prepends_runtime_bin_and_unsets_rocm_path() {
+        // Regression: isolated Wake must put <TEMPEST_HOME>\\runtime\\bin on PATH
+        // (plus runtime\ and tools\python\), strip external ROCm/TheRock, and unset ROCM_PATH/HIP_PATH.
+        let tmp = std::env::temp_dir().join(format!("tempest_daemon_iso_bin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = crate::core::home::TempestHome::from_override(Some(&tmp));
+        std::fs::create_dir_all(home.runtime_dir().join("bin")).unwrap();
+        std::fs::create_dir_all(home.python_dir()).unwrap();
+        std::fs::write(home.python_dir().join("python.exe"), b"MZ-fake").unwrap();
+        let exe = home.runtime_dir().join("bin").join("tempest.exe");
+        std::fs::write(&exe, b"MZ-fake").unwrap();
+        let dirty = "C:\\Windows\\System32;C:\\Program Files\\AMD\\ROCm\\6.2\\bin;C:\\TheRock\\bin;C:\\tools\\shipping";
+        let (unset, env_entries) = resolve_spawn_rocm_env(
+            &home,
+            &exe.to_string_lossy().to_string(),
+            "isolated",
+            dirty,
+            ["ROCM_PATH", "HIP_PATH"].into_iter().map(String::from),
+        );
+        assert!(unset.iter().any(|k| k == "ROCM_PATH"));
+        assert!(unset.iter().any(|k| k == "HIP_PATH"));
+        let path = env_entries.iter().find(|(k, _)| k == "PATH").unwrap().1.clone();
+        assert!(path.contains(&home.runtime_dir().join("bin").to_string_lossy().to_string()));
+        assert!(path.contains(&home.runtime_dir().to_string_lossy().to_string()));
+        assert!(path.contains(&home.python_dir().to_string_lossy().to_string()));
+        assert!(!path.to_ascii_lowercase().contains("rocm"));
+        assert!(!path.to_ascii_lowercase().contains("therock"));
+        // No serve\\ dir yet: PYTHONPATH must stay unset (no entry re-adding it).
+        assert!(!env_entries.iter().any(|(k, _)| k == "PYTHONPATH"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn choose_backend_exe_prefers_isolated_and_errors_without_dlls() {
+        let tmp = std::env::temp_dir().join(format!("tempest_daemon_choose_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = crate::core::home::TempestHome::from_override(Some(&tmp));
+        // No runtime, no sibling DLL: readable error, not a Windows modal.
+        let err = choose_backend_exe(&home, "isolated", "C:\\nope\\tempest.exe").unwrap_err();
+        assert!(err.contains("amdhip64"), "{err}");
+        // Sibling DLL fallback is accepted.
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("amdhip64_6.dll"), b"fake").unwrap();
+        assert_eq!(choose_backend_exe(&home, "isolated", &bin.join("tempest.exe").to_string_lossy().to_string()).unwrap(), bin.join("tempest.exe").to_string_lossy().to_string());
+        // Installed isolated runtime wins over the recipe exe.
+        std::fs::create_dir_all(home.runtime_dir().join("bin")).unwrap();
+        let iso = home.runtime_dir().join("bin").join("tempest.exe");
+        std::fs::write(&iso, b"MZ-fake").unwrap();
+        assert_eq!(choose_backend_exe(&home, "isolated", "C:\\nope\\tempest.exe").unwrap(), iso.to_string_lossy().to_string());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

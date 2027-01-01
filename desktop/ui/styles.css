@@ -311,7 +311,11 @@ th { color: var(--fg-3); font-weight: 500; }
 #onboarding-modal { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: none; place-items: center; z-index: 100; padding: 20px; }
 #onboarding-modal.open { display: grid; }
 #onboarding-modal[hidden] { display: none !important; }
-.onboarding-card { width: min(860px, 94vw); max-height: 88vh; overflow: auto; }
+.onboarding-card { width: min(860px, 94vw); max-height: 88vh; overflow: hidden; display: flex; flex-direction: column; }
+.onboarding-body { overflow-y: auto; flex: 1; min-height: 0; }
+.onboarding-footer { position: sticky; bottom: 0; flex: 0 0 auto; background: var(--surface); border-top: 1px solid var(--border); padding: 12px 0 2px; margin-top: 0; justify-content: flex-start; z-index: 1; }
+#ob-paseo { overflow: visible; text-overflow: clip; white-space: normal; word-break: break-word; }
+#ob-install-paseo:disabled { opacity: .55; cursor: default; }
 .onboarding-card h2 { margin: 0 0 10px; font-size: 16px; }
 @media (max-width: 720px) {
   .catalog-row { grid-template-columns: 1fr; }
