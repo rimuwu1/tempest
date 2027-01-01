@@ -100,6 +100,13 @@ class ConfigFile(unittest.TestCase):
         (a, _, _, _), = model_settings(build_parser(), ["--config", path])
         self.assertEqual(a.alias, alias)
 
+    def test_a_config_written_with_a_byte_order_mark(self):
+        """Notepad's default save has one; it is not part of the JSON."""
+        path = Path(TMP.name) / "bom.json"
+        path.write_text("// no setting\n{\"models\": [{\"model\": \"m.basalt\"}]}", encoding="utf-8-sig")
+        (a, _, _, _), = model_settings(build_parser(), ["--config", str(path)])
+        self.assertEqual(a.model, str(Path(TMP.name) / "m.basalt"))
+
     def test_error_positions_after_comments(self):
         prefix, comment = '{"models": [', '// models'
         for invalid in ('@]}', '{"model":"unterminated // value', '{"model":"m"},]}', '/* model */]}'):
