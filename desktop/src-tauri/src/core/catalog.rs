@@ -207,8 +207,8 @@ pub async fn refresh_catalog(home: &TempestHome, url: &str) -> Result<CatalogFil
         .text()
         .await
         .map_err(|e| format!("Catalog refresh read failed: {e}"))?;
-    let cat: CatalogFile = serde_json::from_str(&body)
-        .map_err(|e| format!("Remote catalog JSON invalid: {e}"))?;
+    let cat: CatalogFile =
+        serde_json::from_str(&body).map_err(|e| format!("Remote catalog JSON invalid: {e}"))?;
     if cat.models.is_empty() {
         return Err("Remote catalog contains zero models".into());
     }
@@ -275,36 +275,34 @@ pub fn register_local_model(
         .unwrap_or(id)
         .to_string();
     let lower = file_name.to_ascii_lowercase();
-    let inferred_family = matched
-        .map(|m| m.family.clone())
-        .or_else(|| {
-            if lower.contains("qwen4") {
-                Some("qwen4exp".into())
-            } else if lower.contains("glimmer") {
-                Some("museglimmer".into())
-            } else {
-                None
-            }
-        });
+    let inferred_family = matched.map(|m| m.family.clone()).or_else(|| {
+        if lower.contains("qwen4") {
+            Some("qwen4exp".into())
+        } else if lower.contains("glimmer") {
+            Some("museglimmer".into())
+        } else {
+            None
+        }
+    });
     let default_spec = matched
         .map(|m| m.default_args.spec)
         .unwrap_or(if lower.contains("glimmer") { 16 } else { 8 });
     let entry = RegisteredModel {
         id: id.to_string(),
-        name: matched
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| {
-                Path::new(&file_name)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&file_name)
-                    .to_string()
-            }),
+        name: matched.map(|m| m.name.clone()).unwrap_or_else(|| {
+            Path::new(&file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&file_name)
+                .to_string()
+        }),
         path: normalize_win_path(&abs),
         size_gib: len as f64 / (1024.0 * 1024.0 * 1024.0),
         sha256,
         source: source.to_string(),
-        catalog_id: matched.map(|m| m.id.clone()).or_else(|| catalog_id.map(str::to_string)),
+        catalog_id: matched
+            .map(|m| m.id.clone())
+            .or_else(|| catalog_id.map(str::to_string)),
         family: inferred_family,
         default_spec,
     };
@@ -357,13 +355,19 @@ pub fn compute_safe_resident_budget_gib(vram_gib: u32, ram_gib: u32, model_size_
     let max_host_budget = if ram_gib >= 60 {
         ram_gib.saturating_sub(16).min(32)
     } else if ram_gib >= 28 {
-        if vram_gib >= 20 { 14 } else { 12 }
+        if vram_gib >= 20 {
+            14
+        } else {
+            12
+        }
     } else if ram_gib >= 20 {
         8
     } else {
         6
     };
-    let needed = (model_size_gib - (vram_gib.saturating_sub(3) as f64)).ceil().max(0.0) as u32;
+    let needed = (model_size_gib - (vram_gib.saturating_sub(3) as f64))
+        .ceil()
+        .max(0.0) as u32;
     if needed == 0 {
         // Pure-VRAM pack still gets a small safety budget only if RAM is roomy.
         max_host_budget.min(4)
@@ -540,7 +544,11 @@ pub fn collect_model_filenames(dirs: &[PathBuf]) -> std::collections::HashSet<St
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             if ext == "basalt" || ext == "caldera" {
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                     names.insert(name.to_ascii_lowercase());
@@ -634,10 +642,7 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 pub fn part_path_for(dest: &Path) -> PathBuf {
-    let mut name = dest
-        .file_name()
-        .unwrap_or_default()
-        .to_os_string();
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
     name.push(".part");
     dest.with_file_name(name)
 }
@@ -660,12 +665,20 @@ fn parse_content_range_header(raw: &str) -> Option<(Option<u64>, u64)> {
 }
 
 fn parse_content_range_total(resp: &reqwest::Response) -> Option<u64> {
-    let raw = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    let raw = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
     parse_content_range_header(raw).map(|(_, total)| total)
 }
 
 fn parse_content_range_start(resp: &reqwest::Response) -> Option<u64> {
-    let raw = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    let raw = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
     parse_content_range_header(raw).and_then(|(start, _)| start)
 }
 
@@ -677,8 +690,7 @@ pub async fn download_with_resume(
     expected_sha256: Option<&str>,
 ) -> Result<DownloadOutcome, String> {
     static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
-    download_with_resume_with_progress(url, dest, expected_sha256, &NEVER_CANCEL, |_, _| {})
-        .await
+    download_with_resume_with_progress(url, dest, expected_sha256, &NEVER_CANCEL, |_, _| {}).await
 }
 
 /// Cancellable, progress-reporting variant of [`download_with_resume`].
@@ -754,6 +766,7 @@ pub async fn download_with_resume_with_progress(
         }
         let f = tokio::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&part)
             .await
@@ -845,8 +858,13 @@ pub async fn download_with_resume_with_progress(
     if dest.exists() {
         let _ = std::fs::remove_file(dest);
     }
-    std::fs::rename(&part, dest)
-        .map_err(|e| format!("Failed to move {} -> {}: {e}", part.display(), dest.display()))?;
+    std::fs::rename(&part, dest).map_err(|e| {
+        format!(
+            "Failed to move {} -> {}: {e}",
+            part.display(),
+            dest.display()
+        )
+    })?;
     // Ensure clean flush even on existing handles isn't needed after rename, done.
     Ok(DownloadOutcome {
         dest: normalize_win_path(dest),
@@ -900,7 +918,11 @@ pub async fn download_model(
         .filter(|s| !s.is_empty())
         .or_else(|| {
             let s = entry.sha256.trim();
-            if s.is_empty() { None } else { Some(s) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
         });
     let dest = home.models_dir().join(&entry.filename);
     let dl = download_with_resume_with_progress(&url, &dest, expected, cancel, on_progress).await?;
@@ -938,9 +960,21 @@ mod tests {
     #[test]
     fn fit_engine_matrix_across_vram_ram_and_arches() {
         let cat = load_bundled_catalog().unwrap();
-        let swift = cat.models.iter().find(|m| m.id == "swift-qwen4-35b-a3b-nvfp4").unwrap();
-        let compact = cat.models.iter().find(|m| m.id == "qwen4-35b-a3b-stq-200bpw-8gb").unwrap();
-        let qwen_stq = cat.models.iter().find(|m| m.id == "qwen4-35b-a3b-stq-300bpw").unwrap();
+        let swift = cat
+            .models
+            .iter()
+            .find(|m| m.id == "swift-qwen4-35b-a3b-nvfp4")
+            .unwrap();
+        let compact = cat
+            .models
+            .iter()
+            .find(|m| m.id == "qwen4-35b-a3b-stq-200bpw-8gb")
+            .unwrap();
+        let qwen_stq = cat
+            .models
+            .iter()
+            .find(|m| m.id == "qwen4-35b-a3b-stq-300bpw")
+            .unwrap();
 
         // Unsupported arch always TooLarge
         for vram in [8, 12, 16, 24] {
@@ -951,16 +985,34 @@ mod tests {
         }
 
         // RDNA 4 matrix for Swift NVFP4 (min 12/24, rec 16/32)
-        assert_eq!(evaluate_fit(swift, "rdna4", 8, 16, false).fit, FitStatus::TooLarge);
-        assert_eq!(evaluate_fit(swift, "rdna4", 8, 32, false).fit, FitStatus::TooLarge);
-        assert_eq!(evaluate_fit(swift, "rdna4", 12, 16, false).fit, FitStatus::TooLarge);
-        assert_eq!(evaluate_fit(swift, "rdna4", 12, 32, false).fit, FitStatus::FitsTight);
-        assert_eq!(evaluate_fit(swift, "rdna4", 16, 16, false).fit, FitStatus::TooLarge);
+        assert_eq!(
+            evaluate_fit(swift, "rdna4", 8, 16, false).fit,
+            FitStatus::TooLarge
+        );
+        assert_eq!(
+            evaluate_fit(swift, "rdna4", 8, 32, false).fit,
+            FitStatus::TooLarge
+        );
+        assert_eq!(
+            evaluate_fit(swift, "rdna4", 12, 16, false).fit,
+            FitStatus::TooLarge
+        );
+        assert_eq!(
+            evaluate_fit(swift, "rdna4", 12, 32, false).fit,
+            FitStatus::FitsTight
+        );
+        assert_eq!(
+            evaluate_fit(swift, "rdna4", 16, 16, false).fit,
+            FitStatus::TooLarge
+        );
         let r9070 = evaluate_fit(swift, "rdna4", 16, 32, false);
         assert_eq!(r9070.fit, FitStatus::Recommended);
         assert_eq!(r9070.resident_budget_gib, 12);
         assert_eq!(r9070.recommended_kv, "nvfp4");
-        assert_eq!(evaluate_fit(swift, "rdna4", 24, 64, false).fit, FitStatus::Recommended);
+        assert_eq!(
+            evaluate_fit(swift, "rdna4", 24, 64, false).fit,
+            FitStatus::Recommended
+        );
 
         // RDNA 3 selects q4_0 at 16 GB and int8 at 24 GB for nvfp4-default models
         let r7800 = evaluate_fit(swift, "rdna3", 16, 32, false);
@@ -974,7 +1026,10 @@ mod tests {
         let c8 = evaluate_fit(compact, "rdna4", 8, 16, false);
         assert_eq!(c8.fit, FitStatus::FitsTight);
         assert_eq!(c8.recommended_context, 65_536);
-        assert_eq!(evaluate_fit(qwen_stq, "rdna3", 16, 16, false).fit, FitStatus::Recommended);
+        assert_eq!(
+            evaluate_fit(qwen_stq, "rdna3", 16, 16, false).fit,
+            FitStatus::Recommended
+        );
     }
 
     #[test]
@@ -985,19 +1040,29 @@ mod tests {
         let external = tmp.join("external-models");
         std::fs::create_dir_all(&external).unwrap();
         let cat = load_bundled_catalog().unwrap();
-        let entry = cat.models.iter().find(|m| m.id == "swift-qwen4-35b-a3b-nvfp4").unwrap();
+        let entry = cat
+            .models
+            .iter()
+            .find(|m| m.id == "swift-qwen4-35b-a3b-nvfp4")
+            .unwrap();
         // No registration, no home\\models file: only the external folder has it.
         std::fs::write(external.join(&entry.filename), b"fake pack").unwrap();
-        let fits = recommend_models_with_dirs(&home, "rdna4", 16, 32, std::slice::from_ref(&external)).unwrap();
+        let fits =
+            recommend_models_with_dirs(&home, "rdna4", 16, 32, std::slice::from_ref(&external))
+                .unwrap();
         let hit = fits.iter().find(|f| f.id == entry.id).unwrap();
-        assert!(hit.installed, "external model_dirs file should mark installed");
+        assert!(
+            hit.installed,
+            "external model_dirs file should mark installed"
+        );
         let other = fits.iter().find(|f| f.id != entry.id).unwrap();
         assert!(!other.installed);
         // ui_state.json model_dirs alone (via recommend_models) must also work.
         std::fs::create_dir_all(home.root()).unwrap();
         std::fs::write(
             home.ui_state_file(),
-            serde_json::json!({ "model_dirs": [external.to_string_lossy().to_string()] }).to_string(),
+            serde_json::json!({ "model_dirs": [external.to_string_lossy().to_string()] })
+                .to_string(),
         )
         .unwrap();
         let fits2 = recommend_models(&home, "rdna4", 16, 32).unwrap();
@@ -1007,8 +1072,14 @@ mod tests {
 
     #[test]
     fn parse_content_range_header_extracts_start_and_total() {
-        assert_eq!(parse_content_range_header("bytes 40000-131071/131072"), Some((Some(40_000), 131_072)));
-        assert_eq!(parse_content_range_header("bytes */131072"), Some((None, 131_072)));
+        assert_eq!(
+            parse_content_range_header("bytes 40000-131071/131072"),
+            Some((Some(40_000), 131_072))
+        );
+        assert_eq!(
+            parse_content_range_header("bytes */131072"),
+            Some((None, 131_072))
+        );
         assert_eq!(parse_content_range_header("garbage"), None);
         assert_eq!(parse_content_range_header("bytes 0-9/*"), None);
     }
@@ -1022,7 +1093,15 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 2048];
             let _ = sock.read(&mut buf).await.unwrap();
-            sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).as_bytes()).await.unwrap();
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
             sock.write_all(&payload).await.unwrap();
             sock.flush().await.unwrap();
         });
@@ -1031,7 +1110,10 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let dest = tmp.join("model.basalt");
         std::fs::write(&dest, b"stale good-looking file").unwrap();
-        let err = download_with_resume(&format!("http://{addr}/m"), &dest, Some("0000000000000000")).await.unwrap_err();
+        let err =
+            download_with_resume(&format!("http://{addr}/m"), &dest, Some("0000000000000000"))
+                .await
+                .unwrap_err();
         assert!(err.contains("SHA256 mismatch"));
         assert!(!dest.exists(), "stale dest must be removed on mismatch");
         assert!(!part_path_for(&dest).exists());
@@ -1062,8 +1144,18 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let dest = tmp.join("model.basalt");
         // Stale partial with extra garbage beyond the real payload.
-        std::fs::write(part_path_for(&dest), [payload[..40_000.min(payload.len())].to_vec(), b"GARBAGE".to_vec()].concat()).unwrap();
-        let out = download_with_resume(&format!("http://{addr}/m"), &dest, Some(&good_sha)).await.unwrap();
+        std::fs::write(
+            part_path_for(&dest),
+            [
+                payload[..40_000.min(payload.len())].to_vec(),
+                b"GARBAGE".to_vec(),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let out = download_with_resume(&format!("http://{addr}/m"), &dest, Some(&good_sha))
+            .await
+            .unwrap();
         assert_eq!(out.bytes_total, payload.len() as u64);
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
         srv.abort();
@@ -1086,7 +1178,9 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let dest = tmp.join("model.basalt");
         std::fs::write(part_path_for(&dest), vec![0u8; 110]).unwrap();
-        let err = download_with_resume(&format!("http://{addr}/m"), &dest, None).await.unwrap_err();
+        let err = download_with_resume(&format!("http://{addr}/m"), &dest, None)
+            .await
+            .unwrap_err();
         assert!(err.contains("range not satisfiable"), "{err}");
         assert!(!part_path_for(&dest).exists());
         assert!(!dest.exists());
@@ -1096,7 +1190,9 @@ mod tests {
 
     #[tokio::test]
     async fn resumable_range_download_and_sha256_verification() {
-        let payload: Vec<u8> = (0..131_072u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+        let payload: Vec<u8> = (0..131_072u32)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect();
         let mut hasher = Sha256::new();
         hasher.update(&payload);
         let good_sha = bytes_to_hex(&hasher.finalize());
@@ -1150,7 +1246,9 @@ mod tests {
         std::fs::write(&part, &payload[..40_000]).unwrap();
 
         let url = format!("http://{addr}/model.basalt");
-        let out = download_with_resume(&url, &dest, Some(&good_sha)).await.unwrap();
+        let out = download_with_resume(&url, &dest, Some(&good_sha))
+            .await
+            .unwrap();
         assert_eq!(out.resumed_from, 40_000);
         assert_eq!(out.bytes_total, payload.len() as u64);
         assert!(out.sha256_verified);
@@ -1159,7 +1257,8 @@ mod tests {
         assert!(!part.exists());
 
         // Corrupt SHA256 must fail and remove .part cleanly.
-        let bad = download_with_resume(&url, &tmp.join("bad.basalt"), Some("0000000000000000")).await;
+        let bad =
+            download_with_resume(&url, &tmp.join("bad.basalt"), Some("0000000000000000")).await;
         assert!(bad.is_err());
         assert!(bad.unwrap_err().contains("SHA256 mismatch"));
         assert!(!tmp.join("bad.basalt.part").exists());

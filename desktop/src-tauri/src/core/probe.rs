@@ -37,10 +37,7 @@ pub struct ProbeReport {
 /// Maps a GPU marketing name (or gfx target string) to `(gpu_arch, arch_family)`.
 pub fn classify_gpu_arch(gpu_name: &str) -> (&'static str, &'static str) {
     let lower = gpu_name.to_ascii_lowercase();
-    if lower.contains("gfx1201")
-        || lower.contains("9070")
-        || lower.contains("r9700")
-    {
+    if lower.contains("gfx1201") || lower.contains("9070") || lower.contains("r9700") {
         return ("gfx1201", "rdna4");
     }
     if lower.contains("gfx1200") || lower.contains("9060") {
@@ -58,7 +55,11 @@ pub fn classify_gpu_arch(gpu_name: &str) -> (&'static str, &'static str) {
     if lower.contains("gfx1102") || lower.contains("7600") {
         return ("gfx1102", "rdna3");
     }
-    if lower.contains("gfx11") || lower.contains("radeon 780m") || lower.contains("890m") || lower.contains("8060s") {
+    if lower.contains("gfx11")
+        || lower.contains("radeon 780m")
+        || lower.contains("890m")
+        || lower.contains("8060s")
+    {
         return ("gfx110x", "rdna3");
     }
     ("unsupported", "unsupported")
@@ -180,11 +181,29 @@ mod tests {
 
     #[test]
     fn classifies_rdna4_rdna3_and_unsupported() {
-        assert_eq!(classify_gpu_arch("AMD Radeon RX 9070 XT"), ("gfx1201", "rdna4"));
-        assert_eq!(classify_gpu_arch("AMD Radeon RX 9060 XT"), ("gfx1200", "rdna4"));
-        assert_eq!(classify_gpu_arch("AMD Radeon RX 7900 XTX"), ("gfx1100", "rdna3"));
-        assert_eq!(classify_gpu_arch("AMD Radeon RX 7800 XT"), ("gfx1101", "rdna3"));
-        assert_eq!(classify_gpu_arch("AMD Radeon RX 7600"), ("gfx1102", "rdna3"));
-        assert_eq!(classify_gpu_arch("NVIDIA GeForce RTX 4090"), ("unsupported", "unsupported"));
+        assert_eq!(
+            classify_gpu_arch("AMD Radeon RX 9070 XT"),
+            ("gfx1201", "rdna4")
+        );
+        assert_eq!(
+            classify_gpu_arch("AMD Radeon RX 9060 XT"),
+            ("gfx1200", "rdna4")
+        );
+        assert_eq!(
+            classify_gpu_arch("AMD Radeon RX 7900 XTX"),
+            ("gfx1100", "rdna3")
+        );
+        assert_eq!(
+            classify_gpu_arch("AMD Radeon RX 7800 XT"),
+            ("gfx1101", "rdna3")
+        );
+        assert_eq!(
+            classify_gpu_arch("AMD Radeon RX 7600"),
+            ("gfx1102", "rdna3")
+        );
+        assert_eq!(
+            classify_gpu_arch("NVIDIA GeForce RTX 4090"),
+            ("unsupported", "unsupported")
+        );
     }
 }

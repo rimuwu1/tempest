@@ -196,8 +196,8 @@ pub fn start_paseo() -> Result<PaseoStatus, String> {
         return Ok(build_status(binary, true, port));
     }
     let launch_path = refreshed_launch_path();
-    let binary = binary
-        .ok_or_else(|| "Install Paseo first: npm install -g @getpaseo/cli".to_string())?;
+    let binary =
+        binary.ok_or_else(|| "Install Paseo first: npm install -g @getpaseo/cli".to_string())?;
     // Isolated binaries need <TEMPEST_HOME>\tools\node first on PATH so
     // paseo.cmd (a Node shim) works with no Node/npm on the inherited PATH.
     let child_path = match &located_path {
@@ -471,12 +471,18 @@ mod tests {
             child_path_for(&home, &shim, base),
             format!("{}{}{}", home.node_dir().display(), sep, base)
         );
-        assert_eq!(child_path_for(&home, std::path::Path::new("paseo"), base), base);
+        assert_eq!(
+            child_path_for(&home, std::path::Path::new("paseo"), base),
+            base
+        );
         // Fallback shim directly under tools/paseo also resolves.
         let _ = std::fs::remove_file(&shim);
         let direct = home.paseo_dir().join("paseo.cmd");
         std::fs::write(&direct, b"@echo off\r\n").unwrap();
-        assert_eq!(locate_paseo_binary(&home).as_deref(), Some(direct.as_path()));
+        assert_eq!(
+            locate_paseo_binary(&home).as_deref(),
+            Some(direct.as_path())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -531,13 +537,18 @@ mod tests {
     /// True when `GET /` on the port returns an HTTP 200 status line.
     fn http_200(port: u16) -> bool {
         let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)) else {
+        let Ok(mut s) =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
+        else {
             return false;
         };
         let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(1000)));
         let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
         use std::io::{Read, Write};
-        let _ = s.write_all(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes());
+        let _ = s.write_all(
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        );
         let mut buf = [0u8; 256];
         matches!(s.read(&mut buf), Ok(n) if n > 0)
             && String::from_utf8_lossy(&buf[..]).starts_with("HTTP/")
@@ -579,8 +590,13 @@ mod tests {
                 return Err(format!("pre-start probe unexpected: {before:?}"));
             }
             let started = start_paseo()?;
-            if !started.running || !started.installed || started.web_url != format!("http://127.0.0.1:{port}") {
-                return Err(format!("start_paseo returned unexpected status: {started:?}"));
+            if !started.running
+                || !started.installed
+                || started.web_url != format!("http://127.0.0.1:{port}")
+            {
+                return Err(format!(
+                    "start_paseo returned unexpected status: {started:?}"
+                ));
             }
             for _ in 0..20 {
                 if http_200(port) {
@@ -598,7 +614,9 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
-            Err(format!("probe_status still reports running after stop_paseo on port {port}"))
+            Err(format!(
+                "probe_status still reports running after stop_paseo on port {port}"
+            ))
         })();
         if let Err(e) = outcome {
             let _ = stop_paseo();

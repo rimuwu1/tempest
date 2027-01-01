@@ -138,7 +138,9 @@ pub fn start_decision(
 fn is_isolated_paseo_binary(home: &TempestHome, binary: &Path) -> bool {
     let base = home.paseo_dir().to_string_lossy().to_ascii_lowercase();
     let cand = binary.to_string_lossy().to_ascii_lowercase();
-    if cand == base { return true; }
+    if cand == base {
+        return true;
+    }
     match cand.strip_prefix(&base) {
         Some(rest) => rest.starts_with("\\") || rest.starts_with("/"),
         None => false,
@@ -245,7 +247,10 @@ pub struct PaseoInstallResult {
 
 pub fn parse_node_major(version_output: &str) -> Option<u32> {
     let trimmed = version_output.trim();
-    let no_v = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+    let no_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
     no_v.split('.').next()?.parse::<u32>().ok()
 }
 
@@ -299,12 +304,19 @@ pub fn locate_portable_node(home: &TempestHome) -> Option<PathBuf> {
 }
 
 fn query_node_version() -> Option<String> {
-    let out = win_proc::hidden_cmd("node").arg("--version").output().ok()?;
+    let out = win_proc::hidden_cmd("node")
+        .arg("--version")
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 fn has_system_npm() -> bool {
@@ -337,13 +349,16 @@ pub fn inspect_paseo(home: &TempestHome) -> PaseoProbe {
     let sys_node_major = sys_node_ver.as_deref().and_then(parse_node_major);
     let npm_ok = has_system_npm();
     let portable = locate_portable_node(home);
-    let strategy = plan_paseo_strategy(paseo_binary.is_some(), sys_node_major, npm_ok, portable.is_some());
+    let strategy = plan_paseo_strategy(
+        paseo_binary.is_some(),
+        sys_node_major,
+        npm_ok,
+        portable.is_some(),
+    );
     // Managed-daemon liveness comes only from `state/paseo.json` + PID
     // liveness; a stale dead PID clears the file and reports not running.
     let (running, pid, port, web_url) = match load_paseo_state(home) {
-        Some(st) if pid_is_alive(st.pid) => {
-            (true, Some(st.pid), Some(st.port), Some(st.web_url))
-        }
+        Some(st) if pid_is_alive(st.pid) => (true, Some(st.pid), Some(st.port), Some(st.web_url)),
         Some(_) => {
             let _ = std::fs::remove_file(paseo_state_file(home));
             (false, None, None, None)
@@ -369,7 +384,10 @@ pub fn inspect_paseo(home: &TempestHome) -> PaseoProbe {
 /// Starts the managed Paseo daemon via the shared `paseo_mgr` spec
 /// (`build_start_spec` + `build_config_commands`), detached with logs in
 /// `<TEMPEST_HOME>\logs\paseo.{out,err}` and state in `state/paseo.json`.
-pub fn start_paseo(home: &TempestHome, requested_port: Option<u16>) -> Result<PaseoStartResult, String> {
+pub fn start_paseo(
+    home: &TempestHome,
+    requested_port: Option<u16>,
+) -> Result<PaseoStartResult, String> {
     home.ensure_layout()?;
     let port = resolve_paseo_port(home, requested_port);
     if let Some(existing) = load_paseo_state(home) {
@@ -399,9 +417,8 @@ pub fn start_paseo(home: &TempestHome, requested_port: Option<u16>) -> Result<Pa
         }
     }
     let (binary_path, _isolated) = locate_paseo_binary(home);
-    let binary_path = binary_path.ok_or_else(|| {
-        "Paseo not installed; run `tempest-ctl paseo install` first".to_string()
-    })?;
+    let binary_path = binary_path
+        .ok_or_else(|| "Paseo not installed; run `tempest-ctl paseo install` first".to_string())?;
     let binary = binary_path.to_string_lossy().to_string();
     let base_path = std::env::var("PATH").unwrap_or_default();
     let child_path = build_paseo_child_path(home, &binary_path, &base_path);
@@ -461,7 +478,9 @@ pub fn start_paseo(home: &TempestHome, requested_port: Option<u16>) -> Result<Pa
                 let h = GetStdHandle(id);
                 if !h.is_null() && h != (-1isize) as *mut c_void {
                     let mut flags: u32 = 0;
-                    if GetHandleInformation(h, &mut flags) != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 {
+                    if GetHandleInformation(h, &mut flags) != 0
+                        && (flags & HANDLE_FLAG_INHERIT) != 0
+                    {
                         let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
                         saved.push((h, flags));
                     }
@@ -477,7 +496,9 @@ pub fn start_paseo(home: &TempestHome, requested_port: Option<u16>) -> Result<Pa
         res.map_err(|e| format!("Failed to start Paseo: {e}"))?
     };
     #[cfg(not(windows))]
-    let mut child = cmd.spawn().map_err(|e| format!("Failed to start Paseo: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start Paseo: {e}"))?;
     let pid = child.id();
     let web_url = web_url_for_port(port);
     let state = PaseoStateFile {
@@ -585,10 +606,9 @@ pub async fn install_paseo(
         .unwrap_or(DEFAULT_PORTABLE_NODE_URL);
 
     let mut commands = Vec::new();
-    let note: String;
-    match probe.strategy {
+    let note: String = match probe.strategy {
         PaseoInstallStrategy::AlreadyInstalled => {
-            note = format!(
+            let note = format!(
                 "Paseo already available at {}",
                 probe.paseo_binary.as_deref().unwrap_or("paseo")
             );
@@ -597,7 +617,9 @@ pub async fn install_paseo(
                 strategy: probe.strategy,
                 commands,
                 target_dir: paseo_dir.to_string_lossy().to_string(),
-                node_dir: probe.portable_node_binary.map(|_| node_dir.to_string_lossy().to_string()),
+                node_dir: probe
+                    .portable_node_binary
+                    .map(|_| node_dir.to_string_lossy().to_string()),
                 installed_binary: probe.paseo_binary,
                 note,
             });
@@ -606,7 +628,8 @@ pub async fn install_paseo(
             let npm_bin = if probe.portable_node_binary.is_some()
                 && probe.system_node_major.unwrap_or(0) < MIN_NODE_MAJOR
             {
-                node_dir.join(if cfg!(windows) { "npm.cmd" } else { "bin/npm" })
+                node_dir
+                    .join(if cfg!(windows) { "npm.cmd" } else { "bin/npm" })
                     .to_string_lossy()
                     .to_string()
             } else if cfg!(windows) {
@@ -645,7 +668,7 @@ pub async fn install_paseo(
                 let err = String::from_utf8_lossy(&out.stderr);
                 return Err(format!("npm install Paseo failed: {}", err.trim()));
             }
-            note = "Installed Paseo into isolated tools/paseo".into();
+            "Installed Paseo into isolated tools/paseo".into()
         }
         PaseoInstallStrategy::InstallPortableNode => {
             commands.push(format!("download {node_src} -> {}", node_dir.display()));
@@ -681,7 +704,9 @@ pub async fn install_paseo(
                 if let Some(exp) = node_sha256.map(str::trim).filter(|s| !s.is_empty()) {
                     let act = sha256_file_hex(&p)?;
                     if !act.eq_ignore_ascii_case(exp) {
-                        return Err(format!("Portable Node SHA256 mismatch: expected {exp}, got {act}"));
+                        return Err(format!(
+                            "Portable Node SHA256 mismatch: expected {exp}, got {act}"
+                        ));
                     }
                 }
                 p
@@ -717,9 +742,9 @@ pub async fn install_paseo(
                 let err = String::from_utf8_lossy(&out.stderr);
                 return Err(format!("Portable npm install Paseo failed: {}", err.trim()));
             }
-            note = "Bootstrapped portable Node and installed Paseo into isolated tools/paseo".into();
+            "Bootstrapped portable Node and installed Paseo into isolated tools/paseo".into()
         }
-    }
+    };
 
     let final_bin = locate_isolated_paseo(home).map(|p| p.to_string_lossy().to_string());
     Ok(PaseoInstallResult {
@@ -799,8 +824,16 @@ mod tests {
         save_paseo_state(&home, &st).unwrap();
         assert_eq!(load_paseo_state(&home), Some(st.clone()));
         let probe = inspect_paseo(&home);
-        assert!(!probe.running && probe.pid.is_none() && probe.port.is_none() && probe.web_url.is_none());
-        assert!(!paseo_state_file(&home).is_file(), "stale paseo.json must be cleared");
+        assert!(
+            !probe.running
+                && probe.pid.is_none()
+                && probe.port.is_none()
+                && probe.web_url.is_none()
+        );
+        assert!(
+            !paseo_state_file(&home).is_file(),
+            "stale paseo.json must be cleared"
+        );
         let _ = std::fs::remove_dir_all(home.root());
     }
 
@@ -808,8 +841,14 @@ mod tests {
     fn start_decision_guards_same_port_diff_port_and_stopped() {
         let st = sample_state(1234, 6767);
         assert_eq!(start_decision(None, false, 6767), StartDecision::Start);
-        assert_eq!(start_decision(Some(&st), true, 6767), StartDecision::AlreadyRunning);
-        assert_eq!(start_decision(Some(&st), true, 7777), StartDecision::DifferentPortRunning);
+        assert_eq!(
+            start_decision(Some(&st), true, 6767),
+            StartDecision::AlreadyRunning
+        );
+        assert_eq!(
+            start_decision(Some(&st), true, 7777),
+            StartDecision::DifferentPortRunning
+        );
         assert_eq!(start_decision(Some(&st), false, 6767), StartDecision::Start);
         assert_eq!(start_decision(Some(&st), false, 7777), StartDecision::Start);
     }
@@ -826,15 +865,25 @@ mod tests {
     #[test]
     fn portable_node_dir_prepended_only_for_isolated_paseo_binary() {
         let home = test_home("childpath");
-        let isolated = home.paseo_dir().join("node_modules").join(".bin").join("paseo.cmd");
+        let isolated = home
+            .paseo_dir()
+            .join("node_modules")
+            .join(".bin")
+            .join("paseo.cmd");
         #[cfg(windows)]
         let base = r"C:\Windows\System32";
         #[cfg(not(windows))]
         let base = "/usr/bin";
         let built = build_paseo_child_path(&home, &isolated, base);
         let sep = if cfg!(windows) { ';' } else { ':' };
-        assert_eq!(built, format!("{}{}{}", home.node_dir().display(), sep, base));
-        assert_eq!(build_paseo_child_path(&home, Path::new("paseo"), base), base);
+        assert_eq!(
+            built,
+            format!("{}{}{}", home.node_dir().display(), sep, base)
+        );
+        assert_eq!(
+            build_paseo_child_path(&home, Path::new("paseo"), base),
+            base
+        );
         let _ = std::fs::remove_dir_all(home.root());
     }
 }

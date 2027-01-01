@@ -7,12 +7,14 @@ pub struct TempestHome {
     root: PathBuf,
 }
 
-impl TempestHome {
+impl Default for TempestHome {
     /// Resolves `TEMPEST_HOME` (when set) or the default `%LOCALAPPDATA%\Tempest`.
-    pub fn default() -> Self {
+    fn default() -> Self {
         Self::from_override(None)
     }
+}
 
+impl TempestHome {
     /// Alias for [`Self::default`]: `TEMPEST_HOME` when set, else the default home.
     pub fn from_env_or_default() -> Self {
         Self::default()
@@ -164,9 +166,17 @@ mod tests {
         assert_eq!(h.runtime_dir(), root.join("runtime"));
         assert_eq!(h.node_dir(), root.join("tools").join("node"));
         assert_eq!(h.paseo_dir(), root.join("tools").join("paseo"));
-        assert_eq!(h.daemon_state_file(), root.join("state").join("daemon.json"));
+        assert_eq!(
+            h.daemon_state_file(),
+            root.join("state").join("daemon.json")
+        );
         assert_eq!(h.python_dir(), root.join("tools").join("python"));
-        assert_eq!(h.python_manifest_file(), root.join("tools").join("python").join("python-manifest.json"));
+        assert_eq!(
+            h.python_manifest_file(),
+            root.join("tools")
+                .join("python")
+                .join("python-manifest.json")
+        );
         assert_eq!(h.ui_state_file(), root.join("ui_state.json"));
     }
 }

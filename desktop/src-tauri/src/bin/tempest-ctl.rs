@@ -204,16 +204,12 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                 "install" => {
                     let (url_ovr, rest1) = take_flag(tail, "--url")?;
                     let (sha_ovr, rest2) = take_flag(&rest1, "--sha256")?;
-                    let id = rest2
-                        .first()
-                        .ok_or_else(|| "usage: model install <id> [--url <override>] [--sha256 <hex>]".to_string())?;
-                    let (reg, dl) = catalog::install_model(
-                        home,
-                        id,
-                        url_ovr.as_deref(),
-                        sha_ovr.as_deref(),
-                    )
-                    .await?;
+                    let id = rest2.first().ok_or_else(|| {
+                        "usage: model install <id> [--url <override>] [--sha256 <hex>]".to_string()
+                    })?;
+                    let (reg, dl) =
+                        catalog::install_model(home, id, url_ovr.as_deref(), sha_ovr.as_deref())
+                            .await?;
                     Ok(json!({
                         "ok": true,
                         "model": reg,
@@ -222,11 +218,12 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                 }
                 "register" => {
                     let (id_opt, rest) = take_flag(tail, "--id")?;
-                    let id = id_opt
-                        .ok_or_else(|| "usage: model register <local.basalt> --id <id>".to_string())?;
-                    let path_s = rest
-                        .first()
-                        .ok_or_else(|| "usage: model register <local.basalt> --id <id>".to_string())?;
+                    let id = id_opt.ok_or_else(|| {
+                        "usage: model register <local.basalt> --id <id>".to_string()
+                    })?;
+                    let path_s = rest.first().ok_or_else(|| {
+                        "usage: model register <local.basalt> --id <id>".to_string()
+                    })?;
                     let reg = catalog::register_local_model(
                         home,
                         std::path::Path::new(path_s),
@@ -247,7 +244,9 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                     }
                     Ok(json!({ "ok": true, "removed": id }))
                 }
-                _ => Err("usage: tempest-ctl model <list|recommend|install|register|remove>".into()),
+                _ => {
+                    Err("usage: tempest-ctl model <list|recommend|install|register|remove>".into())
+                }
             }
         }
         "runtime" => {
@@ -282,14 +281,9 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                         }
                     };
                     let expected_sha = sha_opt.as_deref().or(release_sha.as_deref());
-                    let st = runtime::install_runtime(
-                        home,
-                        &arch,
-                        &rocm_mode,
-                        &source,
-                        expected_sha,
-                    )
-                    .await?;
+                    let st =
+                        runtime::install_runtime(home, &arch, &rocm_mode, &source, expected_sha)
+                            .await?;
                     let mut out = json!({ "ok": true, "runtime": st, "source": source });
                     if with_python {
                         let py = python_env::install_python(home, None, None).await?;
@@ -301,12 +295,9 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                 "install-python" => {
                     let (src_opt, r1) = take_flag(tail, "--source")?;
                     let (sha_opt, _) = take_flag(&r1, "--sha256")?;
-                    let py = python_env::install_python(
-                        home,
-                        src_opt.as_deref(),
-                        sha_opt.as_deref(),
-                    )
-                    .await?;
+                    let py =
+                        python_env::install_python(home, src_opt.as_deref(), sha_opt.as_deref())
+                            .await?;
                     Ok(json!({ "ok": true, "python": py }))
                 }
                 _ => Err("usage: tempest-ctl runtime <status|install|install-python>".into()),
@@ -337,9 +328,9 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                     let (port_opt, _) = take_flag(tail, "--port")?;
                     let port: Option<u16> = match port_opt {
                         Some(v) => {
-                            let p: u16 = v
-                                .parse()
-                                .map_err(|_| format!("invalid --port '{v}' (expected 1..=65535)"))?;
+                            let p: u16 = v.parse().map_err(|_| {
+                                format!("invalid --port '{v}' (expected 1..=65535)")
+                            })?;
                             if p == 0 {
                                 return Err(format!("invalid --port '{v}' (expected 1..=65535)"));
                             }
@@ -387,7 +378,9 @@ async fn run(args: &[String], home: &TempestHome) -> Result<Value, String> {
                 _ => Err("usage: tempest-ctl daemon <start|status|stop|logs>".into()),
             }
         }
-        other => Err(format!("unknown command '{other}' (run `tempest-ctl --help`)")),
+        other => Err(format!(
+            "unknown command '{other}' (run `tempest-ctl --help`)"
+        )),
     }
 }
 

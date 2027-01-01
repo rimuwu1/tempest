@@ -140,10 +140,12 @@ fn apply_isolated_python_env(cmd: &mut std::process::Command) -> &mut std::proce
 }
 
 fn query_python_version(python_exe: &Path) -> Option<String> {
-    let out = apply_isolated_python_env(&mut win_proc::hidden_cmd(python_exe.to_string_lossy().as_ref()))
-        .arg("-V")
-        .output()
-        .ok()?;
+    let out = apply_isolated_python_env(&mut win_proc::hidden_cmd(
+        python_exe.to_string_lossy().as_ref(),
+    ))
+    .arg("-V")
+    .output()
+    .ok()?;
     parse_python_version(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -182,11 +184,13 @@ fn now_unix_secs() -> u64 {
 
 fn run_python(python_exe: &Path, args: &[&str], cwd: &Path) -> Result<(), String> {
     // `Command::args` (not a shell) keeps paths containing spaces intact.
-    let out = apply_isolated_python_env(&mut win_proc::hidden_cmd(python_exe.to_string_lossy().as_ref()))
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| format!("Failed to spawn {}: {e}", python_exe.display()))?;
+    let out = apply_isolated_python_env(&mut win_proc::hidden_cmd(
+        python_exe.to_string_lossy().as_ref(),
+    ))
+    .args(args)
+    .current_dir(cwd)
+    .output()
+    .map_err(|e| format!("Failed to spawn {}: {e}", python_exe.display()))?;
     if out.status.success() {
         return Ok(());
     }
@@ -268,7 +272,10 @@ pub async fn install_python(
     })?;
 
     let exe = find_python_exe(&py_dir).ok_or_else(|| {
-        format!("Extracted Python under {} does not contain python.exe", py_dir.display())
+        format!(
+            "Extracted Python under {} does not contain python.exe",
+            py_dir.display()
+        )
     })?;
 
     if let Some(pth) = find_pth_file(&py_dir) {
@@ -276,7 +283,11 @@ pub async fn install_python(
     }
 
     // Bootstrap pip only when absent.
-    let pip_present = py_dir.join("Lib").join("site-packages").join("pip").is_dir();
+    let pip_present = py_dir
+        .join("Lib")
+        .join("site-packages")
+        .join("pip")
+        .is_dir();
     if !pip_present {
         let get_pip = py_dir.join("get-pip.py");
         download_with_resume(GET_PIP_URL, &get_pip, None).await?;
@@ -359,7 +370,9 @@ mod tests {
         let pth = tmp.join("python312._pth");
         std::fs::write(&pth, "python312.zip\n.\n").unwrap();
         assert!(enable_import_site(&pth).unwrap());
-        assert!(std::fs::read_to_string(&pth).unwrap().contains("import site"));
+        assert!(std::fs::read_to_string(&pth)
+            .unwrap()
+            .contains("import site"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -369,7 +382,10 @@ mod tests {
         // Seed a poisoned environment on the command, then prove the
         // helper strips both variables before the child sees them.
         // `cmd /c set NAME` prints nothing when the variable is unset.
-        for (name, poison) in [("PYTHONPATH", r"C:\dev\poison"), ("PYTHONHOME", r"C:\dev\poison-home")] {
+        for (name, poison) in [
+            ("PYTHONPATH", r"C:\dev\poison"),
+            ("PYTHONHOME", r"C:\dev\poison-home"),
+        ] {
             let mut cmd = std::process::Command::new("cmd");
             cmd.env(name, poison);
             apply_isolated_python_env(&mut cmd);

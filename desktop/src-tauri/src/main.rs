@@ -448,10 +448,8 @@ fn save_settings(
         // Best-effort: keep config.json `port` in sync with proxy_port.
         let home = core_home();
         if let Ok(mut cfg) = core::config::load_config(&home) {
-            if cfg.port != p {
-                if core::config::set_value(&mut cfg, "port", &p.to_string()).is_ok() {
-                    let _ = core::config::save_config(&home, &cfg);
-                }
+            if cfg.port != p && core::config::set_value(&mut cfg, "port", &p.to_string()).is_ok() {
+                let _ = core::config::save_config(&home, &cfg);
             }
         }
     }
@@ -801,7 +799,10 @@ fn dedupe_model_dirs(existing: &[String], new_dir: &str) -> Vec<String> {
 /// Persists `model_dirs` into `<TEMPEST_HOME>\\ui_state.json` (preserving other keys).
 /// Delegates to `core::config::update_ui_state_model_dirs` so the GUI and
 /// lib-level tests exercise the same code path.
-fn update_ui_state_model_dirs(home: &core::home::TempestHome, dirs: &[String]) -> Result<(), String> {
+fn update_ui_state_model_dirs(
+    home: &core::home::TempestHome,
+    dirs: &[String],
+) -> Result<(), String> {
     core::config::update_ui_state_model_dirs(home, dirs)
 }
 
@@ -865,17 +866,38 @@ fn pick_models_folder(state: State<'_, AppState>) -> Result<serde_json::Value, S
         if let Ok(entries) = std::fs::read_dir(&folder) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if ext == "basalt" || ext == "caldera" {
-                    let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
-                    let _ = core::catalog::register_local_model(&home, &p, &id, None, "registered", None);
+                    let id = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("model")
+                        .to_string();
+                    let _ = core::catalog::register_local_model(
+                        &home,
+                        &p,
+                        &id,
+                        None,
+                        "registered",
+                        None,
+                    );
                 }
             }
         }
-        let found = rescan_models_inner(&*state);
-        let added = found.iter().filter(|m| {
-            std::path::Path::new(&m.path).parent().map(|p| p.to_string_lossy().eq_ignore_ascii_case(&folder)).unwrap_or(false)
-        }).count();
+        let found = rescan_models_inner(&state);
+        let added = found
+            .iter()
+            .filter(|m| {
+                std::path::Path::new(&m.path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().eq_ignore_ascii_case(&folder))
+                    .unwrap_or(false)
+            })
+            .count();
         Ok(serde_json::json!({ "folder": folder, "added_models": added }))
     }
     #[cfg(not(windows))]
@@ -926,16 +948,23 @@ async fn core_runtime_install(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "auto".to_string());
-    emit("resolving", "Resolving runtime arch and release asset", false, None);
+    emit(
+        "resolving",
+        "Resolving runtime arch and release asset",
+        false,
+        None,
+    );
     let arch = if arch_req.eq_ignore_ascii_case("auto") {
         match core::probe::run_probe(&home) {
-            Ok(report) => match core::runtime::resolve_runtime_arch(&arch_req, &report.hardware.arch_family) {
-                Ok(arch) => arch,
-                Err(e) => {
-                    emit("resolving", &e, true, Some(e.clone()));
-                    return Err(e);
+            Ok(report) => {
+                match core::runtime::resolve_runtime_arch(&arch_req, &report.hardware.arch_family) {
+                    Ok(arch) => arch,
+                    Err(e) => {
+                        emit("resolving", &e, true, Some(e.clone()));
+                        return Err(e);
+                    }
                 }
-            },
+            }
             Err(e) => {
                 emit("resolving", &e, true, Some(e.clone()));
                 return Err(e);
@@ -999,9 +1028,9 @@ async fn core_runtime_install(
 
 #[tauri::command]
 async fn core_paseo_status() -> Result<core::paseo::PaseoProbe, String> {
-    Ok(tauri::async_runtime::spawn_blocking(|| core::paseo::inspect_paseo(&core_home()))
+    tauri::async_runtime::spawn_blocking(|| core::paseo::inspect_paseo(&core_home()))
         .await
-        .map_err(|e| format!("core_paseo_status task failed: {e}"))?)
+        .map_err(|e| format!("core_paseo_status task failed: {e}"))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1028,9 +1057,9 @@ async fn core_daemon_stop() -> Result<core::daemon_ctl::DaemonStatus, String> {
 
 #[tauri::command]
 async fn core_daemon_logs() -> Result<core::daemon_ctl::DaemonLogs, String> {
-    Ok(tauri::async_runtime::spawn_blocking(|| core::daemon_ctl::read_daemon_logs(&core_home()))
+    tauri::async_runtime::spawn_blocking(|| core::daemon_ctl::read_daemon_logs(&core_home()))
         .await
-        .map_err(|e| format!("core_daemon_logs task failed: {e}"))?)
+        .map_err(|e| format!("core_daemon_logs task failed: {e}"))
 }
 
 fn main() {
@@ -1343,8 +1372,14 @@ mod tests {
 
     #[test]
     fn dedupe_model_dirs_is_case_insensitive_and_appends_new() {
-        assert_eq!(dedupe_model_dirs(&["C:\\Models".into()], "c:\\models"), vec!["C:\\Models"]);
-        assert_eq!(dedupe_model_dirs(&["C:\\Models".into()], "D:\\Packs"), vec!["C:\\Models", "D:\\Packs"]);
+        assert_eq!(
+            dedupe_model_dirs(&["C:\\Models".into()], "c:\\models"),
+            vec!["C:\\Models"]
+        );
+        assert_eq!(
+            dedupe_model_dirs(&["C:\\Models".into()], "D:\\Packs"),
+            vec!["C:\\Models", "D:\\Packs"]
+        );
         assert_eq!(dedupe_model_dirs(&[], "  "), Vec::<String>::new());
     }
 

@@ -57,7 +57,9 @@ pub struct ReleaseAsset {
 pub fn resolve_release_asset(json: &str, arch: &str) -> Result<ReleaseAsset, String> {
     let arch = arch.trim().to_ascii_lowercase();
     if arch != "rdna4" && arch != "rdna3" {
-        return Err(format!("Invalid runtime arch '{arch}' (expected rdna4|rdna3)"));
+        return Err(format!(
+            "Invalid runtime arch '{arch}' (expected rdna4|rdna3)"
+        ));
     }
     let v: Value = serde_json::from_str(json)
         .map_err(|e| format!("Failed to parse GitHub release JSON: {e}"))?;
@@ -299,7 +301,9 @@ pub fn resolve_runtime_arch(requested: &str, detected_arch_family: &str) -> Resu
         "auto" | "" => match detected_arch_family {
             "rdna4" => Ok("rdna4".into()),
             "rdna3" => Ok("rdna3".into()),
-            _ => Err("Auto arch detection found unsupported GPU; specify --arch rdna4|rdna3".into()),
+            _ => {
+                Err("Auto arch detection found unsupported GPU; specify --arch rdna4|rdna3".into())
+            }
         },
         "rdna4" | "gfx1201" | "gfx1200" => Ok("rdna4".into()),
         "rdna3" | "gfx1100" | "gfx1101" | "gfx1102" => Ok("rdna3".into()),
@@ -427,10 +431,9 @@ fn now_unix_secs() -> u64 {
 }
 
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
-    for entry in std::fs::read_dir(src)
-        .map_err(|e| format!("Failed reading {}: {e}", src.display()))?
+    std::fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+    for entry in
+        std::fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?
     {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let sp = entry.path();
@@ -465,9 +468,7 @@ pub fn is_rocm_path_entry(entry: &str) -> bool {
     // Segment-exact match for `hip` / `hip<digit>` (avoids matching `shipping`, `chip`, etc.).
     norm.split('/').any(|seg| {
         seg == "hip"
-            || (seg.starts_with("hip")
-                && seg.len() > 3
-                && seg.as_bytes()[3].is_ascii_digit())
+            || (seg.starts_with("hip") && seg.len() > 3 && seg.as_bytes()[3].is_ascii_digit())
             || seg.starts_with("hipblas")
             || seg.starts_with("rocblas")
     })
@@ -611,12 +612,19 @@ mod tests {
         let f = std::fs::File::create(path).unwrap();
         let mut zw = zip::ZipWriter::new(f);
         let opts = zip::write::SimpleFileOptions::default();
-        let pfx = if wrap_root { "tempest-v0.1.2-windows-rdna4/" } else { "" };
-        zw.start_file(format!("{pfx}bin/tempest.exe"), opts).unwrap();
+        let pfx = if wrap_root {
+            "tempest-v0.1.2-windows-rdna4/"
+        } else {
+            ""
+        };
+        zw.start_file(format!("{pfx}bin/tempest.exe"), opts)
+            .unwrap();
         zw.write_all(b"MZ-fake-tempest").unwrap();
-        zw.start_file(format!("{pfx}bin/amdhip64_6.dll"), opts).unwrap();
+        zw.start_file(format!("{pfx}bin/amdhip64_6.dll"), opts)
+            .unwrap();
         zw.write_all(b"fake-dll").unwrap();
-        zw.start_file(format!("{pfx}serve/service.py"), opts).unwrap();
+        zw.start_file(format!("{pfx}serve/service.py"), opts)
+            .unwrap();
         zw.write_all(b"# serve").unwrap();
         zw.finish().unwrap();
     }
@@ -632,12 +640,26 @@ mod tests {
         let sha = sha256_file_hex(&zip_path).unwrap();
 
         // Wrong SHA must fail.
-        assert!(install_runtime(&home, "rdna4", "isolated", zip_path.to_str().unwrap(), Some("deadbeef")).await.is_err());
+        assert!(install_runtime(
+            &home,
+            "rdna4",
+            "isolated",
+            zip_path.to_str().unwrap(),
+            Some("deadbeef")
+        )
+        .await
+        .is_err());
 
         // Right SHA installs cleanly and strips wrapper folder.
-        let st = install_runtime(&home, "rdna4", "isolated", zip_path.to_str().unwrap(), Some(&sha))
-            .await
-            .unwrap();
+        let st = install_runtime(
+            &home,
+            "rdna4",
+            "isolated",
+            zip_path.to_str().unwrap(),
+            Some(&sha),
+        )
+        .await
+        .unwrap();
         assert!(st.installed);
         assert_eq!(st.arch.as_deref(), Some("rdna4"));
         assert_eq!(st.version.as_deref(), Some("v0.1.2"));
@@ -659,17 +681,43 @@ mod tests {
         assert!(!iso_path.contains("C:\\AMD\\HIP\\bin"));
 
         let unset = isolated_rocm_unset_vars(
-            ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "ROCBLAS_TENSILE_LIBPATH", "PATH", "HOME"]
-                .into_iter()
-                .map(String::from),
+            [
+                "ROCM_PATH",
+                "HIP_PATH",
+                "HIP_PATH_64",
+                "HIPBLASLT_TENSILE_LIBPATH",
+                "ROCBLAS_TENSILE_LIBPATH",
+                "PATH",
+                "HOME",
+            ]
+            .into_iter()
+            .map(String::from),
         );
-        for must_unset in ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "ROCBLAS_TENSILE_LIBPATH"] {
-            assert!(unset.iter().any(|k| k == must_unset), "missing {must_unset} in {unset:?}");
+        for must_unset in [
+            "ROCM_PATH",
+            "HIP_PATH",
+            "HIP_PATH_64",
+            "HIPBLASLT_TENSILE_LIBPATH",
+            "ROCBLAS_TENSILE_LIBPATH",
+        ] {
+            assert!(
+                unset.iter().any(|k| k == must_unset),
+                "missing {must_unset} in {unset:?}"
+            );
         }
         assert!(!unset.iter().any(|k| k == "PATH" || k == "HOME"));
 
-        let sys_env = resolve_runtime_env(&home, "system", "C:\\Windows\\System32", Some(&tmp.to_string_lossy()));
-        let sys_mode = &sys_env.iter().find(|(k, _)| k == "TEMPEST_ROCM_MODE").unwrap().1;
+        let sys_env = resolve_runtime_env(
+            &home,
+            "system",
+            "C:\\Windows\\System32",
+            Some(&tmp.to_string_lossy()),
+        );
+        let sys_mode = &sys_env
+            .iter()
+            .find(|(k, _)| k == "TEMPEST_ROCM_MODE")
+            .unwrap()
+            .1;
         assert_eq!(sys_mode, "system");
 
         // Isolated python under tools\python is prepended and exported as PYTHON.
@@ -687,20 +735,39 @@ mod tests {
 
     #[tokio::test]
     async fn install_runtime_extract_failure_preserves_working_runtime() {
-        let tmp = std::env::temp_dir().join(format!("tempest_rt_extract_fail_{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("tempest_rt_extract_fail_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let home = TempestHome::from_override(Some(&tmp.join("home")));
         let good = tmp.join("good.zip");
         make_fake_runtime_zip(&good, true);
         let sha = sha256_file_hex(&good).unwrap();
-        install_runtime(&home, "rdna4", "isolated", good.to_str().unwrap(), Some(&sha)).await.unwrap();
+        install_runtime(
+            &home,
+            "rdna4",
+            "isolated",
+            good.to_str().unwrap(),
+            Some(&sha),
+        )
+        .await
+        .unwrap();
         assert!(home.runtime_dir().join("bin").join("tempest.exe").is_file());
         let bad = tmp.join("bad.zip");
         std::fs::write(&bad, b"not a zip").unwrap();
-        assert!(install_runtime(&home, "rdna4", "isolated", bad.to_str().unwrap(), None).await.is_err());
-        assert!(home.runtime_dir().join("bin").join("tempest.exe").is_file(), "working runtime must survive failed extract");
-        assert!(!home.cache_dir().join("runtime-staging").exists(), "staging must be cleaned up");
+        assert!(
+            install_runtime(&home, "rdna4", "isolated", bad.to_str().unwrap(), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            home.runtime_dir().join("bin").join("tempest.exe").is_file(),
+            "working runtime must survive failed extract"
+        );
+        assert!(
+            !home.cache_dir().join("runtime-staging").exists(),
+            "staging must be cleaned up"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -712,7 +779,8 @@ mod tests {
         let zp = tmp.join("evil.zip");
         let f = std::fs::File::create(&zp).unwrap();
         let mut zw = zip::ZipWriter::new(f);
-        zw.start_file("../escape.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.start_file("../escape.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
         zw.write_all(b"boom").unwrap();
         zw.finish().unwrap();
         assert!(extract_zip_strip_root(&zp, &tmp.join("out")).is_err());
@@ -774,7 +842,10 @@ mod tests {
             "HIP_PATH_64",
             "ROCM_PATH",
         ] {
-            assert!(should_unset_in_isolated_mode(must), "{must} should be unset");
+            assert!(
+                should_unset_in_isolated_mode(must),
+                "{must} should be unset"
+            );
         }
         // Diagnostic / perf tuning only: not a functional redirect.
         assert!(!should_unset_in_isolated_mode("AMD_LOG_LEVEL"));
@@ -783,8 +854,16 @@ mod tests {
         assert!(!should_unset_in_isolated_mode("HOME"));
         // Fixed names are seeded even when the caller enumerates nothing.
         let seeded = isolated_rocm_unset_vars(std::iter::empty());
-        for must in ["PYTHONPATH", "PYTHONHOME", "HSA_OVERRIDE_GFX_VERSION", "HIP_VISIBLE_DEVICES"] {
-            assert!(seeded.iter().any(|k| k == must), "missing {must} in {seeded:?}");
+        for must in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "HSA_OVERRIDE_GFX_VERSION",
+            "HIP_VISIBLE_DEVICES",
+        ] {
+            assert!(
+                seeded.iter().any(|k| k == must),
+                "missing {must} in {seeded:?}"
+            );
         }
         // Prefix-only leaks are picked up from the inherited enumeration.
         let with_miopen = isolated_rocm_unset_vars(["MIOPEN_CACHE_DIR".to_string()]);
@@ -796,7 +875,10 @@ mod tests {
         let dirty = "\"C:\\Program Files\\AMD\\ROCm\\6.2\\bin\";C:\\AMD\\HIP\\bin\\;c:\\therock\\bin;C:\\Windows\\System32;\"C:\\dev\\shipping\"";
         let cleaned = strip_rocm_from_path(dirty, ";");
         assert!(!cleaned.to_ascii_lowercase().contains("rocm"), "{cleaned}");
-        assert!(!cleaned.to_ascii_lowercase().contains("therock"), "{cleaned}");
+        assert!(
+            !cleaned.to_ascii_lowercase().contains("therock"),
+            "{cleaned}"
+        );
         assert!(!cleaned.contains("\\HIP\\"), "{cleaned}");
         assert!(cleaned.contains("C:\\Windows\\System32"), "{cleaned}");
         assert!(cleaned.contains("shipping"), "{cleaned}");

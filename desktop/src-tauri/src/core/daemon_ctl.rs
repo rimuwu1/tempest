@@ -3,9 +3,9 @@
 
 use crate::core::catalog;
 use crate::core::config::{self, TempestConfig};
-use crate::core::probe;
 use crate::core::daemon::{build_serve_args, LaunchRecipe};
 use crate::core::home::TempestHome;
+use crate::core::probe;
 use crate::core::runtime;
 use crate::core::win_proc;
 use serde::{Deserialize, Serialize};
@@ -297,9 +297,8 @@ pub fn pid_is_alive(pid: u32) -> bool {
 /// another process (e.g. Ollama), instead of spawning `tempest.exe` into
 /// a doomed bind and then reporting the wrong server as healthy.
 pub fn check_port_available(port: u16) -> Result<(), String> {
-    std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|_| {
-        format!("Port {port} is already in use by another process")
-    })?;
+    std::net::TcpListener::bind(("127.0.0.1", port))
+        .map_err(|_| format!("Port {port} is already in use by another process"))?;
     Ok(())
 }
 
@@ -395,7 +394,11 @@ pub async fn start_daemon(
     .map_err(|e| format!("Failed writing {}: {e}", serve_cfg_path.display()))?;
 
     let mut extra_args = Vec::new();
-    if let Some(cv) = cfg.control_vector.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(cv) = cfg
+        .control_vector
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         if cv.contains(':') {
             extra_args.push("--control-vector-scaled".into());
             extra_args.push(cv.to_string());
@@ -417,7 +420,11 @@ pub async fn start_daemon(
         ctx_tokens: cfg.context,
         kv_format: cfg.kv.clone(),
         budget_gib: cfg.resident_budget_gib.to_string(),
-        vision_mode: if is_muse { "off".into() } else { cfg.vision.clone() },
+        vision_mode: if is_muse {
+            "off".into()
+        } else {
+            cfg.vision.clone()
+        },
         spec_tokens: cfg.spec,
         backend_port: cfg.port,
         pass_budget: !is_muse && cfg.resident_budget_gib > 0,
@@ -435,7 +442,8 @@ pub async fn start_daemon(
 
     let base_path = std::env::var("PATH").unwrap_or_default();
     let sys_rocm = runtime::find_system_rocm_path();
-    let rt_env = runtime::resolve_runtime_env(home, &cfg.rocm_mode, &base_path, sys_rocm.as_deref());
+    let rt_env =
+        runtime::resolve_runtime_env(home, &cfg.rocm_mode, &base_path, sys_rocm.as_deref());
 
     let mut cmd = win_proc::hidden_cmd(&exe_path);
     cmd.args(&args)
@@ -482,7 +490,9 @@ pub async fn start_daemon(
                 let h = GetStdHandle(id);
                 if !h.is_null() && h != (-1isize) as *mut c_void {
                     let mut flags: u32 = 0;
-                    if GetHandleInformation(h, &mut flags) != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 {
+                    if GetHandleInformation(h, &mut flags) != 0
+                        && (flags & HANDLE_FLAG_INHERIT) != 0
+                    {
                         let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
                         saved.push((h, flags));
                     }
@@ -588,7 +598,11 @@ pub async fn status_daemon(home: &TempestHome) -> DaemonStatus {
         };
     };
     let alive = pid_is_alive(st.pid);
-    let healthy = if alive { probe_health(st.port).await } else { false };
+    let healthy = if alive {
+        probe_health(st.port).await
+    } else {
+        false
+    };
     DaemonStatus {
         running: alive,
         healthy,
@@ -678,7 +692,10 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let err = check_port_available(port).unwrap_err();
-        assert_eq!(err, format!("Port {port} is already in use by another process"));
+        assert_eq!(
+            err,
+            format!("Port {port} is already in use by another process")
+        );
         drop(listener);
         assert!(check_port_available(port).is_ok());
     }
@@ -755,10 +772,7 @@ mod tests {
         let _ = std::fs::remove_file(&missing);
         assert_eq!(tail_lines_from_file(&missing, DAEMON_LOG_TAIL_LINES), "");
 
-        let root = std::env::temp_dir().join(format!(
-            "tempest_daemon_logs_{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("tempest_daemon_logs_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = TempestHome::from_override(Some(&root));
         home.ensure_layout().unwrap();
@@ -790,10 +804,8 @@ mod tests {
         assert!(logs.summary.contains("isolated"));
 
         // Fresh home with no log files -> empty tails via read_daemon_logs.
-        let empty_root = std::env::temp_dir().join(format!(
-            "tempest_daemon_logs_empty_{}",
-            std::process::id()
-        ));
+        let empty_root =
+            std::env::temp_dir().join(format!("tempest_daemon_logs_empty_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty_root);
         let empty_home = TempestHome::from_override(Some(&empty_root));
         let empty = read_daemon_logs(&empty_home);
