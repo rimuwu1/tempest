@@ -502,8 +502,26 @@ fn save_model_defaults(
     Ok(())
 }
 
+/// Always scans `<home>\models` first, then the user's configured dirs (deduplicated,
+/// case-insensitive), matching `core::catalog::configured_model_dirs`.
+fn effective_model_dirs(
+    home: &core::home::TempestHome,
+    settings: &TempestSettings,
+) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for dir in std::iter::once(home.models_dir()).chain(settings.model_dir_paths()) {
+        let key = dir.to_string_lossy().to_ascii_lowercase();
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(dir);
+        }
+    }
+    out
+}
+
 fn rescan_models_inner(state: &AppState) -> Vec<InstalledModel> {
-    let dirs = state.settings.lock().unwrap().model_dir_paths();
+    let dirs = effective_model_dirs(&core_home(), &state.settings.lock().unwrap());
     let found = models_catalog::scan_installed_models(&dirs);
     let (catalog, recipe) = {
         let mut idx_guard = state.selected_model_idx.lock().unwrap();
@@ -528,7 +546,7 @@ fn rescan_models_inner(state: &AppState) -> Vec<InstalledModel> {
 
 #[tauri::command]
 fn rescan_models(state: State<'_, AppState>) -> Result<Vec<InstalledModel>, String> {
-    let dirs = state.settings.lock().unwrap().model_dir_paths();
+    let dirs = effective_model_dirs(&core_home(), &state.settings.lock().unwrap());
     let found = models_catalog::scan_installed_models(&dirs);
     let (catalog, recipe) = {
         let mut idx_guard = state.selected_model_idx.lock().unwrap();
@@ -1089,7 +1107,8 @@ fn main() {
         .first()
         .cloned()
         .unwrap_or_else(|| backends::default_backends().into_iter().next().unwrap());
-    let models = models_catalog::scan_installed_models(&settings.model_dir_paths());
+    let models =
+        models_catalog::scan_installed_models(&effective_model_dirs(&core_home(), &settings));
     let catalog = build_catalog_recipes(&backend, &models, &settings).unwrap_or_else(|e| {
         let log_dir = settings::tempest_log_dir();
         let _ = std::fs::create_dir_all(&log_dir);
@@ -1284,6 +1303,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_model_dirs_includes_home_models_and_dedups() {
+        let root = std::env::temp_dir().join(format!("tempest-emd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = core::home::TempestHome::from_override(Some(&root));
+        std::fs::create_dir_all(home.models_dir()).unwrap();
+        std::fs::write(home.models_dir().join("test-model.basalt"), b"x").unwrap();
+
+        let mut settings = TempestSettings::default();
+        settings.model_dirs.clear();
+        let dirs = effective_model_dirs(&home, &settings);
+        assert_eq!(dirs, vec![home.models_dir()]);
+        let found = models_catalog::scan_installed_models(&dirs);
+        assert!(found.iter().any(|m| m.file_name.contains("test-model")));
+
+        settings.model_dirs = vec![
+            home.models_dir().to_string_lossy().to_uppercase(),
+            home.models_dir().to_string_lossy().into_owned(),
+        ];
+        assert_eq!(effective_model_dirs(&home, &settings).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn build_launch_recipe_flows_pass_budget_env_extra_args() {
         let mut settings = TempestSettings::default();
