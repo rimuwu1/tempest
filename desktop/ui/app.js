@@ -109,6 +109,7 @@ async function refresh() {
   if (state.models) {
     renderModels(state.models, false);
     renderModelPickerMenu(state.models);
+    renderConsoleModelSelect(state.models);
   }
 }
 
@@ -161,6 +162,29 @@ function renderModelPickerMenu(models) {
     };
     menu.append(b);
   });
+}
+
+function renderConsoleModelSelect(models) {
+  const sel = $("console-model-select");
+  if (!sel) return;
+  sel.replaceChildren();
+  if (!models || !models.length) {
+    sel.disabled = true;
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "No models found";
+    sel.append(opt);
+    return;
+  }
+  sel.disabled = false;
+  models.forEach((m, i) => {
+    const opt = document.createElement("option");
+    opt.value = String(i);
+    opt.textContent = m.display_name;
+    sel.append(opt);
+  });
+  const idx = state?.selected_model_idx || 0;
+  sel.value = String(Math.min(Math.max(idx, 0), models.length - 1));
 }
 
 function closeModelPickerMenu() {
@@ -278,7 +302,36 @@ async function revealStartupLogs(fallbackError) {
     renderStartupLogs(null, fallbackError || String(err));
   }
 }
+if ($("console-model-select")) $("console-model-select").onchange = async e => {
+  const idx = Number(e.target.value);
+  if (!Number.isInteger(idx) || idx < 0 || !state?.models?.length) return;
+  try {
+    await invoke("select_model", { index: idx });
+    loadedModelKey = null;
+    await refresh();
+    if (state?.models) renderModels(state.models, true);
+  } catch (err) {
+    $("phase").textContent = `error: ${err}`;
+    $("status-dot").className = "dot error";
+  }
+};
 async function wakeModel() {
+  // Commit the Console picker's selection before waking, so Wake loads the
+  // model shown in #console-model-select even if its change handler has not
+  // run (or failed) yet.
+  try {
+    const sel = $("console-model-select");
+    const idx = sel ? Number(sel.value) : NaN;
+    if (Number.isInteger(idx) && idx >= 0 && state?.models?.length && idx !== (state.selected_model_idx || 0)) {
+      await invoke("select_model", { index: idx });
+      loadedModelKey = null;
+      await refresh();
+    }
+  } catch (err) {
+    $("phase").textContent = `error: ${err}`;
+    $("status-dot").className = "dot error";
+    return;
+  }
   const btn = $("wake-btn");
   const consoleBtn = $("console-wake-btn");
   if (btn) { btn.disabled = true; btn.textContent = "Waking…"; }
@@ -545,8 +598,72 @@ $("preset-auto-btn").onclick = async () => {
   applyPreset("auto", "auto", null);
 };
 
+function fmtGib1(v) {
+  return Number.isFinite(Number(v)) ? `${Math.round(Number(v) * 10) / 10} GiB` : "—";
+}
+function parseFitThresholds(fit) {
+  // Prefer explicit fields when present; otherwise parse the backend's
+  // reason string, which embeds the same min / recommended values.
+  const num = v => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null);
+  const t = {
+    minVram: num(fit?.min_vram_gib), minRam: num(fit?.min_ram_gib),
+    recVram: num(fit?.recommended_vram_gib), recRam: num(fit?.recommended_ram_gib),
+  };
+  const reason = String(fit?.reason || "");
+  let m = reason.match(/min\s+(\d+)\s*\/\s*(\d+)\s*GiB/i);
+  if (m) { t.minVram ??= Number(m[1]); t.minRam ??= Number(m[2]); }
+  m = reason.match(/recommended\s+(\d+)\s*\/\s*(\d+)\s*GiB/i);
+  if (m) { t.recVram ??= Number(m[1]); t.recRam ??= Number(m[2]); }
+  m = reason.match(/Needs at least\s+(\d+)\s*GiB VRAM\s*\/\s*(\d+)\s*GiB RAM/i);
+  if (m) { t.minVram ??= Number(m[1]); t.minRam ??= Number(m[2]); }
+  return t;
+}
+function updateMemoryFitDiag(s) {
+  const elDiag = $("memory-fit-diag");
+  if (!elDiag) return;
+  if (!s || s.error) { elDiag.textContent = s?.error ? `Model fit: unavailable (${s.error})` : "Model fit: unavailable — refresh memory first."; return; }
+  const selected = (state?.models || [])[state?.selected_model_idx || 0];
+  if (!selected) { elDiag.textContent = "Model fit: no model selected — pick one in the top bar or Console."; return; }
+  const fit = (coreProbe?.recommendations || []).find(r => r.id === selected.id || r.name === selected.display_name) || null;
+  const t = parseFitThresholds(fit);
+  const totalRam = Number.isFinite(Number(s.ram_total_gib)) ? s.ram_total_gib : null;
+  const freeRam = totalRam != null && Number.isFinite(Number(s.ram_used_gib)) ? totalRam - s.ram_used_gib : null;
+  const totalVram = coreProbe?.hardware?.vram_gib || (coreProbe?.hardware?.vram_mib ? coreProbe.hardware.vram_mib / 1024 : null);
+  const freeVram = totalVram && Number.isFinite(Number(s.adapter_vram_mib)) ? totalVram - s.adapter_vram_mib / 1024 : null;
+  const sizeGib = Number.isFinite(Number(selected.size_gib)) ? Number(selected.size_gib) : null;
+  // Catalog min_ram_gib / recommended_ram_gib are TOTAL system RAM requirements,
+  // not live free RAM; compare free RAM against the expected resident budget.
+  const needTotalRam = t.minRam;
+  const needFreeVram = t.minVram || (sizeGib != null ? Math.min(sizeGib, totalVram || sizeGib) : null);
+  const needFreeRam = Number.isFinite(Number(fit?.resident_budget_gib))
+    ? Number(fit.resident_budget_gib)
+    : (sizeGib != null && needFreeVram != null && sizeGib > needFreeVram ? Math.min(12, Math.ceil(sizeGib - needFreeVram)) : 2);
+  const name = selected.display_name || selected.id;
+  const shortVram = (needFreeVram != null && freeVram != null) ? Math.max(0, needFreeVram - freeVram) : 0;
+  const shortRam = (needFreeRam != null && freeRam != null) ? Math.max(0, needFreeRam - freeRam) : 0;
+  const shortTotalRam = (needTotalRam != null && totalRam != null) ? Math.max(0, needTotalRam - totalRam) : 0;
+  const freeText = `free ${freeVram != null ? fmtGib1(freeVram) : "?"} VRAM / ${freeRam != null ? fmtGib1(freeRam) : "?"} RAM`;
+  const isTooLarge = fit?.fit === "too_large" || fit?.fit === "TooLarge";
+  const isTightFit = fit?.fit === "fits_tight" || fit?.fit === "FitsTight";
+  if (isTooLarge || shortVram > 0 || shortRam > 0 || shortTotalRam > 0) {
+    const needs = [];
+    if (shortVram > 0) needs.push(`free ~${fmtGib1(shortVram)} more VRAM`);
+    if (shortRam > 0) needs.push(`free ~${fmtGib1(shortRam)} more RAM`);
+    if (shortTotalRam > 0) needs.push(`system needs >= ${fmtGib1(needTotalRam)} total RAM`);
+    if (!needs.length && isTooLarge) needs.push(`needs at least ${t.minVram ? fmtGib1(t.minVram) : "?"} VRAM / ${t.minRam ? fmtGib1(t.minRam) : "?"} total RAM`);
+    elDiag.textContent = `Tight / likely spill: ${name} — ${needs.join(" and ")} (${freeText}).`;
+    return;
+  }
+  const belowRec = (t.recVram != null && freeVram != null && freeVram < t.recVram - 2) || (t.recRam != null && totalRam != null && totalRam < t.recRam);
+  if (isTightFit || belowRec) {
+    elDiag.textContent = `Tight: ${name} fits, but only just (${freeText})${fit?.reason ? ` — ${fit.reason}` : ""}.`;
+    return;
+  }
+  elDiag.textContent = `Ready: ${name} fits cleanly (${freeText}).`;
+}
 async function refreshMemory() {
   try {
+    if (!coreProbe) { try { await loadCoreProbe(); } catch (_) { /* diagnostic falls back to selected model size */ } }
     const s = await invoke("get_memory_snapshot");
     $("memory-summary").textContent = `RAM ${s.ram_used_gib.toFixed(1)}/${s.ram_total_gib.toFixed(1)} GiB · VRAM ${s.adapter_vram_mib} MiB ${s.error || ""}`;
     const tbody = $("memory-rows");
@@ -578,15 +695,63 @@ async function refreshMemory() {
       tr.append(tdCheck, tdName, tdPid, tdVram, tdTier);
       tbody.append(tr);
     });
+    updateMemoryFitDiag(s);
   } catch (err) {
     $("memory-summary").textContent = `Error: ${err}`;
+    updateMemoryFitDiag(null);
   }
 }
 $("memory-refresh").onclick = refreshMemory;
+let adminCmdCopyTimer = null;
+function hideAdminCmdModal() {
+  const modal = $("admin-cmd-modal");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.hidden = true;
+}
+async function copyAdminCmd() {
+  const btn = $("admin-cmd-copy");
+  const text = $("admin-cmd-text")?.value || "";
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (err) {
+    if (btn) btn.textContent = "Copy failed";
+    return;
+  }
+  if (btn) {
+    btn.textContent = "Copied";
+    if (adminCmdCopyTimer) clearTimeout(adminCmdCopyTimer);
+    adminCmdCopyTimer = setTimeout(() => { if (btn) btn.textContent = "Copy Command"; }, 1500);
+  }
+}
+function showAdminCmdModal(command, failedElevated) {
+  const modal = $("admin-cmd-modal");
+  const textEl = $("admin-cmd-text");
+  const explainEl = $("admin-cmd-explain");
+  if (!modal || !textEl) return;
+  const names = (failedElevated || []).map(entry => Array.isArray(entry) ? String(entry[1] || "") : String(entry?.name || "")).filter(Boolean);
+  const restartable = names.filter(n => ["dwm", "explorer", "radeonsoftware", "amdrsserv"].includes(n.toLowerCase()));
+  let explain = "Some selected apps would not close normally, so they still hold GPU memory. Run the exact command below in an elevated (Run as administrator) PowerShell terminal, then come back and refresh.";
+  if (restartable.length) {
+    explain += ` These include Windows / GPU background helpers (${restartable.join(", ")}) — running it in an elevated (Administrator) PowerShell terminal restarts them cleanly to reclaim VRAM${restartable.some(n => n.toLowerCase() === "dwm") ? " (dwm may briefly flicker the screen)" : ""}.`;
+  }
+  if (explainEl) explainEl.textContent = explain;
+  textEl.value = command;
+  modal.hidden = false;
+  modal.classList.add("open");
+  // Auto-copy so the command is ready to paste; never block the modal on it.
+  try { navigator.clipboard?.writeText(command)?.catch(() => {}); } catch (_) { /* clipboard unavailable */ }
+}
+if ($("admin-cmd-copy")) $("admin-cmd-copy").addEventListener("click", copyAdminCmd);
+if ($("admin-cmd-done")) $("admin-cmd-done").addEventListener("click", () => { hideAdminCmdModal(); refreshMemory(); });
 $("memory-close").onclick = async () => {
   const targets = [...document.querySelectorAll("#memory-rows input:checked")].map(c => [+c.dataset.pid, c.dataset.name]);
   const r = await invoke("close_vram_apps", { targets });
-  if (r?.admin_command) $("admin-cmd").value = r.admin_command;
+  if (r?.admin_command) {
+    showAdminCmdModal(r.admin_command, r.failed_elevated);
+    return;
+  }
   refreshMemory();
 };
 
@@ -884,9 +1049,21 @@ async function loadCoreProbe() {
   return coreProbe;
 }
 
+function setOnboardingStep(step) {
+  const isTour = step === "tour";
+  const setupBtn = $("ob-step-setup");
+  const tourBtn = $("ob-step-tour");
+  const setupPane = $("ob-pane-setup");
+  const tourPane = $("ob-pane-tour");
+  if (setupBtn) { setupBtn.classList.toggle("active", !isTour); setupBtn.setAttribute("aria-selected", String(!isTour)); }
+  if (tourBtn) { tourBtn.classList.toggle("active", isTour); tourBtn.setAttribute("aria-selected", String(isTour)); }
+  if (setupPane) setupPane.hidden = isTour;
+  if (tourPane) tourPane.hidden = !isTour;
+}
 function showOnboarding() {
   const modal = $("onboarding-modal");
   if (!modal) return;
+  setOnboardingStep("setup");
   modal.hidden = false;
   modal.classList.add("open");
   loadCoreProbe().then(() => refreshCatalogViews()).catch(err => {
@@ -1180,28 +1357,21 @@ function registerDownloadProgressListener() {
   });
   if (unlisten && typeof unlisten.then === "function") unlisten.catch(() => {});
 }
-async function registerLocalBasalt(msgEl) {
-  try {
-    const picked = await invoke("pick_basalt_file");
-    const files = Array.isArray(picked) ? picked.filter(Boolean) : (picked ? [picked] : []);
-    if (!files.length) return;
-    for (const file of files) {
-      await invoke("core_model_register", { path: file, id: null });
-    }
-    if (msgEl) msgEl.textContent = files.length === 1 ? `Registered ${files[0]}` : `Registered ${files.length} models`;
-    await refreshCatalogViews();
-  } catch (err) {
-    if (msgEl) msgEl.textContent = `Register failed: ${err}`;
-  }
-}
-
 async function pickModelsFolder(msgEl) {
   try {
     const res = await invoke("pick_models_folder");
     if (!res?.folder) return;
     if (msgEl) msgEl.textContent = `Added folder ${res.folder} (${res.added_models ?? 0} model${res.added_models === 1 ? "" : "s"})`;
-    await refreshCatalogViews();
+    // Backend already persisted to settings.json + ui_state.json, scanned
+    // .basalt/.caldera files, and rescanned installed models. Refresh the
+    // single source of truth (#model-dirs), topbar picker, Console picker,
+    // Models list, and catalog Installed badges from the new state.
     await refresh().catch(() => {});
+    const dirsEl = $("model-dirs");
+    if (dirsEl && Array.isArray(state?.settings?.model_dirs)) {
+      dirsEl.value = state.settings.model_dirs.join("\n");
+    }
+    await refreshCatalogViews();
   } catch (err) {
     if (msgEl) msgEl.textContent = `Select folder failed: ${err}`;
   }
@@ -1278,6 +1448,8 @@ async function saveEngineConfig() {
 }
 
 /* Wire Step 2B controls (addEventListener only, no inline handlers) */
+$("ob-step-setup")?.addEventListener("click", () => setOnboardingStep("setup"));
+$("ob-step-tour")?.addEventListener("click", () => setOnboardingStep("tour"));
 $("ob-install-paseo")?.addEventListener("click", installPaseoFromUI);
 $("ob-refresh-probe")?.addEventListener("click", () => loadCoreProbe().then(refreshCatalogViews).catch(err => { const s = $("ob-paseo-status"); if (s) s.textContent = `Probe failed: ${err}`; }));
 $("ob-continue")?.addEventListener("click", async () => {
@@ -1286,10 +1458,13 @@ $("ob-continue")?.addEventListener("click", async () => {
   switchTab("console");
 });
 $("ob-skip")?.addEventListener("click", hideOnboarding);
-$("ob-register-local")?.addEventListener("click", () => registerLocalBasalt($("ob-catalog-msg")));
 $("ob-pick-models-folder")?.addEventListener("click", () => pickModelsFolder($("ob-catalog-msg")));
-$("catalog-register-local")?.addEventListener("click", () => registerLocalBasalt($("catalog-msg")));
-$("catalog-pick-models-folder")?.addEventListener("click", () => pickModelsFolder($("catalog-msg")));
+$("catalog-manage-folders")?.addEventListener("click", () => {
+  switchTab("settings");
+  const dirsEl = $("model-dirs");
+  if (dirsEl) dirsEl.focus();
+});
+$("settings-add-folder")?.addEventListener("click", () => pickModelsFolder($("settings-folder-msg")));
 $("catalog-refresh")?.addEventListener("click", () => refreshCatalogViews().then(() => { const m = $("catalog-msg"); if (m) m.textContent = "Catalog refreshed"; }));
 $("engine-setup")?.addEventListener("click", showOnboarding);
 $("engine-save")?.addEventListener("click", saveEngineConfig);

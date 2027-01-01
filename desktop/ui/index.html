@@ -63,8 +63,11 @@
   <section id="tab-console" class="tab active">
     <div id="console-idle-state" hidden>
       <div class="console-idle-panel">
-        <p>Model is sleeping at 0 VRAM — click Wake to load</p>
-        <button id="console-wake-btn" class="primary" type="button">Wake</button>
+        <p>Model is sleeping at 0 VRAM — pick a model and click Wake to load</p>
+        <div class="console-wake-row">
+          <select id="console-model-select" aria-label="Model to wake"></select>
+          <button id="console-wake-btn" class="primary" type="button">Wake</button>
+        </div>
         <details id="console-startup-logs" hidden>
           <summary>Startup Logs</summary>
           <div class="console-logs-actions">
@@ -91,8 +94,7 @@
       <h2>Catalog &amp; Registered Models</h2>
       <p class="preset-note">Hardware-ranked catalog. Downloads go to the isolated Tempest home and register automatically.</p>
       <div class="actions">
-        <button id="catalog-register-local" type="button">Register Local .basalt</button>
-        <button id="catalog-pick-models-folder" type="button">Select Models Folder</button>
+        <button id="catalog-manage-folders" type="button">Manage folders in Settings</button>
         <button id="catalog-refresh" type="button">Refresh Catalog</button>
         <span id="catalog-msg" class="mono"></span>
       </div>
@@ -180,6 +182,7 @@
     <div class="card">
       <h2>Memory &amp; VRAM Cleaner</h2>
       <p id="memory-summary" class="mono">Click Refresh to inspect GPU processes.</p>
+      <p id="memory-fit-diag" class="mono memory-fit-diag"></p>
       <div class="actions">
         <button id="memory-refresh" class="primary">Refresh</button>
         <button id="memory-close" class="danger">Close Selected</button>
@@ -188,9 +191,7 @@
         <thead><tr><th></th><th>Process</th><th>PID</th><th>VRAM (MiB)</th><th>Tier</th></tr></thead>
         <tbody id="memory-rows"></tbody>
       </table>
-      <div class="actions">
-        <input id="admin-cmd" readonly placeholder="Admin PowerShell command (if needed)">
-      </div>
+
     </div>
   </section>
   <section id="tab-settings" class="tab">
@@ -200,36 +201,36 @@
         <button id="engine-setup" type="button">Setup Wizard</button>
       </div>
       <div class="grid-form">
-        <label>rocm_mode
+        <label><span class="lbl-row">ROCm Mode <span class="tip" tabindex="0" data-tip="Which ROCm runtime the engine uses. isolated (recommended) runs a private Tempest copy, avoiding Windows / TheRock DLL conflicts. system uses your detected Windows ROCm install instead.">?</span></span>
           <select id="cfg-rocm-mode">
             <option value="isolated">isolated</option>
             <option value="system">system</option>
           </select>
           <span id="cfg-rocm-hint" class="mono" hidden></span>
         </label>
-        <label>kv
+        <label><span class="lbl-row">KV Cache <span class="tip" tabindex="0" data-tip="How conversation memory is compressed. nvfp4 is fastest and best at 256K on 16 GB (recommended default). q4_0 compresses tighter so 512K fits on 16 GB. int8 is highest quality, best for 24 GB+.">?</span></span>
           <select id="cfg-kv">
             <option value="nvfp4">nvfp4</option>
             <option value="q4_0">q4_0</option>
             <option value="int8">int8</option>
           </select>
         </label>
-        <label>spec
+        <label><span class="lbl-row">Spec Tokens <span class="tip" tabindex="0" data-tip="How many words the engine guesses ahead per step. Higher speeds up predictable output (code / JSON) but wastes work when guesses miss. 8 is the sweet spot for Qwen4; 16 for Glimmer.">?</span></span>
           <input id="cfg-spec" type="number" min="0" max="64">
         </label>
-        <label>resident_budget_gib
+        <label><span class="lbl-row">Resident Budget (GiB) <span class="tip" tabindex="0" data-tip="How much GPU VRAM the model reserves for active experts. Higher is faster, but too high spills to slow RAM / SSD. Leave at the preset value unless other GPU apps are open.">?</span></span>
           <input id="cfg-budget" type="number" min="0" max="256">
         </label>
-        <label>context
+        <label><span class="lbl-row">Context <span class="tip tip-right" tabindex="0" data-tip="How much conversation, code, and files the model can remember at once (128K ≈ 95K words, 256K ≈ 190K words, 512K ≈ 380K words). Higher uses more memory. 256K is the recommended default on 16 GB.">?</span></span>
           <input id="cfg-context" placeholder="256K or 262144">
         </label>
-        <label>port
+        <label><span class="lbl-row">Engine Port <span class="tip tip-right" tabindex="0" data-tip="Local port the engine listens on (default 11434). Change only if that port is already in use; clients must be pointed at the new port.">?</span></span>
           <input id="cfg-port" type="number" min="1" max="65535">
         </label>
-        <label>control_vector (path)
-          <input id="cfg-control-path" placeholder="C:\\path\\vector.gguf">
+        <label><span class="lbl-row">Control Vector <span class="tip" tabindex="0" data-tip="Optional steering file (.gguf) that nudges model behaviour. Leave empty to disable. Use the scale below to control how strongly it applies.">?</span></span>
+          <input id="cfg-control-path" placeholder="Path to vector.gguf">
         </label>
-        <label>control_vector scale
+        <label><span class="lbl-row">Control Vector Scale <span class="tip tip-right" tabindex="0" data-tip="Strength of the control vector above (for example 0.5). Leave empty for the file's default strength. Only applies when a Control Vector path is set.">?</span></span>
           <input id="cfg-control-scale" placeholder="0.5 (optional)">
         </label>
       </div>
@@ -243,20 +244,20 @@
     <div class="card">
       <h2>Preferences</h2>
       <div class="grid-form">
-        <label>Theme
+        <label><span class="lbl-row">Theme <span class="tip" tabindex="0" data-tip="App colour theme. Dark is the default and matches the console; Light switches the whole app and the embedded console to a light theme.">?</span></span>
           <select id="theme-select">
             <option value="dark">Dark</option>
             <option value="light">Light</option>
           </select>
         </label>
-        <label>Close behavior
+        <label><span class="lbl-row">Close Window <span class="tip" tabindex="0" data-tip="What happens when you close the window. Ask (default) prompts every time; Minimize to tray keeps Tempest running in the background; Quit Tempest exits completely.">?</span></span>
           <select id="close-select">
             <option value="Ask">Ask every time</option>
             <option value="Minimize">Minimize to tray</option>
             <option value="Quit">Quit Tempest</option>
           </select>
         </label>
-        <label>Idle timeout
+        <label><span class="lbl-row">Idle Timeout <span class="tip tip-right" tabindex="0" data-tip="How long Tempest waits before unloading the model to free VRAM (default 5m). Off keeps the model loaded indefinitely. Shorter timeouts save power and VRAM.">?</span></span>
           <select id="idle-settings">
             <option value="0">Off</option>
             <option value="300">5m</option>
@@ -266,15 +267,20 @@
           </select>
           <input id="idle-custom-settings" type="number" min="0" max="1440" placeholder="Minutes (0 = Off)" hidden>
         </label>
-        <label>Proxy port
+        <label><span class="lbl-row">Proxy Port <span class="tip tip-right" tabindex="0" data-tip="Local API proxy port clients connect to (default 11434). Restart Tempest to apply a change; TEMPEST_PORT, when set, overrides this.">?</span></span>
           <input id="proxy-port" type="number" min="1" max="65535" placeholder="11434">
           <span id="proxy-port-note" class="mono" style="font-size:11px;color:var(--fg-3)"></span>
         </label>
-        <label class="row"><input id="startup-toggle" type="checkbox"> Start with Windows</label>
-        <label class="row"><input id="attach-model-toggle" type="checkbox"> Close local model with Tempest (even on force-kill)</label>
-        <label class="full">Model Directories (one per line)
+        <label class="row"><input id="startup-toggle" type="checkbox"> <span class="lbl-row">Start with Windows <span class="tip" tabindex="0" data-tip="Launch Tempest automatically when Windows starts. Off by default; turn on if you want the model available as soon as you sign in.">?</span></span></label>
+        <label class="row"><input id="attach-model-toggle" type="checkbox"> <span class="lbl-row">Attach model to app <span class="tip" tabindex="0" data-tip="Close the local model when Tempest closes, even on force-kill, so VRAM is freed. Keep on (default) unless another app must keep the model running.">?</span></span></label>
+        <div class="full model-dirs-wrap">
+          <span class="lbl-row">Model Directories <span class="tip" tabindex="0" data-tip="Folders scanned for .basalt / .caldera models (one per line). This list is the single source of truth — use Add Folder… here instead of the Models tab. Changes persist and trigger a rescan.">?</span></span>
           <textarea id="model-dirs" rows="3"></textarea>
-        </label>
+          <div class="actions model-dirs-actions">
+            <button id="settings-add-folder" type="button">Add Folder…</button>
+            <span id="settings-folder-msg" class="mono"></span>
+          </div>
+        </div>
       </div>
       <div class="actions">
         <button id="rescan-btn">Rescan</button>
@@ -287,6 +293,11 @@
 <div id="onboarding-modal" role="dialog" aria-modal="true" hidden>
   <div class="modal-card onboarding-card">
     <div class="onboarding-body">
+    <div class="onboarding-steps" role="tablist" aria-label="Setup wizard steps">
+      <button type="button" id="ob-step-setup" class="onboarding-step active" role="tab" aria-selected="true">1. Setup</button>
+      <button type="button" id="ob-step-tour" class="onboarding-step" role="tab" aria-selected="false">2. Quick Tour</button>
+    </div>
+    <div id="ob-pane-setup">
     <h2>Welcome to Tempest</h2>
     <p class="preset-note">Connect Paseo and pick a model to get started. If no runtime is installed yet, Tempest sets up a temporary isolated copy automatically and removes it if you uninstall.</p>
     <div id="onboarding-probe" class="stat-grid">
@@ -307,15 +318,38 @@
     <p id="ob-paseo-status" class="mono"></p>
     <h3 class="subhead">Models</h3>
     <div class="actions">
-      <button id="ob-register-local" type="button">Register Local .basalt</button>
-      <button id="ob-pick-models-folder" type="button">Select Models Folder</button>
+      <button id="ob-pick-models-folder" type="button">Add Models Folder</button>
       <span id="ob-catalog-msg" class="mono"></span>
     </div>
     <div id="onboarding-catalog"></div>
     </div>
+    <div id="ob-pane-tour" hidden>
+      <h2>How Tempest Works</h2>
+      <p class="preset-note">A quick tour of the five tabs — you can skip this anytime with the buttons below.</p>
+      <ul class="tour-list">
+        <li><strong>Console:</strong> Starts at 0 VRAM; pick a model and click <strong>Wake</strong> to load it (startup logs appear automatically if anything fails).</li>
+        <li><strong>Agents:</strong> One-click embedded <strong>Paseo</strong> agent workspace backed by your local model.</li>
+        <li><strong>Models:</strong> Download hardware-ranked models, add a local models folder, or tune per-GPU presets.</li>
+        <li><strong>Memory:</strong> Reclaim GPU VRAM from background apps before waking large models.</li>
+        <li><strong>Settings:</strong> Isolated ROCm runtime (<span class="mono">config.json</span>, shared with the <span class="mono">tempest-ctl</span> CLI) and app preferences.</li>
+      </ul>
+    </div>
+    </div>
     <div class="actions onboarding-footer">
       <button id="ob-continue" class="primary">Continue to Tempest</button>
       <button id="ob-skip" type="button">Skip for now</button>
+    </div>
+  </div>
+</div>
+<div id="admin-cmd-modal" role="dialog" aria-modal="true" aria-labelledby="admin-cmd-title" hidden>
+  <div class="modal-card admin-cmd-card">
+    <h2 id="admin-cmd-title">Admin command needed</h2>
+    <p id="admin-cmd-explain" class="preset-note"></p>
+    <span class="lbl-row">PowerShell command</span>
+    <textarea id="admin-cmd-text" readonly rows="3"></textarea>
+    <div class="actions">
+      <button id="admin-cmd-copy" type="button">Copy Command</button>
+      <button id="admin-cmd-done" class="primary" type="button">Done &amp; Refresh</button>
     </div>
   </div>
 </div>
