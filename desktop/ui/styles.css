@@ -257,6 +257,7 @@ th { color: var(--fg-3); font-weight: 500; }
    clipped off the right edge. Left-column fields use the default
    .tip::after below (left: 0) and open rightward. */
 .tip.tip-right::after { left: auto; right: 0; }
+.tip.tip-up::after { top: auto; bottom: calc(100% + 8px); }
 .tip {
   position: relative; display: inline-flex; align-items: center; justify-content: center;
   width: 15px; height: 15px; border-radius: 999px; flex: 0 0 auto;
@@ -266,7 +267,7 @@ th { color: var(--fg-3); font-weight: 500; }
 .tip:hover, .tip:focus { color: var(--fg); border-color: var(--accent); outline: none; }
 .tip::after {
   content: attr(data-tip);
-  position: absolute; left: 0; right: auto; bottom: calc(100% + 8px); transform: none;
+  position: absolute; left: 0; right: auto; top: calc(100% + 8px); bottom: auto; transform: none;
   width: min(260px, 68vw); padding: 8px 10px; border-radius: 8px;
   background: var(--surface); color: var(--fg);
   border: 1px solid var(--border); box-shadow: 0 10px 28px rgba(0,0,0,.32);
