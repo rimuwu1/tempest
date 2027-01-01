@@ -4022,14 +4022,16 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 const v8f16 bg0 = next_bg0;
                 acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg0, acc_g[0][0]);
                 const v8f16 a1  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
-                acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg0, acc_g[1][0]);
+                // Hoist each B load one WMMA earlier so its LDS latency overlaps
+                // the preceding WMMA; WMMA order (and hence accumulation) is unchanged.
                 const v8f16 bg1 = *reinterpret_cast<const v8f16*>(&sw[wn * 32 + 16 + l_row][k_off]);
+                acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg0, acc_g[1][0]);
                 acc_g[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bg1, acc_g[0][1]);
-                acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg1, acc_g[1][1]);
                 const v8f16 bu0 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 0  + l_row][k_off]);
+                acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bg1, acc_g[1][1]);
+                const v8f16 bu1 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 16 + l_row][k_off]);
                 acc_u[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bu0, acc_u[0][0]);
                 acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bu0, acc_u[1][0]);
-                const v8f16 bu1 = *reinterpret_cast<const v8f16*>(&sw[64 + wn * 32 + 16 + l_row][k_off]);
                 if (ks_i + 1 < 4) {
                     const int k_next = (((ks_i + 1) * 2 + l_half) ^ r_swz) * 8;
                     next_a0  = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0 + l_row][k_next]);
@@ -4123,14 +4125,16 @@ __global__ __launch_bounds__(256, 2) void moe_fp4_run_wmma_128_gfx12_kernel(Prod
                 const v8f16 b0 = next_b0;
                 acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b0, acc[0][0]);
                 const v8f16 a1 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 16 + l_row][k_off]);
-                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][0]);
+                // Hoist each B load one WMMA earlier so its LDS latency overlaps
+                // the preceding WMMA; WMMA order (and hence accumulation) is unchanged.
                 const v8f16 b1 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 16 + l_row][k_off]);
+                acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b0, acc[1][0]);
                 acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b1, acc[0][1]);
-                acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, acc[1][1]);
                 const v8f16 b2 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 32 + l_row][k_off]);
+                acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b1, acc[1][1]);
                 acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, b2, acc[0][2]);
-                acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b2, acc[1][2]);
                 const v8f16 b3 = *reinterpret_cast<const v8f16*>(&sw[wn * 64 + 48 + l_row][k_off]);
+                acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, b2, acc[1][2]);
                 if (ks_i + 1 < 4) {
                     const int k_next = (((ks_i + 1) * 2 + l_half) ^ r_swz) * 8;
                     next_a0 = *reinterpret_cast<const v8f16*>(&sa[wm * 32 + 0 + l_row][k_next]);
