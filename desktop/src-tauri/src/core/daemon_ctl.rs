@@ -2,7 +2,8 @@
 //! and isolated runtime DLL resolution from `core::runtime`.
 
 use crate::core::catalog;
-use crate::core::config::TempestConfig;
+use crate::core::config::{self, TempestConfig};
+use crate::core::probe;
 use crate::core::daemon::{build_serve_args, LaunchRecipe};
 use crate::core::home::TempestHome;
 use crate::core::runtime;
@@ -10,7 +11,7 @@ use crate::core::win_proc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -45,6 +46,95 @@ pub struct DaemonStatus {
     pub managed_pids: Vec<u32>,
     /// ONLY unmanaged `tempest.exe` PIDs not in `managed_pids`.
     pub orphan_tempest_pids: Vec<u32>,
+}
+
+/// Number of trailing log lines returned by [`read_daemon_logs`].
+pub const DAEMON_LOG_TAIL_LINES: usize = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonLogs {
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub log_out_path: String,
+    pub log_err_path: String,
+    pub gpu_name: String,
+    pub gpu_arch: String,
+    pub rocm_mode: String,
+    pub summary: String,
+}
+
+/// Daemon log paths: `logs/daemon.out` and `logs/daemon.err` under the home.
+pub fn daemon_log_paths(home: &TempestHome) -> (PathBuf, PathBuf) {
+    (
+        home.logs_dir().join("daemon.out"),
+        home.logs_dir().join("daemon.err"),
+    )
+}
+
+/// Last `max_lines` lines of `path`, joined with newlines. Empty when the
+/// file is missing or unreadable.
+pub fn tail_lines_from_file(path: &Path, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+/// Builds [`DaemonLogs`] from the log files, given already-resolved
+/// GPU/arch/`rocm_mode` diagnostics.
+pub fn read_daemon_logs_with(
+    home: &TempestHome,
+    gpu_name: String,
+    gpu_arch: String,
+    rocm_mode: String,
+) -> DaemonLogs {
+    let (log_out, log_err) = daemon_log_paths(home);
+    let stdout_tail = tail_lines_from_file(&log_out, DAEMON_LOG_TAIL_LINES);
+    let stderr_tail = tail_lines_from_file(&log_err, DAEMON_LOG_TAIL_LINES);
+    let mut summary = format!(
+        "GPU: {gpu_name} ({gpu_arch}) \u{00b7} rocm_mode: {rocm_mode} \u{00b7} log_out: {} \u{00b7} log_err: {}",
+        log_out.display(),
+        log_err.display()
+    );
+    if stdout_tail.is_empty() && stderr_tail.is_empty() {
+        summary.push_str(" \u{00b7} no daemon logs yet");
+    }
+    DaemonLogs {
+        stdout_tail,
+        stderr_tail,
+        log_out_path: log_out.to_string_lossy().into_owned(),
+        log_err_path: log_err.to_string_lossy().into_owned(),
+        gpu_name,
+        gpu_arch,
+        rocm_mode,
+        summary,
+    }
+}
+
+/// Best-effort daemon logs: tails plus GPU/arch from `core::probe` and
+/// `rocm_mode` from `core::config` (falling back to `Unknown GPU` /
+/// `unsupported` / `isolated` when probing fails). Never fails.
+pub fn read_daemon_logs(home: &TempestHome) -> DaemonLogs {
+    let fallback_rocm = config::load_config(home)
+        .map(|cfg| cfg.rocm_mode)
+        .unwrap_or_else(|_| "isolated".to_string());
+    match probe::run_probe(home) {
+        Ok(report) => read_daemon_logs_with(
+            home,
+            report.hardware.gpu_name,
+            report.hardware.gpu_arch,
+            report.config.rocm_mode,
+        ),
+        Err(_) => read_daemon_logs_with(
+            home,
+            "Unknown GPU".to_string(),
+            "unsupported".to_string(),
+            fallback_rocm,
+        ),
+    }
 }
 
 /// Pure helper: partitions all observed `tempest.exe` PIDs into managed
@@ -598,5 +688,66 @@ mod tests {
         let (managed, orphans) = partition_tempest_pids(&all, Some(0), &parent_of);
         assert!(managed.is_empty());
         assert_eq!(orphans, vec![5]);
+    }
+
+    #[test]
+    fn daemon_logs_missing_file_empty_and_truncates_to_last_60() {
+        // Missing file -> empty tail via the file helper.
+        let missing = std::env::temp_dir().join(format!(
+            "tempest_daemon_logs_missing_{}_nope.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(tail_lines_from_file(&missing, DAEMON_LOG_TAIL_LINES), "");
+
+        let root = std::env::temp_dir().join(format!(
+            "tempest_daemon_logs_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = TempestHome::from_override(Some(&root));
+        home.ensure_layout().unwrap();
+        let (log_out, log_err) = daemon_log_paths(&home);
+        let out_lines: Vec<String> = (1..=65).map(|i| format!("line-{i}")).collect();
+        std::fs::write(&log_out, out_lines.join("\n")).unwrap();
+        std::fs::write(&log_err, "err-1\nerr-2\nerr-3\n").unwrap();
+
+        // >60 lines keeps only the last 60.
+        let tailed = tail_lines_from_file(&log_out, DAEMON_LOG_TAIL_LINES);
+        assert_eq!(tailed.lines().count(), 60);
+        assert_eq!(tailed.lines().next().unwrap(), "line-6");
+        assert_eq!(tailed.lines().last().unwrap(), "line-65");
+
+        let logs = read_daemon_logs_with(
+            &home,
+            "AMD Radeon RX 9070 XT".to_string(),
+            "gfx1201".to_string(),
+            "isolated".to_string(),
+        );
+        assert_eq!(logs.stdout_tail, tailed);
+        assert_eq!(logs.stderr_tail, "err-1\nerr-2\nerr-3");
+        assert_eq!(logs.log_out_path, log_out.to_string_lossy().into_owned());
+        assert_eq!(logs.log_err_path, log_err.to_string_lossy().into_owned());
+        assert_eq!(logs.gpu_name, "AMD Radeon RX 9070 XT");
+        assert_eq!(logs.gpu_arch, "gfx1201");
+        assert_eq!(logs.rocm_mode, "isolated");
+        assert!(logs.summary.contains("gfx1201"));
+        assert!(logs.summary.contains("isolated"));
+
+        // Fresh home with no log files -> empty tails via read_daemon_logs.
+        let empty_root = std::env::temp_dir().join(format!(
+            "tempest_daemon_logs_empty_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty_root);
+        let empty_home = TempestHome::from_override(Some(&empty_root));
+        let empty = read_daemon_logs(&empty_home);
+        assert_eq!(empty.stdout_tail, "");
+        assert_eq!(empty.stderr_tail, "");
+        assert!(!empty.log_out_path.is_empty());
+        assert!(!empty.log_err_path.is_empty());
+        assert!(!empty.summary.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&empty_root);
     }
 }

@@ -13,6 +13,9 @@ let settingsLoaded = false;
 let paseoAutoStarted = false;
 let lastSyncedPaseoTheme = null;
 let hwPresetsData = null;
+let lastDaemonLogs = null;
+let lastStartupErrorShown = "";
+let copyDiagTimer = null;
 
 function switchTab(tab) {
   document.querySelectorAll("#tabs button").forEach(x => x.classList.toggle("active", x.dataset.tab === tab));
@@ -44,6 +47,17 @@ async function refresh() {
     ? `ready · :${activePort}`
     : (snap.phase || "Idle").toLowerCase();
   $("status-dot").className = "dot " + (online ? "ready" : snap.phase === "Starting" ? "starting" : "");
+
+  const idleEl = $("console-idle-state");
+  if (idleEl) {
+    const isStarting = snap.phase === "Starting";
+    const startupError = snap.phase === "Error" ? (snap.last_error || snap.last_event || "Startup failed") : (snap.last_error || "");
+    idleEl.hidden = online || isStarting;
+    if (online) lastStartupErrorShown = "";
+    if (!online && !isStarting && startupError) {
+      revealStartupLogs(startupError);
+    }
+  }
 
   const frame = $("console-frame");
   const wantSrc = online && activePort
@@ -222,10 +236,53 @@ function renderModels(models, forceForm) {
   $("f-extra-args").value = (d.extra_args || []).join("\n");
 }
 
-$("wake-btn").onclick = async () => {
+function daemonLogsFallbackText(fallbackError) {
+  const hw = coreProbe?.hardware || {};
+  const header = `GPU: ${hw.gpu_name || "Unknown GPU"} (${hw.gpu_arch || "unsupported"}) \u00b7 rocm_mode: ${coreProbe?.config?.rocm_mode || "isolated"}`;
+  const parts = [header];
+  if (fallbackError) parts.push("", `Error: ${fallbackError}`);
+  parts.push("", "--- daemon.err (last 60) ---", "(no daemon logs available)", "", "--- daemon.out (last 60) ---", "(no daemon logs available)");
+  return parts.join("\n");
+}
+function buildDaemonLogsBody(logs, fallbackError) {
+  const parts = [];
+  if (logs?.summary) parts.push(logs.summary);
+  else if (logs) parts.push(`GPU: ${logs.gpu_name || "Unknown GPU"} (${logs.gpu_arch || "unsupported"}) \u00b7 rocm_mode: ${logs.rocm_mode || "isolated"}`);
+  if (fallbackError) parts.push("", `Error: ${fallbackError}`);
+  parts.push("", "--- daemon.err (last 60) ---", logs?.stderr_tail || "(no stderr log)", "", "--- daemon.out (last 60) ---", logs?.stdout_tail || "(no stdout log)");
+  return parts.join("\n");
+}
+function renderStartupLogs(logs, fallbackError) {
+  const details = $("console-startup-logs");
+  const body = $("console-logs-body");
+  if (!details || !body) return;
+  lastDaemonLogs = logs || null;
+  body.textContent = logs ? buildDaemonLogsBody(logs, fallbackError) : daemonLogsFallbackText(fallbackError);
+  const idleEl = $("console-idle-state");
+  if (idleEl) idleEl.hidden = false;
+  details.hidden = false;
+  details.open = true;
+}
+async function revealStartupLogs(fallbackError) {
+  const errText = String(fallbackError || "");
+  if (errText && errText === lastStartupErrorShown) return;
+  lastStartupErrorShown = errText;
+  try {
+    const logs = await invoke("core_daemon_logs");
+    if (logs && (logs.stdout_tail || logs.stderr_tail || logs.summary)) {
+      renderStartupLogs(logs, fallbackError);
+    } else {
+      renderStartupLogs(null, fallbackError);
+    }
+  } catch (err) {
+    renderStartupLogs(null, fallbackError || String(err));
+  }
+}
+async function wakeModel() {
   const btn = $("wake-btn");
-  btn.disabled = true;
-  btn.textContent = "Waking…";
+  const consoleBtn = $("console-wake-btn");
+  if (btn) { btn.disabled = true; btn.textContent = "Waking…"; }
+  if (consoleBtn) { consoleBtn.disabled = true; consoleBtn.textContent = "Waking…"; }
   $("phase").textContent = "starting…";
   $("status-dot").className = "dot starting";
   try {
@@ -233,12 +290,32 @@ $("wake-btn").onclick = async () => {
   } catch (err) {
     $("phase").textContent = `error: ${err}`;
     $("status-dot").className = "dot error";
-    btn.title = String(err);
+    if (btn) btn.title = String(err);
+    await revealStartupLogs(String(err));
   } finally {
-    btn.disabled = false;
-    btn.textContent = "Wake";
+    if (btn) { btn.disabled = false; btn.textContent = "Wake"; }
+    if (consoleBtn) { consoleBtn.disabled = false; consoleBtn.textContent = "Wake"; }
   }
   await refresh();
+}
+$("wake-btn").onclick = wakeModel;
+if ($("console-wake-btn")) $("console-wake-btn").onclick = wakeModel;
+if ($("console-copy-diag")) $("console-copy-diag").onclick = async () => {
+  const btn = $("console-copy-diag");
+  const feedback = $("console-copy-feedback");
+  const text = lastDaemonLogs
+    ? [lastDaemonLogs.summary || "", "", "--- daemon.err (last 60) ---", lastDaemonLogs.stderr_tail || "", "", "--- daemon.out (last 60) ---", lastDaemonLogs.stdout_tail || ""].join("\n")
+    : ($("console-logs-body")?.textContent || "");
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (err) {
+    if (feedback) feedback.textContent = "Copy failed";
+    return;
+  }
+  btn.textContent = "Copied!";
+  if (feedback) feedback.textContent = "Copied!";
+  if (copyDiagTimer) clearTimeout(copyDiagTimer);
+  copyDiagTimer = setTimeout(() => { btn.textContent = "Copy Diagnostics"; if (feedback) feedback.textContent = ""; }, 1500);
 };
 $("unload-btn").onclick = async () => {
   const btn = $("unload-btn");

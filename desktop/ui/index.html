@@ -61,6 +61,20 @@
 </header>
 <main>
   <section id="tab-console" class="tab active">
+    <div id="console-idle-state" hidden>
+      <div class="console-idle-panel">
+        <p>Model is sleeping at 0 VRAM — click Wake to load</p>
+        <button id="console-wake-btn" class="primary" type="button">Wake</button>
+        <details id="console-startup-logs" hidden>
+          <summary>Startup Logs</summary>
+          <div class="console-logs-actions">
+            <button id="console-copy-diag" type="button">Copy Diagnostics</button>
+            <span id="console-copy-feedback" class="mono"></span>
+          </div>
+          <pre id="console-logs-body" class="mono"></pre>
+        </details>
+      </div>
+    </div>
     <iframe id="console-frame" src="/console/index.html" data-src="/console/index.html"></iframe>
   </section>
   <section id="tab-agents" class="tab">

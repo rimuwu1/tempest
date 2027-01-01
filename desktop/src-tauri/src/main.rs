@@ -894,6 +894,13 @@ async fn core_daemon_stop() -> Result<core::daemon_ctl::DaemonStatus, String> {
     core::daemon_ctl::stop_daemon(&core_home()).await
 }
 
+#[tauri::command]
+async fn core_daemon_logs() -> Result<core::daemon_ctl::DaemonLogs, String> {
+    Ok(tauri::async_runtime::spawn_blocking(|| core::daemon_ctl::read_daemon_logs(&core_home()))
+        .await
+        .map_err(|e| format!("core_daemon_logs task failed: {e}"))?)
+}
+
 fn main() {
     if should_set_disable_gpu(
         std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
@@ -990,7 +997,8 @@ fn main() {
             core_paseo_install,
             core_daemon_status,
             core_daemon_start,
-            core_daemon_stop
+            core_daemon_stop,
+            core_daemon_logs
         ])
         .setup(move |app| {
             let win_cfg = app
