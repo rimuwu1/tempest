@@ -787,6 +787,33 @@ fn rocm_path_prefix(backend_exe: &str) -> Option<String> {
     Some(format!("{}{sep}{current}", existing.join(sep)))
 }
 
+/// Computes `(unset_vars, path_override)` for `spawn_backend` according to `rocm_mode`.
+/// In `isolated` mode, unsets `ROCM_PATH`/`HIP_PATH*`/tensile overrides and strips
+/// external ROCm/TheRock/HIP entries from `PATH` instead of prepending `.rocm-win`.
+fn resolve_spawn_rocm_env(
+    backend_exe: &str,
+    rocm_mode: &str,
+    base_path: &str,
+    inherited_keys: impl IntoIterator<Item = String>,
+) -> (Vec<String>, Option<String>) {
+    if rocm_mode == "isolated" {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let unset = crate::core::runtime::isolated_rocm_unset_vars(inherited_keys);
+        let stripped = crate::core::runtime::strip_rocm_from_path(base_path, sep);
+        let exe_dir = std::path::Path::new(backend_exe)
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_string_lossy().to_string());
+        let path_val = match (exe_dir, stripped.is_empty()) {
+            (Some(dir), true) => dir,
+            (Some(dir), false) => format!("{dir}{sep}{stripped}"),
+            (None, _) => stripped,
+        };
+        return (unset, Some(path_val));
+    }
+    (Vec::new(), rocm_path_prefix(backend_exe))
+}
+
 fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
     if recipe.model_path.trim().is_empty() && recipe.config_path.is_none() {
         return Err(EMPTY_CATALOG_MSG.into());
@@ -794,9 +821,27 @@ fn spawn_backend(recipe: &LaunchRecipe, port: u16) -> Result<Child, String> {
 
     let mut cmd = win_proc::hidden_tokio_cmd(&recipe.backend_exe);
 
-    // Prepend ROCm SDK bin directories so amdhip64_7.dll / hipblas.dll / libhipblaslt.dll resolve.
-    if let Some(new_path) = rocm_path_prefix(&recipe.backend_exe) {
-        cmd.env("PATH", new_path);
+    let rocm_mode = recipe
+        .env
+        .get("TEMPEST_ROCM_MODE")
+        .cloned()
+        .unwrap_or_else(|| {
+            crate::core::config::load_config(&crate::core::home::TempestHome::default())
+                .map(|c| c.rocm_mode)
+                .unwrap_or_else(|_| "isolated".into())
+        });
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let (unset_vars, new_path) = resolve_spawn_rocm_env(
+        &recipe.backend_exe,
+        &rocm_mode,
+        &current_path,
+        std::env::vars().map(|(k, _)| k),
+    );
+    for key in unset_vars {
+        cmd.env_remove(key);
+    }
+    if let Some(p) = new_path {
+        cmd.env("PATH", p);
     }
 
     // Run from repo root when executable lives inside `<root>\bin\tempest.exe`.
@@ -1646,6 +1691,26 @@ mod tests {
         );
         r.backend_style = "llamacpp".into();
         assert!(resolve_backend_env(&r).is_empty());
+    }
+
+    #[test]
+    fn spawn_rocm_env_isolated_strips_path_and_unsets_rocm_hip_vars() {
+        let dirty_path = if cfg!(windows) {
+            "C:\\Windows\\System32;C:\\Program Files\\AMD\\ROCm\\6.2\\bin;C:\\TheRock\\bin;C:\\dev\\.rocm-win\\Lib\\site-packages\\_rocm_sdk_core\\bin;C:\\AMD\\HIP\\bin;C:\\tools\\shipping"
+        } else {
+            "/usr/bin:/opt/rocm/bin:/opt/therock/bin:/opt/hip/bin:/opt/shipping"
+        };
+        let keys = ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "PATH", "HOME"]
+            .into_iter()
+            .map(String::from);
+        let (unset, path_opt) = resolve_spawn_rocm_env("C:\\nonexistent\\tempest.exe", "isolated", dirty_path, keys);
+        for must_unset in ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH"] {
+            assert!(unset.iter().any(|k| k == must_unset), "missing {must_unset} in {unset:?}");
+        }
+        let path = path_opt.expect("isolated mode should return stripped PATH");
+        assert!(!path.to_ascii_lowercase().contains("rocm"), "rocm leaked: {path}");
+        assert!(!path.to_ascii_lowercase().contains("therock"), "therock leaked: {path}");
+        assert!(path.contains("shipping"), "unrelated path stripped: {path}");
     }
 
     #[test]

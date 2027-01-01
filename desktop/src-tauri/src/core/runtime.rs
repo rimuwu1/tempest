@@ -430,8 +430,72 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns true when a single `PATH` entry belongs to a system/external ROCm,
+/// TheRock, or HIP SDK installation that must not bleed into `isolated` mode.
+pub fn is_rocm_path_entry(entry: &str) -> bool {
+    let norm = entry.trim().replace('\\', "/").to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    if norm.contains("rocm") || norm.contains("therock") || norm.contains("_rocm_sdk") {
+        return true;
+    }
+    // Segment-exact match for `hip` / `hip<digit>` (avoids matching `shipping`, `chip`, etc.).
+    norm.split('/').any(|seg| {
+        seg == "hip"
+            || (seg.starts_with("hip")
+                && seg.len() > 3
+                && seg.as_bytes()[3].is_ascii_digit())
+            || seg.starts_with("hipblas")
+            || seg.starts_with("rocblas")
+    })
+}
+
+/// Strips external ROCm/TheRock/HIP entries from a `PATH` string while preserving
+/// every other entry in its original order.
+pub fn strip_rocm_from_path(base_path: &str, sep: &str) -> String {
+    base_path
+        .split(sep)
+        .filter(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty() && !is_rocm_path_entry(trimmed)
+        })
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+/// Returns true for environment variables that redirect ROCm/HIP resolution away
+/// from the isolated runtime directory.
+pub fn should_unset_in_isolated_mode(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "ROCM_PATH"
+            | "ROCM_HOME"
+            | "ROCM_DIR"
+            | "HIP_PATH"
+            | "HIP_CLANG_PATH"
+            | "HIPBLASLT_TENSILE_LIBPATH"
+            | "ROCBLAS_TENSILE_LIBPATH"
+    ) || upper.starts_with("HIP_PATH_")
+}
+
+/// Computes the deduplicated list of env var names to remove from child processes
+/// when `rocm_mode == "isolated"`. Always includes `ROCM_PATH` and `HIP_PATH`.
+pub fn isolated_rocm_unset_vars(inherited_keys: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut keys: Vec<String> = vec!["ROCM_PATH".into(), "HIP_PATH".into()];
+    for k in inherited_keys {
+        if should_unset_in_isolated_mode(&k) && !keys.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+            keys.push(k);
+        }
+    }
+    keys.sort();
+    keys
+}
+
 /// Computes process-local environment overrides for launching `tempest.exe`.
-/// Never modifies global/user `PATH`.
+/// In `isolated` mode, strips pre-existing ROCm/TheRock/HIP entries from `base_path`
+/// before prepending the isolated runtime directories. Never modifies global/user `PATH`.
 pub fn resolve_runtime_env(
     home: &TempestHome,
     rocm_mode: &str,
@@ -455,20 +519,23 @@ pub fn resolve_runtime_env(
     if rt_dir.is_dir() {
         prefix.push(rt_dir.to_string_lossy().to_string());
     }
-    if rocm_mode == "system" {
+    let cleaned_base = if rocm_mode == "isolated" {
+        strip_rocm_from_path(base_path, sep)
+    } else {
         if let Some(sys) = system_rocm.filter(|s| !s.is_empty()) {
             let sys_bin = Path::new(sys).join("bin");
             if sys_bin.is_dir() {
                 prefix.push(sys_bin.to_string_lossy().to_string());
             }
         }
-    }
-    let path_val = if prefix.is_empty() {
         base_path.to_string()
-    } else if base_path.is_empty() {
+    };
+    let path_val = if prefix.is_empty() {
+        cleaned_base
+    } else if cleaned_base.is_empty() {
         prefix.join(sep)
     } else {
-        format!("{}{sep}{base_path}", prefix.join(sep))
+        format!("{}{sep}{cleaned_base}", prefix.join(sep))
     };
 
     let mut env = vec![
@@ -527,11 +594,28 @@ mod tests {
         assert!(st.has_serve_dir);
         assert_eq!(st.sha256.as_deref(), Some(sha.as_str()));
 
-        // isolated vs system env resolution
-        let iso_env = resolve_runtime_env(&home, "isolated", "C:\\Windows\\System32", Some("C:\\ROCm"));
+        // isolated vs system env resolution (including stripping inherited ROCm/TheRock PATH entries)
+        let dirty_path = "C:\\Windows\\System32;C:\\Program Files\\AMD\\ROCm\\6.2\\bin;C:\\TheRock\\bin;C:\\dev\\.rocm-win\\Lib\\site-packages\\_rocm_sdk_core\\bin;C:\\AMD\\HIP\\bin;C:\\tools\\shipping";
+        let iso_env = resolve_runtime_env(&home, "isolated", dirty_path, Some("C:\\ROCm"));
         let iso_path = &iso_env.iter().find(|(k, _)| k == "PATH").unwrap().1;
         assert!(iso_path.contains("runtime"));
+        assert!(iso_path.contains("C:\\Windows\\System32"));
+        assert!(iso_path.contains("C:\\tools\\shipping"));
         assert!(!iso_path.contains("C:\\ROCm"));
+        assert!(!iso_path.contains("ROCm\\6.2"));
+        assert!(!iso_path.contains("TheRock"));
+        assert!(!iso_path.contains("_rocm_sdk_core"));
+        assert!(!iso_path.contains("C:\\AMD\\HIP\\bin"));
+
+        let unset = isolated_rocm_unset_vars(
+            ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "ROCBLAS_TENSILE_LIBPATH", "PATH", "HOME"]
+                .into_iter()
+                .map(String::from),
+        );
+        for must_unset in ["ROCM_PATH", "HIP_PATH", "HIP_PATH_64", "HIPBLASLT_TENSILE_LIBPATH", "ROCBLAS_TENSILE_LIBPATH"] {
+            assert!(unset.iter().any(|k| k == must_unset), "missing {must_unset} in {unset:?}");
+        }
+        assert!(!unset.iter().any(|k| k == "PATH" || k == "HOME"));
 
         let sys_env = resolve_runtime_env(&home, "system", "C:\\Windows\\System32", Some(&tmp.to_string_lossy()));
         let sys_mode = &sys_env.iter().find(|(k, _)| k == "TEMPEST_ROCM_MODE").unwrap().1;

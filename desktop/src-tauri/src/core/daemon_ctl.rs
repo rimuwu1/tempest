@@ -426,6 +426,11 @@ pub async fn start_daemon(
     for (k, v) in rt_env {
         cmd.env(k, v);
     }
+    if cfg.rocm_mode == "isolated" {
+        for key in runtime::isolated_rocm_unset_vars(std::env::vars().map(|(k, _)| k)) {
+            cmd.env_remove(key);
+        }
+    }
     #[cfg(windows)]
     let mut child = {
         use std::ffi::c_void;
