@@ -150,30 +150,18 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                     }
                 }
                 const uint32_t* t0 = cur;
-                constexpr int kUnroll = AHEAD ? 4 : 1;
-#pragma unroll kUnroll
-                for (int i = 0; i < 4; ++i) {
-                    uint4 hv[NG];
-#pragma unroll
-                    for (int g = 0; g < NG; ++g) {
-                        if constexpr (AHEAD) hv[g] = hvb[i][g];
-                        else hv[g] = __ldg(xh_i + t_off[g]);
-                    }
-                    xh_i += kt_stride;
-                    const uint32_t* t1 = t0 + W;
+                // Decode/stage two tiles into the two apack buffers before one __syncwarp, then consume
+                // both: halves the syncwarp count per half while keeping each buffer's read-then-rewrite
+                // ordering (a buffer is rewritten only after the previous pair's register loads consumed it).
+                auto pack_tile = [&](const uint32_t* tt0, uint32_t (*ap)[32][4]) {
+                    const uint32_t* t1 = tt0 + W;
                     uint32_t w0[LW::NW], w1[LW::NW], af0[4], af1[4];
 #pragma unroll
-                    for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
+                    for (int j = 0; j < LW::NW; ++j) w0[j] = tt0[lw.idx[j]];
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w1[j] = t1[lw.idx[j]];
                     Policy::frag(lw, w0, pp, af0);
                     Policy::frag(lw, w1, pp, af1);
-                    basalt::gpu::wmma_v8f16 va0, va1;
-                    // Double-buffered apack transpose (same layout/order as wmma_pack_a_pair_lds_gfx12):
-                    // alternating slots mean the post-read __syncwarp is unnecessary -- a slot is rewritten
-                    // only after the intervening sync has proven every lane finished reading it.
-                    uint32_t (*ap)[32][4] = ap_parity ? sm.apack2[warp] : sm.apack[warp];
-                    ap_parity ^= 1;
                     ap[0][ag][as] = af0[0];
                     ap[0][ag + 8][as] = af0[1];
                     ap[0][ag + 16][as] = af0[2];
@@ -182,7 +170,9 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                     ap[1][ag + 8][as] = af1[1];
                     ap[1][ag + 16][as] = af1[2];
                     ap[1][ag + 24][as] = af1[3];
-                    __syncwarp();
+                };
+                auto wmma_tile = [&](uint32_t (*ap)[32][4], const uint4* hv) {
+                    basalt::gpu::wmma_v8f16 va0, va1;
                     const uint4 pv0 = *reinterpret_cast<const uint4*>(ap[0][lane]);
                     const uint4 pv1 = *reinterpret_cast<const uint4*>(ap[1][lane]);
                     __builtin_memcpy(&va0, &pv0, 16);
@@ -191,7 +181,33 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                     for (int g = 0; g < NG; ++g) wmma_accum_gfx12(dh0[g], va0, hv[g]);
 #pragma unroll
                     for (int g = 0; g < NG; ++g) wmma_accum_gfx12(dh1[g], va1, hv[g]);
-                    t0 += n;
+                };
+#pragma unroll
+                for (int i = 0; i < 4; i += 2) {
+                    uint4 hv0[NG], hv1[NG];
+                    const uint4* hp0;
+                    const uint4* hp1;
+                    if constexpr (AHEAD) {
+                        hp0 = &hvb[i][0];
+                        hp1 = &hvb[i + 1][0];
+                    } else {
+#pragma unroll
+                        for (int g = 0; g < NG; ++g) hv0[g] = __ldg(xh_i + t_off[g]);
+#pragma unroll
+                        for (int g = 0; g < NG; ++g) hv1[g] = __ldg(xh_i + kt_stride + t_off[g]);
+                        xh_i += 2 * kt_stride;
+                        hp0 = hv0;
+                        hp1 = hv1;
+                    }
+                    uint32_t (*ap_a)[32][4] = ap_parity ? sm.apack2[warp] : sm.apack[warp];
+                    uint32_t (*ap_b)[32][4] = ap_parity ? sm.apack[warp] : sm.apack2[warp];
+                    ap_parity ^= 1;
+                    pack_tile(t0, ap_a);
+                    pack_tile(t0 + n, ap_b);
+                    __syncwarp();
+                    wmma_tile(ap_a, hp0);
+                    wmma_tile(ap_b, hp1);
+                    t0 += 2 * n;
                 }
                 xh_half += 4 * kt_stride;
             }
