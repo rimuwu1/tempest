@@ -107,9 +107,6 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     // A half's 4 tiles are n 16-byte words: each lane carries two (past the last one, the last again),
     // so next-half loads run beside this half's products without a branch (upstream a19a65b07).
     const int q0 = min(lane, n - 1), q1 = min(lane + 32, n - 1);
-    auto half_word = [&](int hidx, int q) {
-        return reinterpret_cast<const RawWord*>(pair_tiles + (size_t) (4 * hidx) * (size_t) n)[q];
-    };
     auto store_half = [&](const RawWord& p0, const RawWord& p1) {
         RawWord* dst = reinterpret_cast<RawWord*>(sm.wsmem[warp]);
         dst[q0] = p0;
@@ -119,7 +116,13 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     const int ag = lane >> 2, as = lane & 3;
     int ap_parity = 0;
     if (b0 < b1) {
-        RawWord p0 = half_word(2 * b0, q0), p1 = half_word(2 * b0, q1);
+        // Running pointers: each half is n RawWords and 4 kt_stride steps, so advancing by the fixed strides
+        // replaces the per-half/per-b 64-bit multiplications (half_word / xh_i / inv_b recomputation) with adds.
+        const RawWord* half_ptr = reinterpret_cast<const RawWord*>(pair_tiles) + (size_t) (2 * b0) * (size_t) n;
+        int half_idx = 2 * b0;
+        const uint4* xh_half = hi_m + (size_t) (8 * b0) * (size_t) kt_stride;
+        const float* inv_b = inv_m + (size_t) b0 * (size_t) a.T;
+        RawWord p0 = half_ptr[q0], p1 = half_ptr[q1];
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
             basalt::gpu::wmma_v8f32 dh0[NG];
@@ -132,18 +135,21 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
 #pragma unroll 1
             for (int half = 0; half < 2; ++half) {
                 store_half(p0, p1);
-                const int next = min(2 * b + half + 1, 2 * b1 - 1);
-                p0 = half_word(next, q0), p1 = half_word(next, q1);
+                if (half_idx < 2 * b1 - 1) { ++half_idx; half_ptr += n; }
+                p0 = half_ptr[q0], p1 = half_ptr[q1];
                 const uint32_t* cur = sm.wsmem[warp];
-                const uint4* xh_i = hi_m + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
+                const uint4* xh_i = xh_half;
                 uint4 hvb[4][NG];
                 if constexpr (AHEAD) {
+                    const uint4* xh_h = xh_i;
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
 #pragma unroll
-                        for (int g = 0; g < NG; ++g) hvb[i][g] = __ldg(xh_i + (size_t) i * (size_t) kt_stride + t_off[g]);
+                        for (int g = 0; g < NG; ++g) hvb[i][g] = __ldg(xh_h + t_off[g]);
+                        xh_h += kt_stride;
                     }
                 }
+                const uint32_t* t0 = cur;
                 constexpr int kUnroll = AHEAD ? 4 : 1;
 #pragma unroll kUnroll
                 for (int i = 0; i < 4; ++i) {
@@ -154,7 +160,6 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                         else hv[g] = __ldg(xh_i + t_off[g]);
                     }
                     xh_i += kt_stride;
-                    const uint32_t* t0 = cur + i * n;
                     const uint32_t* t1 = t0 + W;
                     uint32_t w0[LW::NW], w1[LW::NW], af0[4], af1[4];
 #pragma unroll
@@ -186,11 +191,13 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                     for (int g = 0; g < NG; ++g) wmma_accum_gfx12(dh0[g], va0, hv[g]);
 #pragma unroll
                     for (int g = 0; g < NG; ++g) wmma_accum_gfx12(dh1[g], va1, hv[g]);
+                    t0 += n;
                 }
+                xh_half += 4 * kt_stride;
             }
-            const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
 #pragma unroll
             for (int g = 0; g < NG; ++g) fold_wmma_gfx12(rh0[g], rh1[g], dh0[g], dh1[g], __ldg(inv_b + t_tok[g]));
+            inv_b += a.T;
         }
     }
     bk::pdl_launch_dependents();
