@@ -146,6 +146,29 @@ pub fn build_config_commands(binary: &str, port: u16) -> Vec<(String, Vec<String
         .collect()
 }
 
+/// The home used for isolated `tools/paseo` / `tools/node` resolution.
+fn tempest_home() -> crate::core::home::TempestHome {
+    crate::core::home::TempestHome::from_env_or_default()
+}
+
+/// Isolated-first binary resolution: `<TEMPEST_HOME>\tools\paseo` before
+/// any `paseo` on `PATH` (delegates to `core::paseo::locate_paseo_binary`).
+/// Returns the absolute binary path when found.
+pub fn locate_paseo_binary(home: &crate::core::home::TempestHome) -> Option<std::path::PathBuf> {
+    crate::core::paseo::locate_paseo_binary(home).0
+}
+
+/// Child `PATH` for a resolved binary: prepends `<TEMPEST_HOME>\tools\node`
+/// only when `binary` is an isolated `tools/paseo` binary (delegates to
+/// `core::paseo::build_paseo_child_path`).
+pub fn child_path_for(
+    home: &crate::core::home::TempestHome,
+    binary: &std::path::Path,
+    base_path: &str,
+) -> String {
+    crate::core::paseo::build_paseo_child_path(home, binary, base_path)
+}
+
 pub fn build_start_spec(binary: &str, _port: u16) -> (String, Vec<String>, Vec<(String, String)>) {
     let env = vec![("PASEO_WEB_UI_ENABLED".to_string(), "true".to_string())];
     #[cfg(windows)]
@@ -161,16 +184,29 @@ pub fn build_start_spec(binary: &str, _port: u16) -> (String, Vec<String>, Vec<(
 
 pub fn start_paseo() -> Result<PaseoStatus, String> {
     let port = resolve_port();
+    let home = tempest_home();
+    // Isolated <TEMPEST_HOME>\tools\paseo first, then PATH (never PATH-only).
+    let (located_path, _isolated) = crate::core::paseo::locate_paseo_binary(&home);
+    let binary = located_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| detect_paseo_binary(&["paseo"]));
     if is_port_open(port) {
         // Externally running daemon: do NOT claim ownership so Quit won't kill it.
-        return Ok(build_status(detect_paseo_binary(&["paseo"]), true, port));
+        return Ok(build_status(binary, true, port));
     }
     let launch_path = refreshed_launch_path();
-    let binary = detect_paseo_binary(&["paseo"])
+    let binary = binary
         .ok_or_else(|| "Install Paseo first: npm install -g @getpaseo/cli".to_string())?;
+    // Isolated binaries need <TEMPEST_HOME>\tools\node first on PATH so
+    // paseo.cmd (a Node shim) works with no Node/npm on the inherited PATH.
+    let child_path = match &located_path {
+        Some(p) => child_path_for(&home, p, &launch_path),
+        None => launch_path.clone(),
+    };
     for (cfg_prog, cfg_args) in build_config_commands(&binary, port) {
         let mut cfg_cmd = crate::win_proc::hidden_cmd(&cfg_prog);
-        cfg_cmd.args(&cfg_args).env("PATH", &launch_path);
+        cfg_cmd.args(&cfg_args).env("PATH", &child_path);
         let out = cfg_cmd
             .output()
             .map_err(|e| format!("Failed to configure Paseo: {e}"))?;
@@ -187,7 +223,7 @@ pub fn start_paseo() -> Result<PaseoStatus, String> {
         .map(std::process::Stdio::from)
         .unwrap_or_else(|_| std::process::Stdio::null());
     let mut cmd = crate::win_proc::hidden_cmd(&prog);
-    cmd.args(&args).env("PATH", &launch_path);
+    cmd.args(&args).env("PATH", &child_path);
     for (k, v) in &env {
         cmd.env(k, v);
     }
@@ -242,19 +278,60 @@ fn is_port_open(port: u16) -> bool {
 
 pub fn stop_paseo() -> Result<String, String> {
     let was_owned = PASEO_OWNED.swap(false, Ordering::SeqCst);
-    #[cfg(windows)]
-    let mut cmd = crate::win_proc::hidden_cmd("cmd");
-    #[cfg(not(windows))]
-    let mut cmd = crate::win_proc::hidden_cmd("paseo");
-    #[cfg(windows)]
-    cmd.args(["/C", "paseo", "daemon", "stop"]);
-    #[cfg(not(windows))]
-    cmd.args(["daemon", "stop"]);
+    // Resolve the same isolated-first binary as start/probe and prepend
+    // <TEMPEST_HOME>\tools\node to the child PATH when isolated, instead
+    // of hardcoding `cmd /C paseo daemon stop` with no PATH override.
+    let home = tempest_home();
+    let (located_path, _isolated) = crate::core::paseo::locate_paseo_binary(&home);
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let child_path = match &located_path {
+        Some(p) => child_path_for(&home, p, &base_path),
+        None => base_path.clone(),
+    };
+    let mut cmd = match &located_path {
+        Some(p) if p.is_file() => {
+            let p_str = p.to_string_lossy().into_owned();
+            #[cfg(windows)]
+            if !p_str.to_ascii_lowercase().ends_with(".exe") {
+                let mut c = crate::win_proc::hidden_cmd("cmd");
+                c.args(["/C", &p_str, "daemon", "stop"]);
+                c
+            } else {
+                let mut c = crate::win_proc::hidden_cmd(&p_str);
+                c.args(["daemon", "stop"]);
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = crate::win_proc::hidden_cmd(&p_str);
+                c.args(["daemon", "stop"]);
+                c
+            }
+        }
+        _ => {
+            #[cfg(windows)]
+            {
+                let mut c = crate::win_proc::hidden_cmd("cmd");
+                c.args(["/C", "paseo", "daemon", "stop"]);
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = crate::win_proc::hidden_cmd("paseo");
+                c.args(["daemon", "stop"]);
+                c
+            }
+        }
+    };
+    cmd.env("PATH", &child_path);
     let out = cmd
         .output()
         .map_err(|e| format!("Failed to stop Paseo: {e}"))?;
     if let Ok(mut g) = PASEO_CHILD.lock() {
         if let Some(mut child) = g.take() {
+            // On Windows, `child` is `cmd.exe /C paseo.cmd daemon run`, so
+            // `child.kill()` alone orphans the child `node.exe` process tree.
+            crate::core::paseo::kill_paseo_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -279,7 +356,10 @@ pub fn stop_if_owned() {
 
 pub fn probe_status() -> PaseoStatus {
     let port = resolve_port();
-    let binary = detect_paseo_binary(&["paseo"]);
+    // Isolated <TEMPEST_HOME>\tools\paseo first, then PATH-only detection.
+    let binary = locate_paseo_binary(&tempest_home())
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| detect_paseo_binary(&["paseo"]));
     let running = std::net::TcpStream::connect_timeout(
         &format!("127.0.0.1:{port}").parse().unwrap(),
         std::time::Duration::from_millis(200),
@@ -352,5 +432,177 @@ mod tests {
         assert!(prog == "cmd" || prog.ends_with(".exe"));
         #[cfg(not(windows))]
         assert_eq!(prog, "paseo");
+    }
+
+    #[test]
+    fn isolated_binary_resolution_prepends_portable_node_path() {
+        // Fake isolated install: tools/node/node.exe + tools/paseo shims.
+        let uniq = format!(
+            "tempest_paseo_mgr_iso_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let home = crate::core::home::TempestHome::from_override(Some(&root));
+        let bin_dir = home.paseo_dir().join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(home.node_dir()).unwrap();
+        let shim = bin_dir.join("paseo.cmd");
+        std::fs::write(&shim, b"@echo off\r\n").unwrap();
+        let node = home.node_dir().join("node.exe");
+        std::fs::write(&node, b"MZ-fake").unwrap();
+
+        // Isolated binary wins even though `paseo` is not on PATH.
+        assert_eq!(locate_paseo_binary(&home).as_deref(), Some(shim.as_path()));
+        assert_eq!(
+            crate::core::paseo::locate_portable_node(&home).as_deref(),
+            Some(node.as_path())
+        );
+        // Child PATH prepends tools/node only for isolated binaries.
+        #[cfg(windows)]
+        let base = r"C:\Windows\System32";
+        #[cfg(not(windows))]
+        let base = "/usr/bin";
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        assert_eq!(
+            child_path_for(&home, &shim, base),
+            format!("{}{}{}", home.node_dir().display(), sep, base)
+        );
+        assert_eq!(child_path_for(&home, std::path::Path::new("paseo"), base), base);
+        // Fallback shim directly under tools/paseo also resolves.
+        let _ = std::fs::remove_file(&shim);
+        let direct = home.paseo_dir().join("paseo.cmd");
+        std::fs::write(&direct, b"@echo off\r\n").unwrap();
+        assert_eq!(locate_paseo_binary(&home).as_deref(), Some(direct.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Serializes env mutation (TEMPEST_HOME / PASEO_PORT / PATH) between
+    // ignored live tests in this binary.
+    static LIVE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LiveEnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl LiveEnvGuard {
+        fn set(home: &std::path::Path, port: u16) -> Self {
+            let mut saved = Vec::new();
+            for key in ["TEMPEST_HOME", "PASEO_PORT", "PATH"] {
+                saved.push((key, std::env::var_os(key)));
+            }
+            std::env::set_var("TEMPEST_HOME", home);
+            std::env::set_var("PASEO_PORT", port.to_string());
+            // Bare OS PATH: no Node/npm/paseo, so only the isolated
+            // <TEMPEST_HOME>\tools\node prepend can make paseo.cmd work.
+            #[cfg(windows)]
+            std::env::set_var(
+                "PATH",
+                r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0",
+            );
+            #[cfg(not(windows))]
+            std::env::set_var("PATH", "/usr/bin:/bin");
+            Self { saved }
+        }
+    }
+
+    impl Drop for LiveEnvGuard {
+        fn drop(&mut self) {
+            for (key, val) in &self.saved {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// True when `GET /` on the port returns an HTTP 200 status line.
+    fn http_200(port: u16) -> bool {
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)) else {
+            return false;
+        };
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(1000)));
+        let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+        use std::io::{Read, Write};
+        let _ = s.write_all(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes());
+        let mut buf = [0u8; 256];
+        matches!(s.read(&mut buf), Ok(n) if n > 0)
+            && String::from_utf8_lossy(&buf[..]).starts_with("HTTP/")
+            && String::from_utf8_lossy(&buf[..]).contains(" 200")
+    }
+
+    /// Live GUI-path check for `paseo_mgr` (Agents tab) using ONLY the
+    /// isolated `<TEMPEST_HOME>\tools\paseo` + `<TEMPEST_HOME>\tools\node`
+    /// install, with Node/npm/paseo absent from `PATH`.
+    ///
+    /// Usage: install Paseo into a disposable home first, e.g.
+    /// `tempest-ctl --home <home> paseo install`, then:
+    /// `TEMPEST_LIVE_PASEO_HOME=<home> cargo test --lib gui_paseo_mgr_live_isolated -- --ignored --nocapture`
+    /// (`TEMPEST_HOME` is honoured when `TEMPEST_LIVE_PASEO_HOME` is unset.)
+    /// Exercises probe_status() -> start_paseo() -> HTTP 200 on web_url ->
+    /// stop_paseo() -> probe_status() (running: false). Never run against
+    /// the real home.
+    #[ignore]
+    #[test]
+    fn gui_paseo_mgr_live_isolated() {
+        let _lock = LIVE_ENV_LOCK.lock().unwrap();
+        let home_str = std::env::var("TEMPEST_LIVE_PASEO_HOME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("TEMPEST_HOME").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| panic!(
+                "gui_paseo_mgr_live_isolated: set TEMPEST_LIVE_PASEO_HOME to a disposable home containing tools\\paseo and tools\\node (run `tempest-ctl --home <home> paseo install` first); TEMPEST_HOME is used as fallback"
+            ));
+        let home = std::path::PathBuf::from(&home_str);
+        let home_obj = crate::core::home::TempestHome::from_override(Some(&home));
+        assert!(locate_paseo_binary(&home_obj).is_some(), "no isolated paseo binary under {} (expected {} or {}); install with `tempest-ctl --home {} paseo install`", home.display(), home_obj.paseo_dir().join("node_modules").join(".bin").join("paseo.cmd").display(), home_obj.paseo_dir().join("paseo.cmd").display(), home.display());
+        assert!(crate::core::paseo::locate_portable_node(&home_obj).is_some(), "no portable node under {} (expected {}/node.exe); install with `tempest-ctl --home {} paseo install`", home.display(), home_obj.node_dir().display(), home.display());
+        let port = free_port();
+        let _guard = LiveEnvGuard::set(&home, port);
+        let outcome = (|| -> Result<(), String> {
+            let before = probe_status();
+            if !before.installed || before.running || before.port != port {
+                return Err(format!("pre-start probe unexpected: {before:?}"));
+            }
+            let started = start_paseo()?;
+            if !started.running || !started.installed || started.web_url != format!("http://127.0.0.1:{port}") {
+                return Err(format!("start_paseo returned unexpected status: {started:?}"));
+            }
+            for _ in 0..20 {
+                if http_200(port) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            if !http_200(port) {
+                return Err(format!("no HTTP 200 on {started:?} within 10s"));
+            }
+            stop_paseo().map_err(|e| format!("stop_paseo failed: {e}"))?;
+            for _ in 0..20 {
+                if !probe_status().running {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(format!("probe_status still reports running after stop_paseo on port {port}"))
+        })();
+        if let Err(e) = outcome {
+            let _ = stop_paseo();
+            panic!("gui_paseo_mgr_live_isolated failed: {e}");
+        }
     }
 }

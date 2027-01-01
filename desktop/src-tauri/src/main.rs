@@ -1,13 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod core;
 use core::{backends, daemon, models_catalog, settings, tray, vram_apps, win_proc};
-mod paseo_mgr;
+use tempest_desktop::{core, paseo_mgr};
 
 use daemon::{DaemonHandle, LaunchRecipe};
 use models_catalog::InstalledModel;
 use settings::{CliArgs, CloseAction, ModelDefaults, TempestSettings, ThemeMode};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State, WindowEvent};
 
 #[derive(Debug, Clone, Default)]
@@ -24,6 +25,7 @@ pub struct AppState {
     pub backend: Mutex<backends::BackendSpec>,
     pub selected_model_idx: Mutex<usize>,
     pub live: Mutex<LiveBackend>,
+    pub download_cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 const MIN_CTX_TOKENS: u64 = 4_096;
@@ -72,7 +74,9 @@ fn should_set_disable_gpu(existing: Option<&str>) -> bool {
 
 fn unload_and_exit(handle: tauri::AppHandle, daemon: DaemonHandle) {
     tauri::async_runtime::spawn(async move {
-        daemon.unload_now("App quit").await;
+        if daemon.attach_model_to_app() {
+            daemon.unload_now("App quit").await;
+        }
         let _ = tauri::async_runtime::spawn_blocking(paseo_mgr::stop_if_owned).await;
         handle.exit(0);
     });
@@ -401,6 +405,7 @@ fn save_settings(
             return Err("Invalid proxy port '0' (expected 1..=65535)".into());
         }
     }
+    let sync_model_dirs = model_dirs.is_some();
     let mut s = state.settings.lock().unwrap();
     if let Some(t) = theme {
         s.theme = if t == "light" {
@@ -433,6 +438,23 @@ fn save_settings(
         s.proxy_port = p;
     }
     settings::save_settings(&s)?;
+    if sync_model_dirs {
+        // Keep <TEMPEST_HOME>\\ui_state.json in sync (preserves other keys);
+        // without this, model_dirs diverge between settings.json and the
+        // ui_state that catalog::model_dirs_from_ui_state reads.
+        core::config::update_ui_state_model_dirs(&core_home(), &s.model_dirs)?;
+    }
+    if let Some(p) = proxy_port {
+        // Best-effort: keep config.json `port` in sync with proxy_port.
+        let home = core_home();
+        if let Ok(mut cfg) = core::config::load_config(&home) {
+            if cfg.port != p {
+                if core::config::set_value(&mut cfg, "port", &p.to_string()).is_ok() {
+                    let _ = core::config::save_config(&home, &cfg);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -480,6 +502,30 @@ fn save_model_defaults(
     state.daemon.set_catalog(catalog);
     state.daemon.update_recipe(recipe);
     Ok(())
+}
+
+fn rescan_models_inner(state: &AppState) -> Vec<InstalledModel> {
+    let dirs = state.settings.lock().unwrap().model_dir_paths();
+    let found = models_catalog::scan_installed_models(&dirs);
+    let (catalog, recipe) = {
+        let mut idx_guard = state.selected_model_idx.lock().unwrap();
+        *idx_guard = clamp_selected_idx(*idx_guard, found.len());
+        let backend = state.backend.lock().unwrap().clone();
+        let settings = state.settings.lock().unwrap();
+        let catalog = build_catalog_recipes(&backend, &found, &settings).unwrap_or_default();
+        let r = if found.is_empty() {
+            None
+        } else {
+            build_launch_recipe(&backend, found.get(*idx_guard), &settings, None).ok()
+        };
+        *state.models.lock().unwrap() = found.clone();
+        (catalog, r)
+    };
+    state.daemon.set_catalog(catalog);
+    if let Some(r) = recipe {
+        state.daemon.update_recipe(r);
+    }
+    found
 }
 
 #[tauri::command]
@@ -559,6 +605,434 @@ async fn stop_paseo() -> Result<String, String> {
         .map_err(|e| format!("Paseo task failed: {e}"))?
 }
 
+fn core_home() -> core::home::TempestHome {
+    core::home::TempestHome::from_env_or_default()
+}
+
+#[tauri::command]
+async fn core_probe() -> Result<core::probe::ProbeReport, String> {
+    tauri::async_runtime::spawn_blocking(|| core::probe::run_probe(&core_home()))
+        .await
+        .map_err(|e| format!("core_probe task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_config_get() -> Result<core::config::TempestConfig, String> {
+    tauri::async_runtime::spawn_blocking(|| core::config::load_config(&core_home()))
+        .await
+        .map_err(|e| format!("core_config_get task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_config_set(key: String, value: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = core_home();
+        let mut cfg = core::config::load_config(&home)?;
+        let _ = core::config::set_value(&mut cfg, &key, &value)?;
+        core::config::save_config(&home, &cfg)?;
+        if key.trim() == "port" {
+            // Best-effort: keep settings.json proxy_port in sync with
+            // config.json `port` (the daemon proxy reads one, tempest-ctl
+            // the other). model_defaults in settings.json are untouched.
+            if let Ok(port) = value.trim().parse::<u16>() {
+                let mut s = settings::load_settings();
+                if s.proxy_port != port {
+                    s.proxy_port = port;
+                    let _ = settings::save_settings(&s);
+                }
+            }
+        }
+        serde_json::to_value(&cfg).map_err(|e| format!("serialize config: {e}"))
+    })
+    .await
+    .map_err(|e| format!("core_config_set task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_catalog_list() -> Result<core::catalog::CatalogFile, String> {
+    tauri::async_runtime::spawn_blocking(|| core::catalog::load_catalog(&core_home()))
+        .await
+        .map_err(|e| format!("core_catalog_list task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_catalog_recommend() -> Result<Vec<core::catalog::ModelFit>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        core::probe::run_probe(&core_home()).map(|report| report.recommendations)
+    })
+    .await
+    .map_err(|e| format!("core_catalog_recommend task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_model_download(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut map = state.download_cancel.lock().unwrap();
+        if map.contains_key(&id) {
+            return Err(format!("Download already in progress for '{id}'"));
+        }
+        map.insert(id.clone(), cancel.clone());
+    }
+    let last_downloaded = Arc::new(AtomicU64::new(0));
+    let progress_app = app.clone();
+    let progress_last = last_downloaded.clone();
+    let progress_id = id.clone();
+    let on_progress = move |downloaded: u64, total: Option<u64>| {
+        progress_last.store(downloaded, Ordering::SeqCst);
+        let _ = progress_app.emit(
+            "core://download-progress",
+            serde_json::json!({
+                "id": progress_id,
+                "downloaded": downloaded,
+                "total": total,
+                "done": false,
+                "error": null
+            }),
+        );
+    };
+    let result = core::catalog::download_model(
+        &core_home(),
+        &id,
+        url.as_deref(),
+        None,
+        &cancel,
+        on_progress,
+    )
+    .await;
+    {
+        let mut map = state.download_cancel.lock().unwrap();
+        map.remove(&id);
+    }
+    match result {
+        Ok((model, download)) => {
+            let _ = app.emit(
+                "core://download-progress",
+                serde_json::json!({
+                    "id": id,
+                    "downloaded": download.bytes_total,
+                    "total": download.bytes_total,
+                    "done": true,
+                    "error": null
+                }),
+            );
+            Ok(serde_json::json!({ "model": model, "download": download }))
+        }
+        Err(e) => {
+            let _ = app.emit(
+                "core://download-progress",
+                serde_json::json!({
+                    "id": id,
+                    "downloaded": last_downloaded.load(Ordering::SeqCst),
+                    "total": null,
+                    "done": true,
+                    "error": e
+                }),
+            );
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+fn core_model_cancel_download(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let map = state.download_cancel.lock().unwrap();
+    if let Some(flag) = map.get(&id) {
+        flag.store(true, Ordering::SeqCst);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn core_model_register(
+    path: String,
+    id: Option<String>,
+) -> Result<core::catalog::RegisteredModel, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let resolved_id = id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                std::path::Path::new(&path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model")
+                    .to_string()
+            });
+        core::catalog::register_local_model(
+            &core_home(),
+            std::path::Path::new(&path),
+            &resolved_id,
+            None,
+            "registered",
+            None,
+        )
+    })
+    .await
+    .map_err(|e| format!("core_model_register task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn core_model_remove(id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || core::catalog::remove_model(&core_home(), &id))
+        .await
+        .map_err(|e| format!("core_model_remove task failed: {e}"))?
+}
+
+/// Deduplicates model dirs case-insensitively, appending `new_dir` if new.
+fn dedupe_model_dirs(existing: &[String], new_dir: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in existing.iter().chain(std::iter::once(&new_dir.to_string())) {
+        let t = d.trim();
+        if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Persists `model_dirs` into `<TEMPEST_HOME>\\ui_state.json` (preserving other keys).
+/// Delegates to `core::config::update_ui_state_model_dirs` so the GUI and
+/// lib-level tests exercise the same code path.
+fn update_ui_state_model_dirs(home: &core::home::TempestHome, dirs: &[String]) -> Result<(), String> {
+    core::config::update_ui_state_model_dirs(home, dirs)
+}
+
+#[tauri::command]
+fn pick_basalt_file() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let script = r#"Add-Type -AssemblyName System.Windows.Forms; $dlg = New-Object System.Windows.Forms.OpenFileDialog; $dlg.Filter = 'Basalt/Caldera models (*.basalt;*.caldera)|*.basalt;*.caldera|All files (*.*)|*.*'; $dlg.Title = 'Pick Basalt/Caldera models'; $dlg.Multiselect = $true; if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dlg.FileNames | ForEach-Object { Write-Output $_ } }"#;
+        let out = win_proc::hidden_cmd("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .ok();
+        let Some(out) = out else { return Vec::new() };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+fn pick_models_folder(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        let script = r#"Add-Type -AssemblyName System.Windows.Forms; $dlg = New-Object System.Windows.Forms.FolderBrowserDialog; $dlg.Description = 'Select a folder containing .basalt / .caldera models'; $dlg.ShowNewFolderButton = $false; if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }"#;
+        let out = win_proc::hidden_cmd("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .map_err(|e| format!("Failed to open folder picker: {e}"))?;
+        if !out.status.success() {
+            return Ok(serde_json::json!({ "folder": null, "added_models": 0 }));
+        }
+        let folder = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_string);
+        let Some(folder) = folder.filter(|f| std::path::Path::new(f).is_dir()) else {
+            return Ok(serde_json::json!({ "folder": null, "added_models": 0 }));
+        };
+        // Persist to both legacy settings and ui_state (deduped), then rescan.
+        let dirs = {
+            let mut s = state.settings.lock().unwrap();
+            s.model_dirs = dedupe_model_dirs(&s.model_dirs, &folder);
+            let dirs = s.model_dirs.clone();
+            settings::save_settings(&s)?;
+            dirs
+        };
+        let _ = update_ui_state_model_dirs(&core_home(), &dirs);
+        // Register every .basalt/.caldera pack directly in the folder.
+        let home = core_home();
+        if let Ok(entries) = std::fs::read_dir(&folder) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                if ext == "basalt" || ext == "caldera" {
+                    let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
+                    let _ = core::catalog::register_local_model(&home, &p, &id, None, "registered", None);
+                }
+            }
+        }
+        let found = rescan_models_inner(&*state);
+        let added = found.iter().filter(|m| {
+            std::path::Path::new(&m.path).parent().map(|p| p.to_string_lossy().eq_ignore_ascii_case(&folder)).unwrap_or(false)
+        }).count();
+        Ok(serde_json::json!({ "folder": folder, "added_models": added }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &state;
+        Ok(serde_json::json!({ "folder": null, "added_models": 0 }))
+    }
+}
+
+#[tauri::command]
+async fn core_runtime_status() -> Result<core::runtime::RuntimeStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = core_home();
+        let rocm_mode = core::config::load_config(&home)
+            .map(|cfg| cfg.rocm_mode)
+            .unwrap_or_else(|_| "isolated".to_string());
+        Ok(core::runtime::inspect_runtime(&home, &rocm_mode))
+    })
+    .await
+    .map_err(|e| format!("core_runtime_status task failed: {e}"))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn core_runtime_install(
+    app: tauri::AppHandle,
+    arch: Option<String>,
+    rocm_mode: Option<String>,
+    source: Option<String>,
+    sha256: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let emit = |stage: &str, message: &str, done: bool, error: Option<String>| {
+        let _ = app.emit(
+            "core://runtime-progress",
+            serde_json::json!({ "stage": stage, "message": message, "done": done, "error": error }),
+        );
+    };
+    let home = core_home();
+    let rocm_mode = match rocm_mode
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(mode) => mode,
+        None => core::config::load_config(&home)
+            .map(|cfg| cfg.rocm_mode)
+            .unwrap_or_else(|_| "isolated".to_string()),
+    };
+    let arch_req = arch
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string());
+    emit("resolving", "Resolving runtime arch and release asset", false, None);
+    let arch = if arch_req.eq_ignore_ascii_case("auto") {
+        match core::probe::run_probe(&home) {
+            Ok(report) => match core::runtime::resolve_runtime_arch(&arch_req, &report.hardware.arch_family) {
+                Ok(arch) => arch,
+                Err(e) => {
+                    emit("resolving", &e, true, Some(e.clone()));
+                    return Err(e);
+                }
+            },
+            Err(e) => {
+                emit("resolving", &e, true, Some(e.clone()));
+                return Err(e);
+            }
+        }
+    } else {
+        match core::runtime::resolve_runtime_arch(&arch_req, "") {
+            Ok(arch) => arch,
+            Err(e) => {
+                emit("resolving", &e, true, Some(e.clone()));
+                return Err(e);
+            }
+        }
+    };
+    let (install_source, expected_sha) = match source
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(src) => (src, sha256),
+        None => match core::runtime::fetch_latest_release_asset(&arch).await {
+            Ok(asset) => (asset.url, sha256.or(asset.sha256)),
+            Err(e) => {
+                emit("resolving", &e, true, Some(e.clone()));
+                return Err(e);
+            }
+        },
+    };
+    emit(
+        "runtime",
+        &format!("Installing isolated ROCm runtime ({arch}) from {install_source}"),
+        false,
+        None,
+    );
+    let _runtime = match core::runtime::install_runtime(
+        &home,
+        &arch,
+        &rocm_mode,
+        &install_source,
+        expected_sha.as_deref(),
+    )
+    .await
+    {
+        Ok(st) => st,
+        Err(e) => {
+            emit("runtime", &e, true, Some(e.clone()));
+            return Err(e);
+        }
+    };
+    emit("python", "Installing isolated Python 3.12", false, None);
+    let python = match core::python_env::install_python(&home, None, None).await {
+        Ok(py) => py,
+        Err(e) => {
+            emit("python", &e, true, Some(e.clone()));
+            return Err(e);
+        }
+    };
+    let runtime = core::runtime::inspect_runtime(&home, &rocm_mode);
+    emit("done", "Runtime and isolated Python installed", true, None);
+    Ok(serde_json::json!({ "runtime": runtime, "python": python, "source": install_source }))
+}
+
+#[tauri::command]
+async fn core_paseo_status() -> Result<core::paseo::PaseoProbe, String> {
+    Ok(tauri::async_runtime::spawn_blocking(|| core::paseo::inspect_paseo(&core_home()))
+        .await
+        .map_err(|e| format!("core_paseo_status task failed: {e}"))?)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn core_paseo_install(dry_run: bool) -> Result<core::paseo::PaseoInstallResult, String> {
+    core::paseo::install_paseo(&core_home(), dry_run, None, None).await
+}
+
+#[tauri::command]
+async fn core_daemon_status() -> Result<core::daemon_ctl::DaemonStatus, String> {
+    Ok(core::daemon_ctl::status_daemon(&core_home()).await)
+}
+
+#[tauri::command]
+async fn core_daemon_start() -> Result<core::daemon_ctl::DaemonStatus, String> {
+    let home = core_home();
+    let cfg = core::config::load_config(&home)?;
+    core::daemon_ctl::start_daemon(&home, &cfg, 120).await
+}
+
+#[tauri::command]
+async fn core_daemon_stop() -> Result<core::daemon_ctl::DaemonStatus, String> {
+    core::daemon_ctl::stop_daemon(&core_home()).await
+}
+
+#[tauri::command]
+async fn core_daemon_logs() -> Result<core::daemon_ctl::DaemonLogs, String> {
+    Ok(tauri::async_runtime::spawn_blocking(|| core::daemon_ctl::read_daemon_logs(&core_home()))
+        .await
+        .map_err(|e| format!("core_daemon_logs task failed: {e}"))?)
+}
+
 fn main() {
     if should_set_disable_gpu(
         std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
@@ -618,6 +1092,7 @@ fn main() {
         backend: Mutex::new(backend),
         selected_model_idx: Mutex::new(0),
         live: Mutex::new(LiveBackend::default()),
+        download_cancel: Mutex::new(HashMap::new()),
     };
     tauri::Builder::default()
         .manage(state)
@@ -637,7 +1112,26 @@ fn main() {
             start_paseo,
             stop_paseo,
             open_external_url,
-            get_hardware_presets
+            get_hardware_presets,
+            core_probe,
+            core_config_get,
+            core_config_set,
+            core_catalog_list,
+            core_catalog_recommend,
+            core_model_download,
+            core_model_cancel_download,
+            core_model_register,
+            core_model_remove,
+            pick_basalt_file,
+            pick_models_folder,
+            core_runtime_status,
+            core_runtime_install,
+            core_paseo_status,
+            core_paseo_install,
+            core_daemon_status,
+            core_daemon_start,
+            core_daemon_stop,
+            core_daemon_logs
         ])
         .setup(move |app| {
             let win_cfg = app
@@ -707,7 +1201,9 @@ fn main() {
                                     daemon.unload_now("Tray unload").await;
                                 }
                                 tray::TrayCommand::Quit => {
-                                    daemon.unload_now("App quit").await;
+                                    if daemon.attach_model_to_app() {
+                                        daemon.unload_now("App quit").await;
+                                    }
                                     let _ = tauri::async_runtime::spawn_blocking(
                                         paseo_mgr::stop_if_owned,
                                     )
@@ -843,6 +1339,13 @@ mod tests {
         assert!(parse_ctx_tokens("99999999999999999999M").is_err());
         assert!(parse_ctx_tokens("bogus").is_err());
         assert!(parse_ctx_tokens("").is_err());
+    }
+
+    #[test]
+    fn dedupe_model_dirs_is_case_insensitive_and_appends_new() {
+        assert_eq!(dedupe_model_dirs(&["C:\\Models".into()], "c:\\models"), vec!["C:\\Models"]);
+        assert_eq!(dedupe_model_dirs(&["C:\\Models".into()], "D:\\Packs"), vec!["C:\\Models", "D:\\Packs"]);
+        assert_eq!(dedupe_model_dirs(&[], "  "), Vec::<String>::new());
     }
 
     #[test]
