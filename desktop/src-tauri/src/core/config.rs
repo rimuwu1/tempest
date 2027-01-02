@@ -122,7 +122,7 @@ impl Default for TempestConfig {
 pub fn config_schema() -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "Tempest v0.2.0 Configuration",
+        "title": "Tempest v0.2.1 Configuration",
         "type": "object",
         "schema_version": CONFIG_SCHEMA_VERSION,
         "properties": {
