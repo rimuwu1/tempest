@@ -108,6 +108,48 @@ class RamShort(ValueError):
                          f"{'the ' if floor else ''}{keep_mib} MiB {'floor ' if floor else ''}to keep")
 
 
+LOOP_PERIOD = 64    # the longest passage, in tokens, whose back-to-back repeats count as a loop
+LOOP_TIMES = 8      # a passage has to stand there this often as well: a long one needs more tokens than `thinking-loop-tokens`
+
+
+class ThinkWatch:
+    """Reads a reply's thinking for a loop: one token or a few words repeated."""
+
+    def __init__(self):
+        self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
+        self.last: list = []                    # the thinking's last LOOP_PERIOD tokens
+        self.same = [0] * (LOOP_PERIOD + 1)     # [p]: how many tokens in a row equal the one p places before them
+
+    def token(self, t, reasoning: bool) -> None:
+        """Note one token before the parser moves on it (it is part of the thinking when `reasoning`)."""
+        if reasoning:
+            self.run_n = self.run_n + 1 if t == self.run_id else 1
+            self.run_id = t
+            last, same = self.last, self.same
+            for p, before in enumerate(reversed(last), 1):
+                same[p] = same[p] + 1 if before == t else 0
+            last.append(t)
+            if len(last) > LOOP_PERIOD:
+                del last[0]
+        elif self.run_n:
+            self.run_n = 0
+            self.last, self.same = [], [0] * (LOOP_PERIOD + 1)
+
+    def looping(self, limit: int) -> str:
+        """Why the thinking counts as a loop ("" when it does not, or with `limit` 0): one token `limit` times in a row, or
+        a passage of up to LOOP_PERIOD tokens, word for word and back to back, over `limit` tokens and LOOP_TIMES times."""
+        if not limit:
+            return ""
+        if self.run_n >= limit:
+            return f"repeated one token {self.run_n} times"
+        if max(self.same) >= limit // 2:        # no period is near its bar otherwise
+            for p in range(2, LOOP_PERIOD + 1):
+                n = self.same[p] + p            # the first passage counts too
+                if self.same[p] and n >= max(limit, LOOP_TIMES * p):
+                    return f"repeated a passage of {p} tokens {n // p} times"
+        return ""
+
+
 class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
@@ -1861,7 +1903,7 @@ class Service:
                     closed_early = False                # the thinking was already closed once
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
-                    run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
+                    watch = ThinkWatch()                # watches thinking for single-token or multi-token loops
                     think_fences, think_fence_carry = 0, ""  # ``` fences counted across token boundaries in reasoning
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
@@ -1984,11 +2026,7 @@ class Service:
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
-                                if parser.state == "reasoning":
-                                    run_n = run_n + 1 if t == run_id else 1
-                                    run_id = t
-                                else:
-                                    run_n = 0
+                                watch.token(t, parser.state == "reasoning")
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -2035,10 +2073,11 @@ class Service:
                                     think_fence_carry = rem_f[-2:] if rem_f.endswith("`") else ""
                                     if (think_fences // 2) >= self.thinking_max_codeblocks and (think_fences % 2) == 0:
                                         think_stagnated = f"completed {think_fences // 2} code blocks"
-                                if (((self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens) or think_stagnated)
+                                think_looped = watch.looping(self.thinking_loop_tokens) or think_stagnated
+                                if (think_looped
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {run_n} times"
+                                    loop_reason = think_looped
                                     think_fences, think_fence_carry = 0, ""
                                     break
                                 if reopen_force:
