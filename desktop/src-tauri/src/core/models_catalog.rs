@@ -185,10 +185,7 @@ pub fn scan_installed_models(dirs_to_scan: &[PathBuf]) -> Vec<InstalledModel> {
 }
 
 pub fn default_model_dirs() -> Vec<PathBuf> {
-    vec![dirs::document_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("tempest")
-        .join("models")]
+    vec![crate::core::home::TempestHome::from_env_or_default().models_dir()]
 }
 
 #[cfg(test)]
@@ -233,5 +230,11 @@ mod tests {
         assert_eq!(found[0].port, 11437);
         assert_eq!(found[1].id, "beta-12b");
         assert_eq!(found[1].port, 11438);
+    }
+
+    #[test]
+    fn default_model_dirs_uses_tempest_home_models_dir() {
+        let expected = crate::core::home::TempestHome::from_env_or_default().models_dir();
+        assert_eq!(default_model_dirs(), vec![expected]);
     }
 }

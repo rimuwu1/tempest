@@ -120,10 +120,8 @@ fn default_attach_model_to_app() -> bool {
 }
 
 fn default_model_dirs() -> Vec<String> {
-    vec![dirs::document_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("tempest")
-        .join("models")
+    vec![crate::core::home::TempestHome::from_env_or_default()
+        .models_dir()
         .to_string_lossy()
         .to_string()]
 }

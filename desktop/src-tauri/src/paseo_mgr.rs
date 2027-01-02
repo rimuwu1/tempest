@@ -109,11 +109,21 @@ pub fn build_status(binary: Option<String>, running: bool, port: u16) -> PaseoSt
     }
 }
 
+pub fn resolve_port_for(home: &crate::core::home::TempestHome, env_override: Option<&str>) -> u16 {
+    if let Some(port) = env_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p >= 1)
+    {
+        return port;
+    }
+    crate::core::paseo::resolve_paseo_port(home, None)
+}
+
 pub fn resolve_port() -> u16 {
-    std::env::var("PASEO_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_PASEO_PORT)
+    let env_val = std::env::var("PASEO_PORT").ok();
+    resolve_port_for(&tempest_home(), env_val.as_deref())
 }
 
 pub fn build_config_commands(binary: &str, port: u16) -> Vec<(String, Vec<String>)> {
@@ -216,9 +226,8 @@ pub fn start_paseo() -> Result<PaseoStatus, String> {
         }
     }
     let (prog, args, env) = build_start_spec(&binary, port);
-    let log_dir = crate::settings::tempest_log_dir();
-    let _ = std::fs::create_dir_all(&log_dir);
-    let err_path = log_dir.join("paseo.err");
+    let _ = std::fs::create_dir_all(home.logs_dir());
+    let (_, err_path) = crate::core::paseo::paseo_log_paths(&home);
     let err_file = std::fs::File::create(&err_path)
         .map(std::process::Stdio::from)
         .unwrap_or_else(|_| std::process::Stdio::null());
@@ -388,6 +397,24 @@ mod tests {
     #[test]
     fn default_port_is_6767() {
         assert_eq!(DEFAULT_PASEO_PORT, 6767);
+    }
+    #[test]
+    fn resolve_port_for_uses_core_config_and_env_override() {
+        let root = std::env::temp_dir().join(format!("tempest_paseo_port_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = crate::core::home::TempestHome::from_override(Some(&root));
+        assert_eq!(resolve_port_for(&home, None), DEFAULT_PASEO_PORT);
+
+        let mut cfg = crate::core::config::TempestConfig::default();
+        cfg.paseo.port = 7878;
+        crate::core::config::save_config(&home, &cfg).unwrap();
+
+        assert_eq!(resolve_port_for(&home, None), 7878);
+        assert_eq!(resolve_port_for(&home, Some("7979")), 7979);
+        assert_eq!(resolve_port_for(&home, Some("0")), 7878);
+        assert_eq!(resolve_port_for(&home, Some("bogus")), 7878);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn merge_path_entries_puts_user_first_and_dedupes() {
