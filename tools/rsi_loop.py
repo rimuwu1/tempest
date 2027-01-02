@@ -662,7 +662,7 @@ def build_muse_config(
             {
                 "model": str(model_path),
                 "alias": model_alias,
-                "max-context": 262144,
+                "max-context": 131072,
                 "max-running": 1,
                 "reasoning-effort": reasoning_effort,
             }
@@ -1044,7 +1044,7 @@ def build_pi_agent_models_config(
                         "name": f"{model} (rsi-local)",
                         "reasoning": True,
                         "thinkingLevelMap": thinking_map,
-                        "contextWindow": 262144,
+                        "contextWindow": 131072,
                         "maxTokens": 16384,
                         "input": ["text"],
                     }
