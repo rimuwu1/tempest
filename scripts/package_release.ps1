@@ -6,6 +6,7 @@
   [string]$DesktopExe = "",
   [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
   [string]$RocmRoot = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) ".rocm-win"),
+  [string]$TensileRoot = "",
   [string]$OutDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "dist"),
   [switch]$NoTensile
 )
@@ -140,20 +141,29 @@ Write-Host ("Bundled {0} ROCm/HIP DLLs: {1}" -f $copied.Count, ($copied -join ",
 # Bundle matching Tensile libraries (auto-discovered relative to bin\libhipblaslt.dll & bin\rocblas.dll)
 if (-not $NoTensile) {
   $targetArches = if ($Arch -eq "rdna4") { @("gfx1201", "gfx1200") } else { @("gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151") }
-  $libsBin = Join-Path $RocmRoot "Lib\site-packages\_rocm_sdk_libraries\bin"
-  $hipLtSrc = Join-Path $libsBin "hipblaslt\library"
-  $rocBlasSrc = Join-Path $libsBin "rocblas\library"
+  $tensileBinDirs = @()
+  if ($TensileRoot) { $tensileBinDirs += $TensileRoot }
+  $tensileBinDirs += (Join-Path $RocmRoot "Lib\site-packages\_rocm_sdk_libraries\bin")
+  $rocmParent = Split-Path -Parent $RocmRoot
+  $tensileBinDirs += (Join-Path $rocmParent ".rocm-win-rdna3-tensile\_rocm_sdk_libraries_gfx110X_all\bin")
+  $tensileBinDirs = $tensileBinDirs | Where-Object { $_ -and (Test-Path $_) }
 
   $bundledLt = @()
   $missingLt = @()
   foreach ($a in $targetArches) {
-    $archDir = Join-Path $hipLtSrc $a
-    if (Test-Path $archDir) {
-      $dst = Join-Path $stageDir "bin\hipblaslt\library\$a"
-      New-Item -ItemType Directory -Force -Path $dst | Out-Null
-      Copy-Item -Force (Join-Path $archDir "*") $dst
-      $bundledLt += $a
-    } else {
+    $found = $false
+    foreach ($tBin in $tensileBinDirs) {
+      $archDir = Join-Path $tBin "hipblaslt\library\$a"
+      if (Test-Path $archDir) {
+        $dst = Join-Path $stageDir "bin\hipblaslt\library\$a"
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null
+        Copy-Item -Force (Join-Path $archDir "*") $dst
+        $bundledLt += $a
+        $found = $true
+        break
+      }
+    }
+    if (-not $found) {
       $missingLt += $a
     }
   }
@@ -167,12 +177,16 @@ if (-not $NoTensile) {
 
   $bundledRb = @()
   foreach ($a in $targetArches) {
-    $hits = Get-ChildItem $rocBlasSrc -File -Filter "*$a*" -ErrorAction SilentlyContinue
-    if ($hits -and $hits.Count -gt 0) {
-      $dst = Join-Path $stageDir "bin\rocblas\library"
-      if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }
-      $hits | Copy-Item -Force -Destination $dst
-      $bundledRb += $a
+    foreach ($tBin in $tensileBinDirs) {
+      $rocBlasSrc = Join-Path $tBin "rocblas\library"
+      $hits = Get-ChildItem $rocBlasSrc -File -Filter "*$a*" -ErrorAction SilentlyContinue
+      if ($hits -and $hits.Count -gt 0) {
+        $dst = Join-Path $stageDir "bin\rocblas\library"
+        if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }
+        $hits | Copy-Item -Force -Destination $dst
+        $bundledRb += $a
+        break
+      }
     }
   }
   if ($bundledRb.Count -gt 0) {
