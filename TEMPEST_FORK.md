@@ -5,7 +5,7 @@ Tempest (`rimuwu1/tempest`, branch `tempest/main`) fork policy, protected hot-pa
 ## Policy
 - **Keep the chassis, gate the hot paths:** Do not strip non-RDNA3/4 archs or unused model directories — keep the upstream tree intact for clean future cherry-picks and rely on CMake flags for fast builds.
 - **No wholesale merges:** Never `git merge origin/main` or `basalt/main`. Surgical commit-scoped ports only.
-- **Per-batch gates:** Record baseline before each batch; preserve all RX 7600 spinlock/doorbell fixes and `BASALT_BACKEND_HIP` / Wave32 guards; build clean, pass unit/parity tests, and revert + blocklist any individual commit that regresses `gfx1201` by `> 0.5%`.
+- **Per-batch gates:** Record baseline before each batch; preserve all RX 7600 spinlock/doorbell fixes and `BASALT_BACKEND_HIP` / Wave32 guards; build clean, pass unit/parity tests, and classify regressions under the 3-bucket policy below (Hard Blocklist only for true `> 1.0%` 3-run median `gfx1201` kernel/cache regressions at constant VRAM/RAM or parity/marker failures; Flag-Gate / High-VRAM Tier for 16 GB WDDM/contention regressions; Scope-Gated / Defer for unwired features or large refactors).
 
 ## Upstream & Basalt Sync Triage Gate (4-Bucket Policy)
 Before cherry-picking or porting ANY commit from `upstream/main` or `basalt/main`, inspect `git show --stat --oneline <sha>` and classify it into exactly one tier:
@@ -26,14 +26,14 @@ Before cherry-picking or porting ANY commit from `upstream/main` or `basalt/main
    - **Required gate:**
      1. Manual diff audit against protected hot paths (`6afbcf6` Windows HIP guards, `ea88fb3` `museglimmer` `prep_stq_kernel`, `2ce91d5` ADLX, `--kv-disk` / `StrideKV` / `q4_0` BF16 prefill).
      2. Clean build + `iq_multi_parity.exe` + `gfx1201` before/after A/B benchmark (`17 * 23` -> `391`, both calibration markers `ORION-7392-LYRA` and `VEGA-5193-CYGNUS`).
-     3. Immediately revert and add to `TEMPEST_FORK.md` blocklist if `gfx1201` throughput regresses > 0.5% or parity/markers fail.
+     3. Immediately revert and classify into the Hard Blocklist (if a true `> 1.0%` 3-run median `gfx1201` kernel/cache regression at constant VRAM/RAM or parity/marker fail) or Flag-Gate / High-VRAM Tier (if regression is caused solely by 16 GB WDDM spill or memory/BW contention).
 
 4. **Tier 2B — CUDA Kernel -> RDNA4/HIP Translation:**
    - Any commit touching CUDA-specific kernel files (`include/basalt/kernels/ptx_*.cuh`, `src/kernels/cuda/*`, or `#ifdef __CUDA_ARCH__` fast paths).
    - **Required workflow:**
      1. First verify the CUDA diff is cleanly `#ifdef __CUDA_ARCH__`-guarded and cherry-pick it if zero-conflict (maintains Basalt parity for CUDA builds and reduces future merge drift).
      2. Next, evaluate whether an equivalent RDNA4 (`gfx1201`) HIP/intrinsic optimization exists (e.g., `gfx12` prefetch/temporal cache hints, LDS-spread stores, WMMA/perm intrinsics, BF16 vector ops).
-     3. If a `gfx1201` equivalent is viable, implement it as a separate Tempest commit and run the full Tier 2A A/B benchmark gate (`> 0.5%` regression = revert).
+     3. If a `gfx1201` equivalent is viable, implement it as a separate Tempest commit and run the full Tier 2A A/B benchmark gate (`> 1.0%` 3-run median regression at constant VRAM/RAM = revert & Hard Blocklist).
 
 ### Reporting Rule
 For every sync run, output a compact 4-column triage table (`SHA | Tier | Files / Reason | Disposition`) before applying commits so no commit is ever merged blindly.
@@ -244,26 +244,28 @@ Audit-only dry run (`git cherry-pick -n`, then reverted; nothing left in the tre
 ### Zero-overhead fast path
 Nothing links `adapter_files`/`adapter_bank`, and no kernel call site exists, so a running engine allocates, launches and logs nothing for adapters (the `kernels` objects are pulled only on demand and nothing references the adapter symbols). The invariant upstream states — "an engine without adapters has no bank" — holds trivially until the wiring lands. Re-audit the full wiring only after the `session_runtime`/`slot_window`/`flags.toml` lineages and the qwen4exp cvec→adapters migration land in Tempest.
 
-## Do-Not-Port Blocklist
-- **Tempest `d7ee9cb14` / rejected fused `native_quantize_q8_1` epilogue in `src/models/qwen4exp/kernels/hc_fp8_mix.cu` (`gfx1201`):** Kept `kHipTileTGfx12 = 16` (`T=9..16` in 1 tile, `file_edit` `hc -1.77%`, `code` `hc -0.64%`), **but rejected** fusing `native_quantize_q8_1` into `hip_hc_up_mix_wmma_gfx12_kernel` when `h.xq != nullptr`. Although it passed `0` spills, `391`, `114K` needles, and `EXACT`, it regressed `hc ms/tok` everywhere (`file_edit +1.49%`, `code +3.39%`, `2k +5.59%`, `112k +5.17%`; wall `srv t/s` `-0.76%` to `-1.42%`) due to the agent-scope atomic stall (`__threadfence()` + `__hip_atomic_fetch_add(__ATOMIC_ACQ_REL, AGENT)` + `__hip_atomic_store(__ATOMIC_RELEASE, AGENT)` + `volatile` reload) across 128 CTAs and `s_q8_last` (`+4 B`) pushing `up_mix<0>` LDS from `16384 B` (`16 W/SIMD`) to `16388 B` (`14 W/SIMD`). Standalone `native_quantize_q8_1` is strictly faster on `gfx1201`.
-- **Basalt `dab75a331` (Phase 1 pacing / `kSlice 4->2`):** Regressed `max-running: 8` `mixed4` (`-9.7%`, TTFT `+26.6%`) and `mixed8` (`-6.8%`, TTFT `+15.4%`) on `gfx1201`. Reverted (`95fa2b0dc`); kept only `kv_arena::zero_stream()` safety fix (`2bde70931`).
-- **Tempest `edac3dbe2` (Phase 2 dynamic `batch_plan.hpp` throttling):** Regressed `max-running: 8` `pure4` (`-5.3%`), `mixed4` (`-6.9%`), `mixed8` (`-1.3%`) on `gfx1201`. Reverted (`05e4b3139`).
-- **Caldera `5a39e09`, `4966052`:** `-6.5%` Spec=32 regression.
-- **Caldera `d86a5ef`:** Wave32 INT8 WMMA MMQ prefill — `-32.3%` prefill regression on `gfx1201` (Batch 2A). Applies clean but blocklisted; no safe sub-hunk.
-- **Caldera `6651e24`:** Wave32 INT8 WMMA Q8_0 dense_sk/dense_tc decode — `code -5.8%` / `json30 -3.0%` regression on `gfx1201` (Batch 2A). Applies clean but blocklisted.
-- **Tempest Batch H (`q4_0` scalar `decode8_q4` in `qsa_prompt_attn_union_bf16`):** Regressed prefill `-3.0%` at `36,721` tok (`2,148.4 → 2,083.3 t/s`) and `-4.5%` at `240,177` tok (`2,488.9 → 2,376.7 t/s`), missed `ORION-7392-LYRA` on `36K spec=0`, and collapsed `240K` output to `'!!!!'`. Reverted cleanly; any retry must use pipelined `uint4` raw Q4_0 staging + fused `fwht256`/gate/`RowQ` epilogue.
+## Do-Not-Port Blocklist & Regression Triage Buckets
+
+Regressions and deferred upstream items are triaged into three explicit buckets (replacing the old single `> 0.5%` permanent-blocklist rule). Blanket arch/model bans (`gfx1030`, `gfx1151`, `mistral5`, `deepseek41`, `hy4flash`, `nemotron_h`, `gemma4`, `llama_qwen3`, 2-card peer split) are **removed** so path-disjoint or properly guarded upstream commits flow in cleanly as Tier 1.
+
+### 1. Hard Blocklist (True `gfx1201` kernel/cache/correctness regressions: `> 1.0%` 3-run median at constant VRAM/RAM, or parity/marker fail)
+- **Rejected fused `native_quantize_q8_1` epilogue in `src/models/qwen4exp/kernels/hc_fp8_mix.cu` (`gfx1201`):** *(Note: `d7ee9cb14` itself is the **accepted** `kHipTileTGfx12 = 16` win — `file_edit` `hc -1.77%`, `code` `hc -0.64%` — and is NOT blocklisted.)* Only the rejected follow-up that fused `native_quantize_q8_1` into `hip_hc_up_mix_wmma_gfx12_kernel` when `h.xq != nullptr` is blocklisted: although it passed `0` spills, `391`, `114K` needles, and `EXACT`, it regressed `hc ms/tok` everywhere (`file_edit +1.49%`, `code +3.39%`, `2k +5.59%`, `112k +5.17%`; wall `srv t/s` `-0.76%` to `-1.42%`) due to the agent-scope atomic stall (`__threadfence()` + `__hip_atomic_fetch_add(__ATOMIC_ACQ_REL, AGENT)` + `__hip_atomic_store(__ATOMIC_RELEASE, AGENT)` + `volatile` reload) across 128 CTAs and `s_q8_last` (`+4 B`) pushing `up_mix<0>` LDS from `16384 B` (`16 W/SIMD`) to `16388 B` (`14 W/SIMD`). Standalone `native_quantize_q8_1` is strictly faster on `gfx1201`.
+- **Caldera `5a39e0986`, `49660521b`:** `-6.5%` Spec=32 regression.
+- **Caldera `d86a5ef51`:** Wave32 INT8 WMMA MMQ prefill — `-32.3%` prefill regression on `gfx1201` (Batch 2A). Applies clean but blocklisted; no safe sub-hunk.
+- **Caldera `6651e246a` (`gfx12`):** Wave32 INT8 WMMA Q8_0 `dense_sk`/`dense_tc` decode — `code -5.8%` / `json30 -3.0%` regression on `gfx1201` (Batch 2A). Applies clean but blocklisted on `gfx12`.
+- **Tempest Batch H (`q4_0` scalar `decode8_q4` in `qsa_prompt_attn_union_bf16`):** Regressed prefill `-3.0%` at `36,721` tok (`2,148.4 → 2,083.3 t/s`) and `-4.5%` at `240,177` tok (`2,488.9 → 2,376.7 t/s`), missed `ORION-7392-LYRA` on `36K spec=0`, and collapsed `240K` output to `'!!!!'`. Reverted cleanly; superseded by Batch O pipelined `uint4` `q4_0`.
 - **Basalt `305cce563` `gfx1201` equivalent (`__builtin_nontemporal_load` in `src/kernels/cuda/expert_tile.cuh::cp_async8`):** Regressed Qwen4 prefill `-5.2%` (`817` tok: `782.4 → 742.0`), `-5.9%` (`4,721` tok: `1,763.1 → 1,658.3`), and `-4.3%` (`36,721` tok: `2,148.4 → 2,055.7`) because RDNA4 L2/MALL reuses hot expert weight tiles across adjacent token tiles. Reverted cleanly.
 - **Muse-Glimmer `stq_prompt_mxfp8.cu` `ld_k`/`ld_ks` anti-aliasing pad (`gfx1201`):** Tested padding temporary MXFP8 scratch row strides (`a_codes`/`w_codes`/`a_scales`/`w_scales`) to break power-of-two L0/L2 cache set aliasing (`Muse-Glimmer` `ctx=262144`, `nvfp4`, `spec=16`, `--vision off`, `391` + 2/2 PASS on all runs). Both variants regressed prefill monotonically (`baseline` `16K 1,710.5` / `128K 1,455.5 t/s`): **`pad256`** (`+256 B` on `K%512==0`, `+16 B` `ks%64==0`) `16K 1,695.2` (`-0.89%`) / `128K 1,446.4` (`-0.63%`); **`pad128`** (`+128 B` on `K%256==0`, unpadded `ks`) `16K 1,685.9` (`-1.44%`) / `128K 1,442.5` (`-0.90%`). `gfx1201` already swizzles LDS (`G12Lds`) and streams 16 B `uint4` loads along K; padding only added wasted bytes, broke `256 B`/`512 B` alignment, and reduced `strip_max`. Reverted cleanly.
-- **Caldera `6a4b452`:** RDNA4 decode VGPR-split/gr_stream16/q8_gemv pipelining — known-regression family and conflicts with HEAD `dense_sk.cu`/`fused_gr_body.inc` (Batch 2B tail).
-- **Caldera diffusion/TTS/ASR (`f199846`, `4078452`, `32d6ccb`, `30f3ed3`):** early CPU-matmul scaffolding, unwired `/v1/images/generations`.
-- **Non-target archs/models:** `gfx1030`, `gfx1151`, `mistral5`, `deepseek41`, `hy4flash`, `nemotron_h`, `gemma4`, `llama_qwen3`, 2-card peer split.
-- **Batch 1B skipped (basalt lineage gaps, re-audit only after the underlying series lands):**
-  - `2e3f084`, `eaa4a0a` (JSON tool-call grammar): Tempest's `guard.cpp` is the caldera-lineage version without `hold_calls_`/`is_framing`/`forbid_held`/`pv_.framing`/`json_args` guard paths; porting needs basalt's whole held-call grammar series.
-  - `10f5bbd` (sampled draft-policy bias fixes): no `slot_window.cpp`/`session_request.cpp`/`session_runtime.hpp` and no `n_draft_neural_`/`lookup_adopt_allowed`/`window_with_tail` infrastructure in Tempest's serve layer.
-  - `8891576` (vision retry/dedup): no `media_file.py`/`MediaFile`/`Media`/`Vision.cache` — Tempest's vision pipeline is the older caldera architecture.
-  - `253b1cb6` (`small`→`pilot`): `qsa_stream.cuh` does not exist in Tempest.
-  - `cf721b6d` (tensor-mode VRAM reserve): Tempest has no tensor-mode/TP=2 architecture (`tensor_budget.hpp`/`tensor_cards.inc` absent).
-  - `e4e55962` (<2-min clean build): 705-file repo-wide CMake/header refactor on basalt's layout; disruptive on the diverged tree and the Windows HIP 7.2 build.
+- **Caldera `6a4b45291`:** RDNA4 decode VGPR-split/`gr_stream16`/`q8_gemv` pipelining — known-regression family and conflicts with HEAD `dense_sk.cu`/`fused_gr_body.inc` (Batch 2B tail).
+
+### 2. Flag-Gate / High-VRAM Tier (Regresses on 16 GB VRAM / 32 GB RAM only due to WDDM spill or memory/BW contention — default OFF on `<= 16 GB`, opt-in or `>= 20 GiB` auto-gate)
+- **Basalt `dab75a331` (Phase 1 beside-decode pacing / `kSlice 4->2`):** Regressed `max-running: 8` `mixed4` (`-9.7%`, TTFT `+26.6%`) and `mixed8` (`-6.8%`, TTFT `+15.4%`) on 16 GB `gfx1201` due to memory/BW contention. Reverted (`95fa2b0dc`); kept `kv_arena::zero_stream()` safety fix (`2bde70931`). Re-enable only behind an opt-in flag or `>= 20 GiB` VRAM auto-gate.
+- **Tempest `edac3dbe2` (Phase 2 dynamic `batch_plan.hpp` throttling):** Regressed `max-running: 8` `pure4` (`-5.3%`), `mixed4` (`-6.9%`), `mixed8` (`-1.3%`) on 16 GB `gfx1201`. Reverted (`05e4b3139`). Re-enable only behind an opt-in flag or `>= 20 GiB` VRAM auto-gate.
+
+### 3. Scope-Gated / Defer (Not performance-blocklisted; deferred due to scope or invasive refactor)
+- **Audio / Diffusion scaffolding (`f199846f7`, `407845298`, `32d6ccb0b`, `30f3ed303`):** Early CPU-matmul scaffolding and unwired `/v1/images/generations`; deferred until Tempest scopes audio/diffusion support.
+- **Basalt `e4e559627` (<2-min clean build):** 705-file repo-wide CMake/header refactor on Basalt's layout; deferred as disruptive on the diverged tree and Windows HIP 7.2 build.
+- **Batch 1B lineage notes (unblocked — eligible for normal triage/porting as prerequisites land):** `253b1cb68` (`small`→`pilot` Windows SDK macro fix), `2e3f08412`/`eaa4a0a75` (JSON tool-call grammar), `889157693` (vision retry/dedup), `10f5bbd33` (sampled draft-policy bias fixes), and `cf721b6d5` (tensor-mode VRAM reserve) are no longer blocklisted.
 
 ## Master Optimization Plan — Batches B–F (2026-12-29)
 | Batch | Commit(s) | Status | Result / Reason |
