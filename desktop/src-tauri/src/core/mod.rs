@@ -16,6 +16,7 @@ pub mod runtime;
 pub mod settings;
 pub mod telemetry;
 pub mod tray;
+pub mod updater;
 pub mod usage_log;
 pub mod vram_apps;
 pub mod win_proc;

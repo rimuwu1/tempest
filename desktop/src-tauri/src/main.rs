@@ -356,6 +356,7 @@ fn get_state(state: State<'_, AppState>) -> serde_json::Value {
         "selected_model_idx": idx,
         "defaults": sel.map(|m| settings.defaults_for(&m.id, m.default_spec)),
         "paseo_port": paseo_mgr::resolve_port(),
+        "app_version": env!("CARGO_PKG_VERSION"),
         "tempest_port_env": std::env::var("TEMPEST_PORT").ok().filter(|v| !v.trim().is_empty())
     })
 }
@@ -1080,6 +1081,47 @@ async fn core_daemon_logs() -> Result<core::daemon_ctl::DaemonLogs, String> {
         .map_err(|e| format!("core_daemon_logs task failed: {e}"))
 }
 
+#[tauri::command]
+async fn check_for_updates() -> Result<core::updater::UpdateCheckResult, String> {
+    let arch_hint = tauri::async_runtime::spawn_blocking(|| {
+        core::probe::run_probe(&core_home())
+            .ok()
+            .and_then(|r| match r.hardware.gpu_arch.as_str() {
+                "gfx1201" | "gfx1200" => Some("rdna4".to_string()),
+                "gfx1100" | "gfx1101" | "gfx1102" => Some("rdna3".to_string()),
+                _ => None,
+            })
+    })
+    .await
+    .ok()
+    .flatten();
+    core::updater::check_for_updates(env!("CARGO_PKG_VERSION"), arch_hint.as_deref()).await
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    asset: core::updater::UpdateAsset,
+    latest_version: String,
+) -> Result<String, String> {
+    state.daemon.unload_now("App update").await;
+    let _ = tauri::async_runtime::spawn_blocking(paseo_mgr::stop_if_owned).await;
+    let dest = core::updater::download_and_launch_installer(
+        &asset,
+        &latest_version,
+        &std::env::temp_dir(),
+    )
+    .await?;
+    let dest_str = dest.to_string_lossy().to_string();
+    let app_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        app_exit.exit(0);
+    });
+    Ok(dest_str)
+}
+
 fn main() {
     if should_set_disable_gpu(
         std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
@@ -1179,7 +1221,9 @@ fn main() {
             core_daemon_status,
             core_daemon_start,
             core_daemon_stop,
-            core_daemon_logs
+            core_daemon_logs,
+            check_for_updates,
+            install_app_update
         ])
         .setup(move |app| {
             let win_cfg = app

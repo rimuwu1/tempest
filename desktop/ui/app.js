@@ -1512,6 +1512,91 @@ $("settings-add-folder")?.addEventListener("click", () => pickModelsFolder($("se
 $("catalog-refresh")?.addEventListener("click", () => refreshCatalogViews().then(() => { const m = $("catalog-msg"); if (m) m.textContent = "Catalog refreshed"; }));
 $("engine-setup")?.addEventListener("click", showOnboarding);
 $("engine-save")?.addEventListener("click", saveEngineConfig);
+/* GitHub Releases update check & 1-click installer (explicit click only) */
+let pendingUpdate = null;
+let updateBusy = false;
+
+async function handleCheckForUpdates() {
+  if (updateBusy) return;
+  const checkBtn = $("btn-check-updates");
+  const installBtn = $("btn-install-update");
+  const statusEl = $("update-status");
+  const verEl = $("update-current-ver");
+  const linkEl = $("update-release-link");
+  updateBusy = true;
+  if (checkBtn) checkBtn.disabled = true;
+  if (installBtn) { installBtn.hidden = true; installBtn.disabled = true; }
+  if (linkEl) linkEl.hidden = true;
+  if (statusEl) statusEl.textContent = "Checking GitHub Releases…";
+  try {
+    const res = await invoke("check_for_updates");
+    pendingUpdate = res;
+    if (verEl && res.current_version) verEl.textContent = `v${String(res.current_version).replace(/^v/i, "")}`;
+    if (linkEl && res.release_url) {
+      linkEl.href = res.release_url;
+      linkEl.hidden = false;
+    }
+    if (res.update_available) {
+      const tag = res.latest_version || "latest";
+      if (res.installer_asset) {
+        if (statusEl) statusEl.textContent = `${tag} available`;
+        if (installBtn) {
+          installBtn.textContent = `Install ${tag}`;
+          installBtn.hidden = false;
+          installBtn.disabled = false;
+        }
+      } else {
+        if (statusEl) statusEl.textContent = `${tag} available (no Windows installer asset yet)`;
+      }
+    } else {
+      if (statusEl) statusEl.textContent = "Up to date";
+    }
+  } catch (err) {
+    pendingUpdate = null;
+    if (statusEl) statusEl.textContent = `Check failed: ${err}`;
+  } finally {
+    updateBusy = false;
+    if (checkBtn) checkBtn.disabled = false;
+  }
+}
+
+async function handleInstallAppUpdate() {
+  if (updateBusy || !pendingUpdate || !pendingUpdate.installer_asset) return;
+  const checkBtn = $("btn-check-updates");
+  const installBtn = $("btn-install-update");
+  const statusEl = $("update-status");
+  updateBusy = true;
+  if (checkBtn) checkBtn.disabled = true;
+  if (installBtn) installBtn.disabled = true;
+  if (statusEl) statusEl.textContent = "Downloading installer…";
+  try {
+    await invoke("install_app_update", {
+      asset: pendingUpdate.installer_asset,
+      latestVersion: pendingUpdate.latest_version,
+    });
+    if (statusEl) statusEl.textContent = "Launching installer…";
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Install failed: ${err}`;
+    updateBusy = false;
+    if (checkBtn) checkBtn.disabled = false;
+    if (installBtn) installBtn.disabled = false;
+  }
+}
+
+$("btn-check-updates")?.addEventListener("click", handleCheckForUpdates);
+$("btn-install-update")?.addEventListener("click", handleInstallAppUpdate);
+$("update-release-link")?.addEventListener("click", async (e) => {
+  e.preventDefault();
+  const url = pendingUpdate?.release_url;
+  if (!url) return;
+  try {
+    await invoke("open_external_url", { url });
+  } catch (err) {
+    const statusEl = $("update-status");
+    if (statusEl) statusEl.textContent = `Open release notes failed: ${err}`;
+  }
+});
+
 registerRuntimeProgressListener();
 registerDownloadProgressListener();
 maybeShowOnboarding();
