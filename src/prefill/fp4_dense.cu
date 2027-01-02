@@ -715,6 +715,7 @@ static void ck(hipError_t e, const char* what) {
         std::exit(1);
     }
 }
+static constexpr size_t kMaxCachedSwigluScratch = 256ull << 20;  // cap cached scratch at 256 MiB on 16 GB WDDM
 struct SwigluScratch {
     float* ptr = nullptr;
     size_t cap = 0;
@@ -743,10 +744,21 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
                             float* out_gs, void* stream) {
     if (tokens <= 0 || rows <= 0) return;
     const size_t bytes = (size_t) tokens * (size_t) rows * sizeof(float);
-    float* tmp = swiglu_scratch(bytes, (hipStream_t) stream);
+    auto hstream = (hipStream_t) stream;
+    const bool temporary = bytes > kMaxCachedSwigluScratch;
+    float* tmp = nullptr;
+    if (temporary) {
+        ck(hipMalloc(&tmp, bytes), "swiglu_quantize_static temp alloc");
+    } else {
+        tmp = swiglu_scratch(bytes, hstream);
+    }
     swiglu_f32(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, tmp, rows, stream);
     quantize_static(tmp, tokens, rows, rows, input_scale, out, out_gs, stream);
     ck(hipGetLastError(), "swiglu_quantize_static");
+    if (temporary) {
+        ck(hipStreamSynchronize(hstream), "swiglu_quantize_static temp sync");
+        ck(hipFree(tmp), "swiglu_quantize_static temp free");
+    }
 }
 
 }  // namespace basalt::prefill::fp4_dense
