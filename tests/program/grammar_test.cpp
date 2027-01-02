@@ -954,6 +954,101 @@ static void test_lazy_word_bitmask_parity() {
         CHECK(s.accept("<c") && !s.active());
         for (int k = 5; k >= 0; --k) check_inactive_parity(s, vocs[(size_t) k], "lru_boundary");
     }
+
+    // Pattern-trigger post-literal divergence, overlaps, combined word+pattern, and multi-pattern parity
+    {
+        std::vector<std::string> qtoks = {
+            "<|message|>", "<|message|>\n", "<|message|>\n<atem:function_calls>", "<|message|><atem:function_calls>",
+            "<|message|><atem:function_calls>BAD", "<|message|>\n<atem:function_calls>BAD",
+            "<|", "|message|>", "message|>", "\n", "\n<atem:", "\n<atem:function_calls>", "\n<atem:function_calls>BAD",
+            "<atem:", "<atem:function_calls>", "<atem:function_calls>\n", "<atem:function_calls>BAD",
+            "function_calls>", "function_calls>\n", "function_calls>BAD", "Sure", "Sure, ok",
+            "aa", "a", "ab", "b", "bc", "c", "\na", "\nab", "\n\nab",
+            "<|m|>", "<|m|>a", "<|m|><", "<tool>", "<tool>ok", "<tool>bad",
+            "\n<atem:function_calls>BAD", "function_calls>BAD", "trig_tok", ""
+        };
+        const int32_t qeos1 = (int32_t) qtoks.size() - 5;  // "<tool>bad"
+        const int32_t qeos2 = (int32_t) qtoks.size() - 4;  // "\n<atem:function_calls>BAD"
+        const int32_t qeos3 = (int32_t) qtoks.size() - 3;  // "function_calls>BAD"
+        const int32_t qeos4 = (int32_t) qtoks.size() - 1;  // ""
+        Vocab qvoc(qtoks, {qeos1, qeos2, qeos3, qeos4});
+
+        auto g_mg = parse("root ::= \"<atem:function_calls>\\n\" | \"<atem:function_calls>\"");
+        Triggers tr_mg;
+        tr_mg.patterns = {"<\\|message\\|>\\n?(<atem:function_calls>)"};
+        const char* mg_tails[] = {
+            "<|message|>",
+            "<|message|>\n",
+            "<|message|>Sure",
+            "<|message|>\nSure",
+            "<|message|><atem:",
+            "<|message|>\n<atem:",
+            "<|message|><|message|><atem:",
+            "<|message|><|message|>\n<atem:",
+            "<|message|>Sure<|message|><atem:",
+            "<|message|><|message",
+        };
+        for (const char* tail : mg_tails) {
+            GrammarState s(g_mg, tr_mg);
+            CHECK(s.accept(tail) && !s.active());
+            check_inactive_parity(s, qvoc, tail);
+        }
+
+        // Combined words + pattern sharing literal_prefix ("<|message|>")
+        auto g_shared = parse("root ::= \"<atem:function_calls>\\n\" | \"<|message|>\" \"Sure\"");
+        Triggers tr_shared;
+        tr_shared.words = {"<|message|>"};
+        tr_shared.patterns = {"<\\|message\\|>\\n?(<atem:function_calls>)"};
+        for (const char* tail : {"", "<|", "<|message", "<|message|>", "<|message|>Sure"}) {
+            GrammarState s(g_shared, tr_shared);
+            if (*tail && (!s.accept(tail) || s.active())) continue;
+            check_inactive_parity(s, qvoc, "shared_word_pat");
+        }
+
+        // Overlapping short literal_prefix ("aa" in "aaa") with post_literal
+        auto g_ov = parse("root ::= \"bc\" | \"ab\" | \"a\"");
+        for (const char* pat : {"aa(bc)", "aa(?:bc)", "aa\\n?(ab)", "aa\\n?(\\nab)"}) {
+            Triggers tr_ov;
+            tr_ov.patterns = {pat};
+            for (const char* tail : {"a", "aa", "aaa", "aaab", "aa\n", "aaa\n", "aa\na", "aa\n\n"}) {
+                GrammarState s(g_ov, tr_ov);
+                if (!s.accept(tail) || s.active()) continue;
+                check_inactive_parity(s, qvoc, pat);
+            }
+        }
+
+        // Multiple patterns: two post_literal patterns, plus post_literal + general fallback
+        auto g_multi = parse("root ::= \"<atem:function_calls>\" | \"<tool>ok\" | \"a\"");
+        Triggers tr_m1;
+        tr_m1.patterns = {"<\\|message\\|>\\n?(<atem:function_calls>)", "<tool>\\n?(ok)"};
+        for (const char* tail : {"<|message|>Sure", "<|message|><atem:", "<|message|><tool>",
+                                 "<|message|><tool>\n", "<|message|>x<tool>bad", "<tool>x<|message|><atem:"}) {
+            GrammarState s(g_multi, tr_m1);
+            if (!s.accept(tail) || s.active()) continue;
+            check_inactive_parity(s, qvoc, "multi_post");
+        }
+        Triggers tr_m2;
+        tr_m2.patterns = {"<\\|message\\|>\\n?(<atem:function_calls>)", "<\\|m\\|>[^<]"};
+        for (const char* tail : {"<|message|>Sure", "<|message|><atem:", "<|m|>", "<|m|><", "<|message|><|m|><"}) {
+            GrammarState s(g_multi, tr_m2);
+            if (!s.accept(tail) || s.active()) continue;
+            check_inactive_parity(s, qvoc, "multi_mixed");
+        }
+
+        // Non-matching shapes stay on full-scan fallback with exact parity
+        auto g_fb = parse("root ::= \"<atem:function_calls>\" | \"ok\" | \"a\"");
+        for (const char* pat : {"<\\|message\\|>\\n?(a+)", "<\\|message\\|>\\n?(ok|a)",
+                                "<\\|message\\|>\\n?(ok)x", "<\\|message\\|>\\n?(ok)?",
+                                "^<\\|message\\|>\\n?(ok)", "<\\|message\\|>\\n?(?=ok)"}) {
+            Triggers tr_fb;
+            tr_fb.patterns = {pat};
+            for (const char* tail : {"<|message|>", "<|message|>Sure", "<|message|>\n"}) {
+                GrammarState s(g_fb, tr_fb);
+                if (!s.accept(tail) || s.active()) continue;
+                check_inactive_parity(s, qvoc, pat);
+            }
+        }
+    }
 }
 
 static double now_us() {
