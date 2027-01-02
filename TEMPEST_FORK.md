@@ -310,3 +310,13 @@ Baseline: `fb77de616` (`upstream/main` `918086b3e`, `basalt/main` `18fa5d9d3`). 
 
 ## Roadmap — `v0.2.0` Desktop UX
 - **Zero-prerequisite fresh Windows 11 onboarding:** Ship a per-user NSIS `.exe` installer (primary, with a real Windows Add/Remove Programs uninstaller that cleans `./runtime/` and asks whether to keep or delete `.basalt` models) alongside an optional portable `.zip`. First-run onboarding auto-detects GPU, RAM, and Adrenalin driver version; lets the user pick a model storage drive; bootstraps the matching RDNA 3/4 Tempest runtime, isolated user-space ROCm dependencies, and optional isolated portable Node/Paseo (auto-wired to Tempest's local endpoint) from upstream sources; and offers a curated `.basalt` catalog with 1-click resumable Hugging Face download and **Launch Paseo**.
+
+## Long-Context Radar (`v0.3.0` M4)
+Candidate long-context speedups and KV-compression technologies tracked for `v0.3.0` Milestone 4 (see [docs/notes/long_context_m4_audit.md](docs/notes/long_context_m4_audit.md) for the read-only prefill chunk-cap, RAM residency, and GPU workspace audit):
+
+1. **Caldera-Phoenix** (`rosereaver92/Caldera-Phoenix`, v3.0.0 / v3.0.1 on RX 9070 XT 16 GB + 32 GB DDR5 Windows HIP):
+   - Reported Qwen4-35B-A3B STQ 3-bit 1.04M-context prefill `16m00s -> 10m21s` (`58/60`), and 131K wait `-13.5%` (`104s -> 90s`).
+   - Primary levers: raising the prefill chunk cap `8,192 -> 16,384` (using `10,240` in practice), higher RAM residency, and GPU workspace reuse.
+2. **RustingStrata / KVBits** (`RustingStudio/RustingStrata`, `arXiv:2612.40502`, Apache-2.0):
+   - Cross-layer KV codec compressing Qwen4's 10 attention layers `20 KiB/tok -> 2 KiB/tok` (keeping 4 attention sinks + last 128 tokens + newly generated output in FP16), shrinking 512K decode KV from `10.0 GiB -> 1.05 GiB`.
+   - Caveats: Q8 KV is still required during prefill, per-quant codec training is needed, and any Tempest integration must pass Tempest's Dual-Needle gate (`ORION-7392-LYRA` + `VEGA-5193-CYGNUS`, `17 * 23 = 391`) before shipping.
