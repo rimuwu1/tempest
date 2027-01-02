@@ -360,9 +360,14 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws16_kernel(De
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws32_kernel(DenseRowsArgs a) {
     alignas(16) __shared__ Ws4Smem<32> sm;
-    // AHEAD: issue all 4 tiles' activation loads up front (NG = 2 -> 8 uint4) so __ldg latency hides behind
-    // decode/WMMA instead of serializing between WMMA ops; peak VGPR stays under the 4-block budget (LDS-bound).
-    ws4_stage<4, 32, true, Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, sm);
+    // AHEAD: issue all 4 tiles' activation loads up front (NG = 2 -> 8 uint4) on RDNA4 so __ldg latency hides behind
+    // decode/WMMA instead of serializing between WMMA ops; gate to gfx12 so gfx1100 stays at 0 B scratch.
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr bool kWs32Ahead = true;
+#else
+    constexpr bool kWs32Ahead = false;
+#endif
+    ws4_stage<4, 32, kWs32Ahead, Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, sm);
 }
 
 template<class Kernel>
