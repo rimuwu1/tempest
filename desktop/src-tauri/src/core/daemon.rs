@@ -692,6 +692,14 @@ pub fn build_serve_args(
         args.extend(["--config".into(), cfg.to_string()]);
     } else {
         args.extend(["--model".into(), recipe.model_path.clone()]);
+        if recipe.ctx_tokens > 0
+            && !recipe
+                .extra_args
+                .iter()
+                .any(|a| a == "--max-context" || a.starts_with("--max-context="))
+        {
+            args.extend(["--max-context".into(), recipe.ctx_tokens.to_string()]);
+        }
     }
     args.extend([
         "--host".into(),
@@ -1850,6 +1858,86 @@ mod tests {
         };
         let args = build_serve_args(&r, QWEN_PORT, None);
         assert_eq!(&args[args.len() - 3..], &["--foo", "bar", "--baz"]);
+    }
+
+    #[test]
+    fn build_serve_args_passes_max_context_on_model_launch_without_duplicating() {
+        let recipe = LaunchRecipe {
+            model_path: r"C:\models\qwen4.basalt".into(),
+            ctx_tokens: 262_144,
+            kv_format: "nvfp4".into(),
+            spec_tokens: 8,
+            ..Default::default()
+        };
+        let args = build_serve_args(&recipe, QWEN_PORT, None);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--model", r"C:\models\qwen4.basalt"]));
+        assert!(args.windows(2).any(|w| w == ["--max-context", "262144"]));
+        assert!(args.windows(2).any(|w| w == ["--kv", "nvfp4"]));
+        assert!(args.windows(2).any(|w| w == ["--spec", "8"]));
+        assert_eq!(
+            args.iter()
+                .filter(|a| *a == "--max-context" || a.starts_with("--max-context="))
+                .count(),
+            1
+        );
+
+        let with_extra = LaunchRecipe {
+            extra_args: vec!["--max-context".into(), "131072".into()],
+            ..recipe.clone()
+        };
+        let extra_args = build_serve_args(&with_extra, QWEN_PORT, None);
+        assert!(extra_args
+            .windows(2)
+            .any(|w| w == ["--max-context", "131072"]));
+        assert!(!extra_args
+            .windows(2)
+            .any(|w| w == ["--max-context", "262144"]));
+        assert_eq!(
+            extra_args
+                .iter()
+                .filter(|a| *a == "--max-context" || a.starts_with("--max-context="))
+                .count(),
+            1
+        );
+
+        let with_eq_extra = LaunchRecipe {
+            extra_args: vec!["--max-context=65536".into()],
+            ..recipe.clone()
+        };
+        let eq_args = build_serve_args(&with_eq_extra, QWEN_PORT, None);
+        assert_eq!(
+            eq_args
+                .iter()
+                .filter(|a| *a == "--max-context" || a.starts_with("--max-context="))
+                .count(),
+            1
+        );
+
+        let zero_ctx = LaunchRecipe {
+            ctx_tokens: 0,
+            ..recipe
+        };
+        let zero_args = build_serve_args(&zero_ctx, QWEN_PORT, None);
+        assert!(!zero_args
+            .iter()
+            .any(|a| a == "--max-context" || a.starts_with("--max-context=")));
+    }
+
+    #[test]
+    fn build_serve_args_config_mode_does_not_duplicate_max_context() {
+        let recipe = LaunchRecipe {
+            model_path: r"C:\models\qwen4.basalt".into(),
+            ctx_tokens: 262_144,
+            ..Default::default()
+        };
+        let args = build_serve_args(&recipe, QWEN_PORT, Some("cfg.json"));
+        assert!(args.windows(2).any(|w| w == ["--config", "cfg.json"]));
+        assert!(!args.iter().any(|a| a == "--model"));
+        assert!(!args
+            .iter()
+            .any(|a| a == "--max-context" || a.starts_with("--max-context=")));
     }
 
     #[test]

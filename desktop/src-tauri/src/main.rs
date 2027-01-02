@@ -1328,6 +1328,43 @@ mod tests {
     }
 
     #[test]
+    fn fresh_user_e2e_discovers_model_and_builds_serve_args() {
+        let root = std::env::temp_dir().join(format!("tempest-fresh-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = core::home::TempestHome::from_override(Some(&root));
+        std::fs::create_dir_all(home.models_dir()).unwrap();
+        let model_file = home.models_dir().join("Swift-Qwen4-35B-A3B-NVFP4.basalt");
+        std::fs::write(&model_file, b"fake-basalt-pack").unwrap();
+
+        let mut settings = TempestSettings::default();
+        settings.model_dirs.clear();
+
+        let dirs = effective_model_dirs(&home, &settings);
+        assert_eq!(dirs, vec![home.models_dir()]);
+
+        let found = models_catalog::scan_installed_models(&dirs);
+        assert_eq!(found.len(), 1);
+        let model = &found[0];
+        assert_eq!(model.id, "qwen4-35b-a3b");
+        assert!(model.config_path.is_none());
+
+        let backend = backends::default_backends().into_iter().next().unwrap();
+        let recipe = build_launch_recipe(&backend, Some(model), &settings, None).unwrap();
+        assert_eq!(recipe.ctx_tokens, 262_144);
+        assert!(recipe.config_path.is_none());
+
+        let args = daemon::build_serve_args(&recipe, recipe.backend_port, None);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--model", model.path.as_str()]));
+        assert!(args.windows(2).any(|w| w == ["--max-context", "262144"]));
+        assert!(args.windows(2).any(|w| w == ["--kv", "nvfp4"]));
+        assert!(args.windows(2).any(|w| w == ["--spec", "8"]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn build_launch_recipe_flows_pass_budget_env_extra_args() {
         let mut settings = TempestSettings::default();
         settings.model_defaults.insert(
